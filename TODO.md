@@ -29,7 +29,20 @@ labels and formats, not its exact look.
   ASIC temperature only, no series choice, no tooltips.
 - **Pool**: one pool saved at a time, no TLS or certificate, no quick links to the pool
   dashboards. Stratum V2: the chips roll the version of a job whose pool forbids it (only
-  logged); AxeOS sends that job without version rolling.
+  logged); AxeOS sends that job without version rolling. A standard-channel job goes to the chips once: a
+  chip has swept all it will sweep of a job after its "version epoch" (`2^16 / sub-cores × 2 ×
+  HASH_COUNTING_NUMBER / 25 MHz`, as measured on stock chains; about 210 s for one BM1370 at
+  525 MHz, about 35 s for the six of a GammaHex) and then hashes the same headers again, so the
+  job should be sent again with ntime + 1 each epoch until the pool's next job.
+- **DATUM**: shares go at the pool's minimum difficulty only (the gateway gives each miner its
+  own vardiff); one coinbase variant (3, up to 6.5 KB); no subsidy-only job while a new block's
+  template loads; node over plain HTTP with user and password (no cookie file, no TLS: a node
+  behind HTTPS only, such as StartOS's, needs a TLS 1.3 layer under the node socket,
+  `embedded-tls`; `embedded-bitcoin-rpc` takes any stream); nothing on the screens or a status
+  page about the DATUM session (pool message, prime id, template size, transactions left out).
+  Checked against datum-client's test pool, a regtest node, the emulator, and a mainnet node
+  (BIP 23 proposal of a job's block, `datum_mainnet`), not yet with real shares on OCEAN. Needs
+  PSRAM: not on the `devkit`.
 - **Update**: no GitHub release check, no firmware integrity check against the release (the
   checksum endpoint exists), no custom web UI (`useCustomWWW`, `OTAWWW`: the pages are part of the
   firmware).

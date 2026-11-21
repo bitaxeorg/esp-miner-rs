@@ -35,6 +35,14 @@ This is a proof of concept:
   the Noise handshake checks the pool's certificate against its authority public key, with the
   time from `pool.ntp.org`. `cargo run -p miner-core --example sv2_pool` is a small Stratum V2 pool
   to test against.
+- Or [DATUM] (`stratumProtocol` `DATUM`, an esp-miner-rs extension): the miner is its own
+  gateway. It takes block templates from a Bitcoin node on the network (RPC host, port, user and
+  password of the pool entry) and mines them for a DATUM pool (OCEAN's by default), which splits
+  the coinbase into payouts and counts the shares; a block found goes to the node first. The
+  templates live in PSRAM, so DATUM needs a module that has it (all Bitaxe boards). Built on
+  [datum-client] and [embedded-bitcoin-rpc]; `cargo run -p miner-core --example datum_regtest`
+  runs the whole flow on the host against a regtest node and datum-client's test pool, and
+  `--example datum_mainnet` has a real node check a job's block without mining it (BIP 23).
 - Settings live in the NVS partition with the keys and types of AxeOS: switching between both
   firmwares keeps the WiFi, pools and tuning. WiFi credentials given at build time are only
   defaults.
@@ -62,8 +70,8 @@ This is a proof of concept:
     of the settings, drives the fan (automatic PID or manual), and on overheat cuts the power,
     then restarts 100 mV and 100 MHz lower once cooled down
   - `asic.rs`: brings the chain up with [bm13xx-rs], feeds it jobs and checks the nonces
-  - `pool.rs`: the pool session, Stratum V1 or V2 (`pool/sv2.rs`), with the primary and fallback
-    pools of the settings
+  - `pool.rs`: the pool session, Stratum V1, V2 (`pool/sv2.rs`) or DATUM (`pool/datum.rs`), with
+    the primary and fallback pools of the settings
   - `clock.rs`: the time from an SNTP server, for the Stratum V2 certificate
   - `settings.rs`, `flash.rs`: the settings in the NVS partition, on the shared flash
   - `net.rs`: the WiFi station and setup access point, DHCP server, captive DNS and mDNS
@@ -77,7 +85,7 @@ This is a proof of concept:
     fonts and images (`display/fonts.rs`, `display/images.rs`)
 - `miner-core/`: the hardware independent logic (block header, share check, job book, hashrate
   meter, core voltage, fan PID, coinbase, pool entries, the Stratum V2 client (`sv2`) and SNTP,
-  statistics, scoreboard, JSON, access rules, units, screen carousel and text drawing), tested on
+  the DATUM jobs and templates (`datum`), statistics, scoreboard, JSON, access rules, units, screen carousel and text drawing), tested on
   the host
 - `tools/display-assets/`: converts the LVGL fonts and images of ESP-Miner's `main/` (and LVGL's
   `lv_font_unscii_16.c`) into the display assets of the firmware
@@ -145,6 +153,9 @@ no WiFi credentials: they start the setup access point.
 [embassy]:https://github.com/embassy-rs/embassy
 [bm13xx-rs]:https://github.com/GPTechinno/bm13xx-rs
 [SRI]:https://github.com/stratum-mining/stratum
+[DATUM]:https://ocean.xyz/docs/datum
+[datum-client]:https://github.com/GPTechinno/datum-client-rs
+[embedded-bitcoin-rpc]:https://github.com/GPTechinno/embedded-bitcoin-rpc
 [tps546]:https://github.com/GPTechinno/tps546
 [emc2101]:https://github.com/Georges760/emc2101-rs
 [emc2103]:https://github.com/Georges760/emc2103-rs
