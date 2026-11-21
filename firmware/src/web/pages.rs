@@ -1376,8 +1376,14 @@ pub async fn pool() -> Reply {
                 Some(p) => {
                     let _ = write!(
                         out,
-                        "<span class='badge blue'>Stratum {}</span>",
-                        if p.is_sv2() { "V2" } else { "V1" }
+                        "<span class='badge blue'>{}</span>",
+                        if p.is_datum() {
+                            "DATUM"
+                        } else if p.is_sv2() {
+                            "Stratum V2"
+                        } else {
+                            "Stratum V1"
+                        }
                     );
                     if primary {
                         out.push_str("<span class='badge green'>Primary</span>");
@@ -1413,11 +1419,23 @@ pub async fn pool() -> Reply {
                         p.sv2_require_auth,
                     )
                 });
+            let datum = p.as_ref().is_some_and(|p| p.is_datum());
+            let (datum_key, node_url, node_port, node_user, node_password, datum_tag) =
+                p.as_ref().map_or(("", "", 0, "", false, ""), |p| {
+                    (
+                        p.datum_pool_key.as_str(),
+                        p.datum_node_url.as_str(),
+                        p.datum_node_port,
+                        p.datum_node_user.as_str(),
+                        !p.datum_node_password.is_empty(),
+                        p.datum_coinbase_tag.as_str(),
+                    )
+                });
             let _ = write!(
                 out,
                 "<form hx-post='/pool/{i}' hx-swap='none'><div class='grid grid-2'>\
                  <div class='field'><label>Protocol</label><select name='stratumProtocol'>\
-                 <option value='SV1'{}>Stratum V1</option><option value='SV2'{}>Stratum V2</option></select></div>\
+                 <option value='SV1'{}>Stratum V1</option><option value='SV2'{}>Stratum V2</option><option value='DATUM'{}>DATUM</option></select></div>\
                  <div class='field'><label>Stratum Host</label><input class='input-text' name='stratumURL' required value='{}'></div>\
                  <div class='field'><label>Stratum Port</label><input class='input-text' type='number' name='stratumPort' min='1' max='65535' required value='{port}'></div>\
                  <div class='field'><label>User</label><input class='input-text' name='stratumUser' required value='{}'></div>\
@@ -1429,9 +1447,18 @@ pub async fn pool() -> Reply {
                  <option value='extended'{}>Extended</option><option value='standard'{}>Standard</option></select></div>\
                  <div class='field'><label>Authority Public Key</label><input class='input-text' name='stratumV2AuthorityPubkey' maxlength='128' value='{}'></div>\
                  </div><label class='checkbox'><input type='checkbox' name='stratumV2RequireAuth' value='true'{}>Require Authentication</label>\
+                 <h4>DATUM</h4><p class='muted'>The miner builds its blocks from the templates of a Bitcoin node and mines them for the DATUM pool above; the User is the payout address. Needs a module with PSRAM.</p><div class='grid grid-2'>\
+                 <div class='field'><label>Pool Public Key</label><input class='input-text' name='datumPoolPubkey' maxlength='128' placeholder='OCEAN' value='{}'></div>\
+                 <div class='field'><label>Coinbase Tag</label><input class='input-text' name='datumCoinbaseTag' maxlength='64' placeholder='{}' value='{}'></div>\
+                 <div class='field'><label>Bitcoin Node Host</label><input class='input-text' name='datumNodeURL' maxlength='64' value='{}'></div>\
+                 <div class='field'><label>Bitcoin Node RPC Port</label><input class='input-text' type='number' name='datumNodePort' min='0' max='65535' placeholder='{}' value='{}'></div>\
+                 <div class='field'><label>Bitcoin Node RPC User</label><input class='input-text' name='datumNodeUser' maxlength='64' value='{}'></div>\
+                 <div class='field'><label>Bitcoin Node RPC Password</label><input class='input-text' type='password' name='datumNodePassword' maxlength='64' value='{}'></div>\
+                 </div>\
                  <div class='buttons'><button class='btn' type='submit'>Save</button>",
-                selected(!sv2),
+                selected(!sv2 && !datum),
                 selected(sv2),
+                selected(datum),
                 Esc(url),
                 Esc(user),
                 if p.is_some() { HIDDEN_PASSWORD } else { "x" },
@@ -1439,7 +1466,15 @@ pub async fn pool() -> Reply {
                 selected(!standard),
                 selected(standard),
                 Esc(key),
-                checked(require_auth)
+                checked(require_auth),
+                Esc(datum_key),
+                miner_core::pool_config::DATUM_DEFAULT_TAG,
+                Esc(datum_tag),
+                Esc(node_url),
+                miner_core::pool_config::DATUM_DEFAULT_NODE_PORT,
+                if node_port == 0 { String::new() } else { alloc::format!("{node_port}") },
+                Esc(node_user),
+                if node_password { HIDDEN_PASSWORD } else { "" },
             );
             if p.is_some() {
                 let _ = write!(
@@ -1518,13 +1553,25 @@ pub struct PoolForm {
     #[serde(rename = "stratumExtranonceSubscribe")]
     extranonce: Option<bool>,
     #[serde(rename = "stratumProtocol")]
-    protocol: Option<Text<3>>,
+    protocol: Option<Text<5>>,
     #[serde(rename = "stratumV2ChannelType")]
     channel: Option<Text<16>>,
     #[serde(rename = "stratumV2AuthorityPubkey")]
     pubkey: Option<Text<128>>,
     #[serde(rename = "stratumV2RequireAuth")]
     require_auth: Option<bool>,
+    #[serde(rename = "datumPoolPubkey")]
+    datum_key: Option<Text<128>>,
+    #[serde(rename = "datumNodeURL")]
+    node_url: Option<Text<64>>,
+    #[serde(rename = "datumNodePort")]
+    node_port: Option<Text<5>>,
+    #[serde(rename = "datumNodeUser")]
+    node_user: Option<Text<64>>,
+    #[serde(rename = "datumNodePassword")]
+    node_password: Option<Text<64>>,
+    #[serde(rename = "datumCoinbaseTag")]
+    datum_tag: Option<Text<64>>,
 }
 
 pub async fn save_pool(index: usize, Form(f): Form<PoolForm>) -> Reply {
@@ -1553,6 +1600,24 @@ pub async fn save_pool(index: usize, Form(f): Form<PoolForm>) -> Reply {
                 f.pubkey.as_deref().unwrap_or("").trim(),
             )
             .field_bool("stratumV2RequireAuth", f.require_auth.unwrap_or(false))
+            .field_str(
+                "datumPoolPubkey",
+                f.datum_key.as_deref().unwrap_or("").trim(),
+            )
+            .field_str("datumNodeURL", f.node_url.as_deref().unwrap_or("").trim())
+            .field_num(
+                "datumNodePort",
+                f.node_port
+                    .as_deref()
+                    .and_then(|p| p.trim().parse::<u16>().ok())
+                    .unwrap_or(0),
+            )
+            .field_str("datumNodeUser", f.node_user.as_deref().unwrap_or(""))
+            .field_str(
+                "datumNodePassword",
+                f.node_password.as_deref().unwrap_or(""),
+            )
+            .field_str("datumCoinbaseTag", f.datum_tag.as_deref().unwrap_or(""))
             .end_object()
             .end_array();
         let _ = j.finish();

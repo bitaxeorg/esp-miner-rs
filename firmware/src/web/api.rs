@@ -108,7 +108,7 @@ fn write_pool<W: core::fmt::Write>(json: &mut JsonWriter<W>, id: usize, entry: &
     json.begin_object().field_num("id", id);
     for (key, value) in members(entry).filter_map(Result::ok) {
         let name = &key[1..key.len() - 1];
-        if name == "stratumPassword" {
+        if name == "stratumPassword" || name == "datumNodePassword" {
             json.field_str(name, HIDDEN_PASSWORD);
         } else {
             json.key(name).raw(value);
@@ -122,7 +122,8 @@ fn write_pool<W: core::fmt::Write>(json: &mut JsonWriter<W>, id: usize, entry: &
 fn write_legacy_pool<W: core::fmt::Write>(json: &mut JsonWriter<W>, prefix: &str, entry: &str) {
     for (key, value) in members(entry).filter_map(Result::ok) {
         let name = &key[1..key.len() - 1];
-        if name == "stratumPassword" || name == "stratumV2RequireAuth" {
+        if name == "stratumPassword" || name == "stratumV2RequireAuth" || name.starts_with("datum")
+        {
             continue;
         }
         let mut full = heapless::String::<48>::new();

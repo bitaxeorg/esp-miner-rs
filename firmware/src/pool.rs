@@ -1,6 +1,7 @@
-//! Pool session, Stratum V1 or V2 (`sv2`): owns the client, hands jobs to the ASIC task and
-//! submits its shares.
+//! Pool session, Stratum V1, V2 (`sv2`) or DATUM (`datum`): owns the client, hands jobs to the
+//! ASIC task and submits its shares.
 
+mod datum;
 mod sv2;
 
 use core::{cell::Cell, convert::Infallible, net::Ipv4Addr, str::FromStr};
@@ -83,6 +84,15 @@ enum SessionError {
     NoTime,
     /// The pool asked to connect again.
     Reconnect,
+    Datum(datum_client::client::Error),
+    /// The Bitcoin node of a DATUM pool failed.
+    Node(embedded_bitcoin_rpc::Error),
+    /// DATUM needs PSRAM, and this module has none.
+    NoPsram,
+    /// The DATUM pool key isn't 128 hex digits.
+    DatumKey,
+    /// A DATUM pool without a Bitcoin node.
+    NoNode,
 }
 
 impl defmt::Format for SessionError {
@@ -101,6 +111,11 @@ impl defmt::Format for SessionError {
             }
             Self::NoTime => defmt::write!(fmt, "no time to check the pool certificate"),
             Self::Reconnect => defmt::write!(fmt, "the pool asked to reconnect"),
+            Self::Datum(e) => defmt::write!(fmt, "DATUM error: {}", e),
+            Self::Node(e) => defmt::write!(fmt, "Bitcoin node error: {}", e),
+            Self::NoPsram => defmt::write!(fmt, "DATUM needs PSRAM"),
+            Self::DatumKey => defmt::write!(fmt, "invalid DATUM pool key"),
+            Self::NoNode => defmt::write!(fmt, "no Bitcoin node for DATUM"),
         }
     }
 }
@@ -119,6 +134,11 @@ impl core::fmt::Display for SessionError {
             Self::NoAuthorityKey => f.write_str("authentication required, no authority public key"),
             Self::NoTime => f.write_str("no time to check the pool certificate"),
             Self::Reconnect => f.write_str("the pool asked to reconnect"),
+            Self::Datum(e) => write!(f, "DATUM error: {e:?}"),
+            Self::Node(e) => write!(f, "Bitcoin node error: {e:?}"),
+            Self::NoPsram => f.write_str("DATUM needs PSRAM"),
+            Self::DatumKey => f.write_str("invalid DATUM pool key"),
+            Self::NoNode => f.write_str("no Bitcoin node for DATUM"),
         }
     }
 }
@@ -150,13 +170,45 @@ fn choose_pool(failures: u32) -> Option<(PoolConfig, bool)> {
     })
 }
 
+/// The hardware random number generator, random from the radio's noise while Wi-Fi runs.
+pub(crate) struct HwRng(esp_hal::rng::Rng);
+
+impl HwRng {
+    pub(crate) fn new() -> Self {
+        Self(esp_hal::rng::Rng::new())
+    }
+}
+
+impl rand_core::RngCore for HwRng {
+    fn next_u32(&mut self) -> u32 {
+        self.0.random()
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        u64::from(self.0.random()) << 32 | u64::from(self.0.random())
+    }
+
+    fn fill_bytes(&mut self, dest: &mut [u8]) {
+        self.0.read(dest);
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+        self.0.read(dest);
+        Ok(())
+    }
+}
+
+impl rand_core::CryptoRng for HwRng {}
+
 /// Keeps a session with the pool of the settings open, reconnecting after any error. After a
-/// session on the fallback pool, the primary is tried again.
+/// session on the fallback pool, the primary is tried again. `psram`, when the module has it,
+/// holds what a DATUM session needs.
 #[embassy_executor::task]
 pub async fn pool_task(
     stack: Stack<'static>,
     rx_buf: &'static mut [u8; 1536],
     tx_buf: &'static mut [u8; 1536],
+    mut psram: Option<&'static mut [u8]>,
 ) {
     let mut failures = 0;
     let mut station = net::station_address();
@@ -181,7 +233,9 @@ pub async fn pool_task(
         });
         let mut authorized = false;
         let (rx, tx) = (&mut rx_buf[..], &mut tx_buf[..]);
-        let Err(e) = if pool.is_sv2() {
+        let Err(e) = if pool.is_datum() {
+            datum::session(stack, &pool, psram.as_deref_mut(), &mut authorized).await
+        } else if pool.is_sv2() {
             sv2::session(stack, rx, tx, &pool, &mut authorized).await
         } else {
             session(stack, rx, tx, &pool, &mut authorized).await
@@ -208,10 +262,31 @@ async fn connect<'a>(
     tx_buf: &'a mut [u8],
     pool: &PoolConfig,
 ) -> Result<TcpSocket<'a>, SessionError> {
-    let address = match Ipv4Addr::from_str(pool.host()) {
+    wlog!(
+        Info,
+        "pool",
+        "connecting to {}:{}",
+        pool.host(),
+        pool.effective_port()
+    );
+    let mut socket = open(stack, rx_buf, tx_buf, pool.host(), pool.effective_port()).await?;
+    socket.set_keep_alive(Some(SOCKET_KEEP_ALIVE));
+    info!("connected!");
+    Ok(socket)
+}
+
+/// Resolves `host` and opens a TCP connection to it.
+async fn open<'a>(
+    stack: Stack<'a>,
+    rx_buf: &'a mut [u8],
+    tx_buf: &'a mut [u8],
+    host: &str,
+    port: u16,
+) -> Result<TcpSocket<'a>, SessionError> {
+    let address = match Ipv4Addr::from_str(host) {
         Ok(address) => address,
         Err(_) => stack
-            .dns_query(pool.host(), DnsQueryType::A)
+            .dns_query(host, DnsQueryType::A)
             .await
             .map_err(SessionError::Dns)?
             .iter()
@@ -224,19 +299,10 @@ async fn connect<'a>(
     };
     let mut socket = TcpSocket::new(stack, rx_buf, tx_buf);
     socket.set_timeout(Some(SOCKET_TIMEOUT));
-    socket.set_keep_alive(Some(SOCKET_KEEP_ALIVE));
-    wlog!(
-        Info,
-        "pool",
-        "connecting to {}:{}",
-        pool.host(),
-        pool.effective_port()
-    );
     socket
-        .connect((address, pool.effective_port()))
+        .connect((address, port))
         .await
         .map_err(SessionError::Connect)?;
-    info!("connected!");
     Ok(socket)
 }
 

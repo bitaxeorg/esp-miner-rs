@@ -63,6 +63,22 @@ async fn main(spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
 
+    // PSRAM, on the modules that have it: a DATUM session keeps its block templates there.
+    let psram = mk_static!(
+        esp_hal::psram::Psram,
+        esp_hal::psram::Psram::new(peripherals.PSRAM, esp_hal::psram::PsramConfig::default())
+    );
+    let psram = match psram.raw_parts() {
+        (_, 0) => None,
+        (start, size) => {
+            defmt::info!("PSRAM: {} KiB", size / 1024);
+            // mapped for the firmware's whole life, and used by nothing else
+            let memory = unsafe { core::slice::from_raw_parts_mut(start, size) };
+            memory.fill(0);
+            Some(memory)
+        }
+    };
+
     // The heap: the RAM the second-stage bootloader used, free once the application runs, and
     // part of the data RAM, whose rest is the main stack. The stratum client alone takes 26 KiB
     // of stack when it parses a message.
@@ -285,6 +301,7 @@ async fn main(spawner: Spawner) -> ! {
             stack,
             mk_static!([u8; 1536], [0; 1536]),
             mk_static!([u8; 1536], [0; 1536]),
+            psram,
         )
         .unwrap(),
     );

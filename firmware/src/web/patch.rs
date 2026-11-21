@@ -70,6 +70,12 @@ pub fn pool_entry(
     let mut channel = String::from("extended");
     let mut pubkey = String::new();
     let mut require_auth = false;
+    let mut datum_key = String::new();
+    let mut node_url = String::new();
+    let mut node_port = 0i64;
+    let mut node_user = String::new();
+    let mut node_password: Option<String> = None;
+    let mut datum_tag = String::new();
     for member in members(raw) {
         let (key, value) = member.map_err(|_| ())?;
         let name = &key[1..key.len() - 1];
@@ -79,8 +85,8 @@ pub fn pool_entry(
             "stratumPort" => port = Some(integer(value, 1, 65535)?),
             "stratumUser" => user = Some(string(value, 1, 255)?),
             "stratumProtocol" => {
-                protocol = string(value, 3, 3)?;
-                if protocol != "SV1" && protocol != "SV2" {
+                protocol = string(value, 3, 5)?;
+                if !["SV1", "SV2", "DATUM"].contains(&protocol.as_str()) {
                     return Err(());
                 }
             }
@@ -103,6 +109,20 @@ pub fn pool_entry(
             }
             "stratumV2AuthorityPubkey" => pubkey = string(value, 0, 128)?,
             "stratumV2RequireAuth" => require_auth = flag(value)?,
+            "datumPoolPubkey" => {
+                datum_key = string(value, 0, 128)?;
+                let key = datum_key.trim();
+                if !key.is_empty()
+                    && (key.len() != 128 || !key.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    return Err(());
+                }
+            }
+            "datumNodeURL" => node_url = string(value, 0, 64)?,
+            "datumNodePort" => node_port = integer(value, 0, 65535)?,
+            "datumNodeUser" => node_user = string(value, 0, 64)?,
+            "datumNodePassword" => node_password = Some(string(value, 0, 64)?),
+            "datumCoinbaseTag" => datum_tag = string(value, 0, 64)?,
             _ => {}
         }
     }
@@ -112,6 +132,13 @@ pub fn pool_entry(
         Some(p) if p == HIDDEN_PASSWORD => stored_password(&old[id]).unwrap_or_else(|| "x".into()),
         Some(p) => p,
         None => "x".into(),
+    };
+    let node_password = match node_password {
+        Some(p) if p == HIDDEN_PASSWORD => {
+            stored_member(&old[id], "datumNodePassword").unwrap_or_default()
+        }
+        Some(p) => p,
+        None => String::new(),
     };
     let mut out = String::new();
     let mut json = JsonWriter::new(&mut out);
@@ -130,6 +157,12 @@ pub fn pool_entry(
         .field_str("stratumV2ChannelType", &channel)
         .field_str("stratumV2AuthorityPubkey", &pubkey)
         .field_bool("stratumV2RequireAuth", require_auth)
+        .field_str("datumPoolPubkey", datum_key.trim())
+        .field_str("datumNodeURL", &node_url)
+        .field_num("datumNodePort", node_port)
+        .field_str("datumNodeUser", &node_user)
+        .field_str("datumNodePassword", &node_password)
+        .field_str("datumCoinbaseTag", &datum_tag)
         .end_object();
     json.finish().map_err(|_| ())?;
     Ok((id, out))
@@ -137,8 +170,13 @@ pub fn pool_entry(
 
 /// The password of a stored pool entry.
 pub fn stored_password(entry: &str) -> Option<String> {
+    stored_member(entry, "stratumPassword")
+}
+
+/// A string member of a stored pool entry.
+pub fn stored_member(entry: &str, name: &str) -> Option<String> {
     members(entry).filter_map(Result::ok).find_map(|(k, v)| {
-        key_is(k, "stratumPassword").then(|| {
+        key_is(k, name).then(|| {
             let mut s = String::new();
             string_into(v, &mut s).ok().map(|()| s)
         })?

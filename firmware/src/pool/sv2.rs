@@ -16,7 +16,7 @@ use miner_core::{
 };
 
 use super::{
-    connect, SessionError, CLEAN_JOBS, IDLE_POLL, JOBS, POOL_DIFFICULTY, RECONNECT, SHARES,
+    connect, HwRng, SessionError, CLEAN_JOBS, IDLE_POLL, JOBS, POOL_DIFFICULTY, RECONNECT, SHARES,
     VERSION_MASK, VERSION_MASK_REQUEST,
 };
 use crate::{clock, status, wlog};
@@ -24,30 +24,6 @@ use crate::{clock, status, wlog};
 /// Hashrate announced while the chips haven't said theirs yet, in hashes per second.
 const DEFAULT_HASHRATE: f32 = 1.0e12;
 const VENDOR: &str = "bitaxe";
-
-/// The hardware random number generator, random from the radio's noise while Wi-Fi runs.
-struct HwRng(esp_hal::rng::Rng);
-
-impl rand_core::RngCore for HwRng {
-    fn next_u32(&mut self) -> u32 {
-        self.0.random()
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        u64::from(self.0.random()) << 32 | u64::from(self.0.random())
-    }
-
-    fn fill_bytes(&mut self, dest: &mut [u8]) {
-        self.0.read(dest);
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
-        self.0.read(dest);
-        Ok(())
-    }
-}
-
-impl rand_core::CryptoRng for HwRng {}
 
 type Sv2Client<'a> = Client<TcpSocket<'a>>;
 
@@ -91,7 +67,7 @@ pub(super) async fn session(
         firmware: concat!("esp-miner-rs ", env!("CARGO_PKG_VERSION")),
         device_id: "",
     };
-    let mut rng = HwRng(esp_hal::rng::Rng::new());
+    let mut rng = HwRng::new();
     let mut client = Client::connect(socket, &config, &mut rng, now)
         .await
         .map_err(SessionError::Sv2)?;
