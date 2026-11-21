@@ -9,6 +9,7 @@ extern crate alloc;
 
 pub mod carousel;
 pub mod coinbase;
+pub mod datum;
 pub mod hashrate;
 pub mod header;
 pub mod job;

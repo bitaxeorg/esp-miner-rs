@@ -6,6 +6,14 @@ use serde::Deserialize;
 /// The protocols of `stratumProtocol`.
 pub const PROTOCOL_V1: &str = "SV1";
 pub const PROTOCOL_V2: &str = "SV2";
+pub const PROTOCOL_DATUM: &str = "DATUM";
+
+/// The DATUM pool's public key when the settings have none: OCEAN's.
+pub const DATUM_DEFAULT_POOL_KEY: &str = "f21f2f0ef0aa1970468f22bad9bb7f4535146f8e4a8f646bebc93da3d89b1406f40d032f09a417d94dc068055df654937922d2c89522e3e8f6f0e649de473003";
+/// The RPC port of a Bitcoin node on the main chain.
+pub const DATUM_DEFAULT_NODE_PORT: u16 = 8332;
+/// The miner's coinbase tag when the settings have none.
+pub const DATUM_DEFAULT_TAG: &str = "DATUM Bitaxe";
 
 /// The parts of a pool entry the miner uses. Other members of the object are ignored.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -35,6 +43,22 @@ pub struct PoolConfig {
     /// Stratum V2: refuse to connect without an authority public key.
     #[serde(rename = "stratumV2RequireAuth", default)]
     pub sv2_require_auth: bool,
+    /// DATUM: the pool's public key, 128 hex digits; empty for [`DATUM_DEFAULT_POOL_KEY`].
+    #[serde(rename = "datumPoolPubkey", default)]
+    pub datum_pool_key: String<128>,
+    /// DATUM: the Bitcoin node the block templates come from (its RPC interface).
+    #[serde(rename = "datumNodeURL", default)]
+    pub datum_node_url: String<64>,
+    /// 0 for [`DATUM_DEFAULT_NODE_PORT`].
+    #[serde(rename = "datumNodePort", default)]
+    pub datum_node_port: u16,
+    #[serde(rename = "datumNodeUser", default)]
+    pub datum_node_user: String<64>,
+    #[serde(rename = "datumNodePassword", default)]
+    pub datum_node_password: String<64>,
+    /// DATUM: the miner's coinbase tag; empty for [`DATUM_DEFAULT_TAG`].
+    #[serde(rename = "datumCoinbaseTag", default)]
+    pub datum_coinbase_tag: String<64>,
 }
 
 fn protocol_v1() -> String<8> {
@@ -59,6 +83,38 @@ impl PoolConfig {
     /// The pool speaks Stratum V2.
     pub fn is_sv2(&self) -> bool {
         self.protocol.eq_ignore_ascii_case(PROTOCOL_V2)
+    }
+
+    /// The pool is a DATUM pool: the miner builds its own templates.
+    pub fn is_datum(&self) -> bool {
+        self.protocol.eq_ignore_ascii_case(PROTOCOL_DATUM)
+    }
+
+    /// The DATUM pool's public key.
+    pub fn datum_pool_key(&self) -> &str {
+        match self.datum_pool_key.trim() {
+            "" => DATUM_DEFAULT_POOL_KEY,
+            key => key,
+        }
+    }
+
+    /// Host and port of the Bitcoin node of a DATUM pool.
+    pub fn datum_node(&self) -> (&str, u16) {
+        let (host, port) = host_and_port(&self.datum_node_url);
+        let port = match (port, self.datum_node_port) {
+            (Some(p), _) => p,
+            (None, 0) => DATUM_DEFAULT_NODE_PORT,
+            (None, p) => p,
+        };
+        (host, port)
+    }
+
+    /// The miner's coinbase tag for DATUM.
+    pub fn datum_tag(&self) -> &str {
+        match self.datum_coinbase_tag.as_str() {
+            "" => DATUM_DEFAULT_TAG,
+            tag => tag,
+        }
     }
 
     /// Port: from the URL if it has one, else `port`.
@@ -117,6 +173,38 @@ mod tests {
         assert_eq!((pool.host(), pool.effective_port()), ("pool.example", 3336));
         assert_eq!(pool.sv2_channel_type, "standard");
         assert!(crate::sv2::authority_key(&pool.sv2_authority_key).is_some());
+    }
+
+    #[test]
+    fn a_datum_entry() {
+        let pool = PoolConfig::parse(
+            r#"{"stratumProtocol":"DATUM","stratumURL":"datum-beta1.mine.ocean.xyz","stratumPort":28915,
+                "stratumUser":"bc1qexample","datumNodeURL":"http://192.168.1.20","datumNodeUser":"rpc",
+                "datumNodePassword":"secret"}"#,
+        )
+        .unwrap();
+        assert!(pool.is_datum() && !pool.is_sv2());
+        assert_eq!(pool.datum_pool_key(), DATUM_DEFAULT_POOL_KEY);
+        assert_eq!(pool.datum_node(), ("192.168.1.20", DATUM_DEFAULT_NODE_PORT));
+        assert_eq!(pool.datum_tag(), DATUM_DEFAULT_TAG);
+        assert_eq!(
+            (
+                pool.datum_node_user.as_str(),
+                pool.datum_node_password.as_str()
+            ),
+            ("rpc", "secret")
+        );
+        let pool = PoolConfig::parse(
+            r#"{"stratumProtocol":"DATUM","stratumURL":"10.0.2.2","stratumPort":28915,
+                "datumNodeURL":"10.0.2.2:18443","datumNodePort":8332,"datumCoinbaseTag":"my tag",
+                "datumPoolPubkey":" 00ff "}"#,
+        )
+        .unwrap();
+        assert_eq!(pool.datum_node(), ("10.0.2.2", 18443));
+        assert_eq!(
+            (pool.datum_tag(), pool.datum_pool_key()),
+            ("my tag", "00ff")
+        );
     }
 
     #[test]
