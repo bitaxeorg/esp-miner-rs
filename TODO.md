@@ -4,17 +4,20 @@
 
 The screens follow AxeOS (ESP-Miner) except for the following.
 
-### Screens not ported
-
-- **Self-test**: results of the factory self-test, and its long-press reset.
-- **Firmware update**: file name and progress of an OTA update.
-
 ### Behaviour
 
-- **Slide animation**: AxeOS slides each new carousel screen in from the right (128 refresh periods
-  / 8).
-- **Rotation** 90° and 270°: the OLED takes 0° and 180° only, the LCD turns 180°.
-- **Display type**: the setting is kept, the board's display is used.
+- **Slide animation**: the OLED slides each new screen in from the right as AxeOS does (528 ms);
+  the LCD changes at once (AxeOS slides there too, except onto the statistics screen).
+- **Rotation**: every rotation on both displays (90° turns the image a quarter turn
+  counter-clockwise, as ESP-Miner's, checked side by side in bitaxe-emu). On the LCD turned 90° or
+  270°, the statistics screen keeps ESP-Miner's layout: the background centred and cut, the labels
+  at their landscape places (ESP-Miner 2.15.4 itself leaves part of that panel unwritten there:
+  its offsets stay those of landscape).
+- **Display type**: every one of AxeOS's: `NONE` keeps the display off, `SSD1309 (128x64)` and
+  the SH1107 types drive those panels. Checked in bitaxe-emu (`BITAXE_EMU_OLED`), the SH1107 side
+  by side with ESP-Miner 2.15.4 on the same model (same layout, same reversed image without the
+  invert setting); not on a real SH1107, whose wiring to the commons (display offset) the model
+  leaves out.
 
 ## Web interface: what still differs from AxeOS
 
@@ -23,55 +26,97 @@ labels and formats, not its exact look.
 
 ### Pages
 
-- **Dashboard**: no layout editing (widgets, wide view), no sensitive-data toggle, no confetti. The
-  Hashrate Registers card shows each domain's hashrate over the last 5 s with a marker at its
-  nominal rate, not AxeOS's sparkline history. The chart is drawn on the device: hashrate and
-  ASIC temperature only, no series choice, no tooltips.
-- **Pool**: one pool saved at a time, no TLS or certificate, no quick links to the pool
-  dashboards. Stratum V2: the chips roll the version of a job whose pool forbids it (only
-  logged); AxeOS sends that job without version rolling. A standard-channel job goes to the chips once: a
-  chip has swept all it will sweep of a job after its "version epoch" (`2^16 / sub-cores × 2 ×
-  HASH_COUNTING_NUMBER / 25 MHz`, as measured on stock chains; about 210 s for one BM1370 at
-  525 MHz, about 35 s for the six of a GammaHex) and then hashes the same headers again, so the
-  job should be sent again with ntime + 1 each epoch until the pool's next job.
+- **Dashboard**: the layout is edited with buttons and drag and drop on a grid of 12 columns
+  (order, width, hidden widgets, reset, wide view), where AxeOS's gridstack also sets heights;
+  kept in the browser under its own key, as the two formats differ. The Hashrate Registers
+  sparklines keep their 30 samples in the page (lost on a reload, as AxeOS's). The chart (drawn
+  in the browser, AxeOS's unit groups per axis, legend toggles, a tooltip) is an SVG of lines,
+  not Chart.js.
+- **Pool**: Save All saves each opened pool (one request each, so certificates fit) then the
+  selection, where AxeOS sends one PATCH. TLS (Stratum V1) is TLS 1.3 only, with a P-256 key
+  exchange (`embedded-tls`): a pool serving only TLS 1.2 can't be reached (none found so far:
+  public-pool serves 1.3); mode 1 trusts 15 common roots, not ESP-IDF's whole bundle; not on the
+  `devkit` (its 2.5 MB partitions can't take the 440 KB).
 - **DATUM**: shares go at the pool's minimum difficulty only (the gateway gives each miner its
   own vardiff); one coinbase variant (3, up to 6.5 KB); no subsidy-only job while a new block's
   template loads; node over plain HTTP with user and password (no cookie file, no TLS: a node
-  behind HTTPS only, such as StartOS's, needs a TLS 1.3 layer under the node socket,
-  `embedded-tls`; `embedded-bitcoin-rpc` takes any stream); nothing on the screens or a status
+  behind HTTPS only, such as StartOS's (TLS 1.3, P-256, an Ed25519 server key), needs the TLS
+  layer of the pool session kept open across RPC calls, Ed25519 signatures added to its check;
+  `embedded-bitcoin-rpc` takes any stream); nothing on the screens or a status
   page about the DATUM session (pool message, prime id, template size, transactions left out).
   Checked against datum-client's test pool, a regtest node, the emulator, and a mainnet node
   (BIP 23 proposal of a job's block, `datum_mainnet`), not yet with real shares on OCEAN. Needs
   PSRAM: not on the `devkit`.
-- **Update**: no GitHub release check, no firmware integrity check against the release (the
-  checksum endpoint exists), no custom web UI (`useCustomWWW`, `OTAWWW`: the pages are part of the
-  firmware).
-- **Swarm**: list view only, no sorting, no edit modal for the other devices, no family colours.
-- **Theme**: 20 accent colours instead of 50.
+- **Update**: the release check and the integrity check look up `bitaxeorg/esp-miner-rs` on
+  GitHub, asset `esp-miner-rs-bitaxe-<board>.bin`, tag `<version>` or `v<version>` (no release
+  published yet). The custom web interface (`useCustomWWW`, `OTAWWW`) serves a SPIFFS image of
+  ESP-Miner's layout (64-byte names); checked with AxeOS 2.14.2's `www.bin`, which runs on the
+  API.
+- **Swarm**: AxeOS's list and grid views, refresh interval (5–30 s) and edit modal's settings;
+  in the grid view the sort is the list view's (no sort control of its own).
 - **Logs**: the lines of the firmware's own text log (48 lines), polled every second, not the
   ESP-IDF log stream.
 
 ### API
 
-- **WebSockets** `/api/ws` (logs) and `/api/ws/live` (live data): not implemented; the pages poll.
-- **Missing data** in `/api/system/info`: rejected share reasons, the per-chip `errorCount` of
-  `hashrateMonitor`, coinbase outputs, value and payout
-  status, pool banner, share batching, CPU usage, heap statistics beyond the free heap, reset
-  reason, IPv6, total uptime across reboots (= uptime), power and hardware faults, second fan.
-- **Statistics**: 300 samples taken at the data logging interval; AxeOS keeps 720, sampled every
-  second and thinned.
-- **Hostname**: applied at the next restart; AxeOS applies it at once.
-- **Frequency and voltage** changes apply at once by bringing the chips up again, or by powering
-  them again for the voltage; AxeOS changes them without interrupting.
-- **NTP** time sync: the setting is kept, not used; the time is only taken from `pool.ntp.org`
-  for a Stratum V2 pool with an authority public key.
+- **Missing data** in `/api/system/info`: IPv6 is the link-local address only, as AxeOS's (no
+  SLAAC address), not reached over IPv6 yet (the emulator routes IPv4 only). `cpuUsage` counts
+  the executor's tasks, not the radio driver's threads (ESP-Miner's counts every FreeRTOS
+  task).
+- **Frequency**: a change is ramped live by the firmware (a model of the chips beside the chain,
+  frames written between chain calls); bm13xx-chain could do it itself with a `set_hash_freq`
+  that also rewrites the hash counting number once version rolling is on, and a live
+  `set_ticket_difficulty` (its own ticket difficulty stays at the bring-up's meanwhile; only its
+  `nonce-check` feature and helpers the firmware doesn't call read it).
+
+### Mining
+
+- **ASIC difficulty** follows the expected hashrate at each bring-up, as in ESP-Miner.
+- **Job rolling**: a Stratum V2 standard job comes again each second with its ntime moved on
+  (the chips never re-hash the same headers); ESP-Miner rolls BIP 323 version bits in software
+  instead, and gives each job a timeout from the chain's hashrate.
+- **BM1397** (Max): midstate jobs are built by the firmware (`miner_core::midstate`, sent
+  through the shared UART), checked on the host against ESP-Miner's midstate vector and the
+  genesis block; in bitaxe-emu the chip takes them (one every 60 ms) but hashes none, so no
+  nonce has come back through this path yet. bm13xx-chain's `send_job` still sends zeroed
+  midstates.
+- **Pools**: on the fallback, the primary is checked every 30 s with a TCP connection and taken
+  back once it answers (then checked half as often each time it fails again, up to 8 min);
+  ESP-Miner runs a whole session on the primary beside the fallback's, and switches once it gives
+  work.
+- **Self-test**: ported, with its screen and long-press reset; in bitaxe-emu it runs to its
+  verdict and fails the total hashrate (the emulated chips find no nonce at real rates, as with
+  ESP-Miner), so the passing path has not run yet. Not run on hardware.
+
+### Accessories
+
+- **BAP**, the Bitaxe Accessory Port: ported (`bap.rs`, boards with the original pins), checked in
+  bitaxe-emu with a test accessory on `BITAXE_EMU_BAP_PORT`; not yet with a real accessory.
+- **BLE setup**: ESP-Miner's service (same UUIDs, fields, commands and statuses), on every board
+  but the `devkit`. bitaxe-emu has no Bluetooth link layer: the service starts and advertises
+  there (`Bitaxe-17AF`, as ESP-Miner on the same chip) beside the setup access point, but no client
+  has connected yet; the setup logic is tested on the host. Not yet with a phone.
+
+### Board description
+
+- **One image per board**: ESP-Miner runs one image on every board, which it finds from its
+  `boardversion` in the NVS (written at the factory) and whose parts the NVS may change
+  (`devicemodel`, `asicmodel`, `EMC2101`/`EMC2103`/`EMC2302`, `TPS546`, `DS4432U`, `INA260`,
+  `TMP1075`). esp-miner-rs builds an image per board, its parts driver types chosen at build:
+  those keys are not read. The board's values the NVS may set are taken, as ESP-Miner does
+  (`settings::BoardValues`, read only): `temp_offset`, `power_cons_tgt`, `nominal_voltage`,
+  `emc_int_temp`, `emc_ideality_f`, `emc_beta_comp`, `asic_enable`, `plug_sense` (the DC jack's
+  sense on GPIO12 of the DAC boards), every `tps546_*` but `tps546_vout_cmd` (an initial output
+  the core voltage replaces at power-on, in ESP-Miner too). Checked in bitaxe-emu with values
+  written into the NVS of the image. Its other NVS keys, every key of `/api/system/info` and
+  `/api/system/asic`, and every HTTP route are esp-miner-rs's too (compared on 2026-11-22 with
+  ESP-Miner `master`).
 
 ### Network
 
-- **mDNS**: answers `<hostname>.local` only; AxeOS also announces `_http._tcp` with its TXT
-  records, and renames itself on a name conflict.
-- **Setup access point**: goes off when the station gets an address, even with a client connected
-  to it.
+- **mDNS**: the name check before answering (a one-shot query, then `-xxxx` from the MAC on a
+  conflict, as AxeOS) and the `_http._tcp` service (subtype `_axeos`, TXT records) are not yet
+  seen on a real network: the emulator does not route multicast.
 
 ### Before a release
 
