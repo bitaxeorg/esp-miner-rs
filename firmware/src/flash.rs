@@ -100,11 +100,12 @@ impl NorFlash for NvsFlash<'_> {
     const ERASE_SIZE: usize = FlashStorage::ERASE_SIZE;
 
     fn erase(&mut self, from: u32, to: u32) -> Result<(), Self::Error> {
-        self.0.erase(from, to)
+        NorFlash::erase(self.0, from, to)
     }
 
+    // `FlashStorage::write` itself reads, erases and rewrites the whole sector
     fn write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), Self::Error> {
-        self.0.write(offset, bytes)
+        NorFlash::write(self.0, offset, bytes)
     }
 }
 

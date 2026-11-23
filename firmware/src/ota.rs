@@ -305,8 +305,8 @@ async fn write_www<R: Read>(body: &mut R, total: usize) -> Result<(), &'static s
         {
             let mut guard = flash::lock().await;
             let storage = guard.as_mut().ok_or("Flash unavailable")?;
-            storage
-                .write(region.offset + written as u32, &sector)
+            // into the sector erased above (`FlashStorage::write` would erase it again)
+            NorFlash::write(storage, region.offset + written as u32, &sector)
                 .map_err(|_| "Write Error")?;
         }
         written += filled;
