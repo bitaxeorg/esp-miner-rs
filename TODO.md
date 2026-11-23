@@ -93,9 +93,12 @@ labels and formats, not its exact look.
 - **BAP**, the Bitaxe Accessory Port: ported (`bap.rs`, boards with the original pins), checked in
   bitaxe-emu with a test accessory on `BITAXE_EMU_BAP_PORT`; not yet with a real accessory.
 - **BLE setup**: ESP-Miner's service (same UUIDs, fields, commands and statuses), on every board
-  but the `devkit`. bitaxe-emu has no Bluetooth link layer: the service starts and advertises
-  there (`Bitaxe-17AF`, as ESP-Miner on the same chip) beside the setup access point, but no client
-  has connected yet; the setup logic is tested on the host. Not yet with a phone.
+  but the `devkit`. Checked on the devkit (`--features=devkit,ble`) on 2026-11-23 against a BlueZ
+  client: discovery, reads, writes and refusals, every command and status, `APPLY` and `RESTART`,
+  the values kept after the restart. Not yet with a phone app, nor on a Bitaxe.
+- **Station on hardware**: the devkit could not join the network of the maintainer's `.envrc`
+  (absent from its 2.4 GHz scan, with or without BLE), so the station, the web interface and the
+  pool session have run only in bitaxe-emu.
 
 ### Board description
 
