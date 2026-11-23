@@ -310,20 +310,12 @@ async fn exchange(
             _ => continue,
         };
         match event {
-            GattEvent::Read(read) => match server.field(read.handle()) {
-                Some(field) => {
-                    let mut value = heapless::Vec::<u8, 80>::new();
-                    let _ = value.extend_from_slice(setup.borrow().value(field).as_bytes());
-                    if let Ok(reply) = read.accept_unprocessed(value.as_slice()) {
-                        reply.send().await;
-                    }
+            // the attribute table holds the setup state's values (`store`)
+            GattEvent::Read(read) => {
+                if let Ok(reply) = read.accept() {
+                    reply.send().await;
                 }
-                None => {
-                    if let Ok(reply) = read.accept() {
-                        reply.send().await;
-                    }
-                }
-            },
+            }
             GattEvent::Write(write) => {
                 let Some(field) = server.field(write.handle()) else {
                     if let Ok(reply) = write.accept() {
@@ -351,8 +343,10 @@ async fn exchange(
                     apply(setup).await;
                 }
                 if result.is_ok() {
+                    for field in miner_core::ble_setup::FIELDS {
+                        store(server, field, setup.borrow().value(field));
+                    }
                     let status = String::from(setup.borrow().status());
-                    store(server, Field::Status, &status);
                     let mut value = heapless::Vec::<u8, 64>::new();
                     let _ = value.extend_from_slice(status.as_bytes());
                     let _ = server.setup.status.notify(connection, &value, true).await;
