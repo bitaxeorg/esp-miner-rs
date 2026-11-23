@@ -99,6 +99,9 @@ enum SessionError {
     Node(embedded_bitcoin_rpc::Error),
     /// DATUM needs PSRAM, and this module has none.
     NoPsram,
+    /// This firmware is built without DATUM.
+    #[cfg(not(feature = "datum"))]
+    NoDatum,
     /// The DATUM pool key isn't 128 hex digits.
     DatumKey,
     /// A DATUM pool without a Bitcoin node.
@@ -130,6 +133,8 @@ impl defmt::Format for SessionError {
             Self::Datum(e) => defmt::write!(fmt, "DATUM error: {}", e),
             Self::Node(e) => defmt::write!(fmt, "Bitcoin node error: {}", e),
             Self::NoPsram => defmt::write!(fmt, "DATUM needs PSRAM"),
+            #[cfg(not(feature = "datum"))]
+            Self::NoDatum => defmt::write!(fmt, "DATUM is not built into this firmware"),
             Self::DatumKey => defmt::write!(fmt, "invalid DATUM pool key"),
             Self::NoNode => defmt::write!(fmt, "no Bitcoin node for DATUM"),
             #[cfg(feature = "tls")]
@@ -157,6 +162,8 @@ impl core::fmt::Display for SessionError {
             Self::Datum(e) => write!(f, "DATUM error: {e:?}"),
             Self::Node(e) => write!(f, "Bitcoin node error: {e:?}"),
             Self::NoPsram => f.write_str("DATUM needs PSRAM"),
+            #[cfg(not(feature = "datum"))]
+            Self::NoDatum => f.write_str("DATUM is not built into this firmware"),
             Self::DatumKey => f.write_str("invalid DATUM pool key"),
             Self::NoNode => f.write_str("no Bitcoin node for DATUM"),
             #[cfg(feature = "tls")]
@@ -319,12 +326,11 @@ pub async fn pool_task(
         let (rx, tx) = (&mut rx_buf[..], &mut tx_buf[..]);
         let session = async {
             let Err(e) = if pool.is_datum() {
-                // the DATUM session needs PSRAM: not built for modules without it
                 #[cfg(feature = "datum")]
                 let ended =
                     datum::session(stack, pool, psram.as_deref_mut(), &mut authorized).await;
                 #[cfg(not(feature = "datum"))]
-                let ended = Err::<Infallible, _>(SessionError::NoPsram);
+                let ended = Err::<Infallible, _>(SessionError::NoDatum);
                 ended
             } else if pool.is_sv2() {
                 sv2::session(stack, rx, tx, pool, &mut authorized).await
