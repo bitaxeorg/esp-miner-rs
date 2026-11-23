@@ -17,6 +17,7 @@ bm1368 = { version = "0.4.1", features = ["defmt"], optional = true }
 bm1370 = { version = "0.4.1", features = ["defmt"], optional = true }
 bm1372 = { version = "0.4.1", features = ["defmt"], optional = true }
 bm1397 = { version = "0.4.0", features = ["defmt"], optional = true }
+bm13xx-asic = { version = "0.4.1", features = ["defmt"] }
 bm13xx-chain = { version = "0.4.3", features = ["defmt"] }
 bm13xx-protocol = { version = "0.4.0", features = ["defmt"] }
 bounded-integer = "0.6"
@@ -40,7 +41,7 @@ edge-nal-embassy = { version = "0.9.0", default-features = false, features = [
     "udp",
 ] }
 embassy-embedded-hal = { version = "0.6.0", features = ["defmt"] }
-embassy-executor = { version = "0.10.0", features = ["defmt"] }
+embassy-executor = { version = "0.10.0", features = ["defmt", "trace"] }
 embassy-futures = "0.1.2"
 embassy-net = { version = "0.9.1", features = [
     "defmt",
@@ -49,6 +50,7 @@ embassy-net = { version = "0.9.1", features = [
     "dns",
     "multicast",
     "medium-ethernet",
+    "proto-ipv6",
     "tcp",
     "udp",
 ] }
@@ -59,7 +61,16 @@ embedded-hal-async = { version = "1.0.0", features = ["defmt-03"] }
 embedded-io = "0.7.1"
 embedded-storage = "0.3.1"
 embedded-bitcoin-rpc = { version = "0.1", features = ["defmt"] }
+critical-section = "1.2"
 embedded-io-async = "0.7.0"
+embedded-tls = { version = "0.19", default-features = false, features = ["defmt", "rustpki", "p384", "rsa"], optional = true }
+trouble-host = { version = "0.7", default-features = false, features = ["defmt", "peripheral", "gatt", "derive", "default-packet-pool-mtu-128", "default-packet-pool-size-8"], optional = true }
+bt-hci = { version = "0.9", default-features = false, features = ["defmt"], optional = true }
+# The TLS server's signature, checked with the crates and versions embedded-tls uses.
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "sha256"], optional = true }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "sha384"], optional = true }
+rsa = { version = "0.9.9", default-features = false, features = ["sha2"], optional = true }
+sha2 = { version = "0.10", default-features = false, optional = true }
 emc2101 = { version = "4.2.0", default-features = false, optional = true, features = [
     "async",
     "defmt",
@@ -69,7 +80,7 @@ emc2103 = { version = "0.1.0", default-features = false, optional = true, featur
     "defmt",
 ] }
 emc230x = { version = "0.8.0", optional = true }
-esp-alloc = { version = "0.11.0", features = ["defmt", "esp32s3"] }
+esp-alloc = { version = "0.11.0", features = ["defmt", "esp32s3", "alloc-hooks"] }
 esp-backtrace = { version = "0.20.0", features = [
     "defmt",
     "esp32s3",
@@ -100,7 +111,7 @@ ina260 = { version = "0.4.0", features = [
     "defmt",
 ], git = "https://github.com/Georges760/ina260.git", rev = "30dd697cf20ab7fc1f6e55d22823adf18afc86b0", optional = true }
 miner-core = { path = "../miner-core", features = ["defmt"] }
-picoserve = { version = "0.21.0", features = ["defmt", "embassy"] }
+picoserve = { version = "0.21.0", features = ["defmt", "embassy", "ws"] }
 pmbus-adapter = { version = "0.1.0", optional = true }
 ssd1306 = { version = "0.10.0", optional = true, features = ["async"] }
 rand_core = "0.6"
@@ -132,39 +143,45 @@ miniz_oxide = "0.8.9"
 [features]
 # A board by its number, as printed on it: exactly one (see src/board.rs). Each enables the
 # board's parts listed at the end.
-bitaxe-102 = ["asic-bm1397", "display-oled", "fan-emc2101", "vcore-dac"]
-bitaxe-201 = ["asic-bm1366", "asic-temp-internal", "display-oled", "fan-emc2101", "vcore-dac"]
-bitaxe-202 = ["asic-bm1366", "asic-temp-internal", "display-oled", "fan-emc2101", "vcore-dac"]
-bitaxe-205 = ["asic-bm1366", "asic-temp-internal", "display-oled", "fan-emc2101", "vcore-dac"]
-bitaxe-302 = ["asic-bm1366", "display-oled", "fan-emc2302", "vcore-tps546"]
-bitaxe-303 = ["asic-bm1366", "display-oled", "fan-emc2302", "vcore-tps546"]
-bitaxe-207 = ["asic-bm1366", "display-oled", "fan-emc2101", "vcore-tps546"]
-bitaxe-400 = ["asic-bm1368", "asic-temp-internal", "display-oled", "fan-emc2101", "vcore-dac"]
-bitaxe-401 = ["asic-bm1368", "asic-temp-internal", "display-oled", "fan-emc2101", "vcore-dac"]
-bitaxe-402 = ["asic-bm1368", "display-oled", "fan-emc2101", "vcore-tps546"]
-bitaxe-403 = ["asic-bm1368", "display-oled", "fan-emc2101", "vcore-tps546"]
-bitaxe-600 = ["asic-bm1370", "display-oled", "fan-emc2101", "vcore-tps546"]
-bitaxe-601 = ["asic-bm1370", "display-oled", "fan-emc2101", "vcore-tps546"]
-bitaxe-602 = ["asic-bm1370", "display-oled", "fan-emc2101", "vcore-tps546"]
-bitaxe-603 = ["asic-bm1370", "display-oled", "fan-emc2101", "vcore-tps546"]
-bitaxe-650 = ["asic-bm1370", "display-oled", "fan-emc2101", "vcore-tps546"]
-bitaxe-701 = ["asic-bm1368", "display-oled", "fan-emc2302", "vcore-tps546"]
-bitaxe-702 = ["asic-bm1368", "display-oled", "fan-emc2302", "vcore-tps546"]
-bitaxe-801 = ["asic-bm1370", "display-oled", "fan-emc2103", "vcore-tps546"]
+bitaxe-102 = ["asic-bm1397", "ble", "datum", "display-oled", "fan-emc2101", "tls", "vcore-dac"]
+bitaxe-201 = ["asic-bm1366", "ble", "asic-temp-internal", "datum", "display-oled", "fan-emc2101", "tls", "vcore-dac"]
+bitaxe-202 = ["asic-bm1366", "ble", "asic-temp-internal", "datum", "display-oled", "fan-emc2101", "tls", "vcore-dac"]
+bitaxe-205 = ["asic-bm1366", "ble", "asic-temp-internal", "datum", "display-oled", "fan-emc2101", "tls", "vcore-dac"]
+bitaxe-302 = ["asic-bm1366", "ble", "datum", "display-oled", "fan-emc2302", "tls", "vcore-tps546"]
+bitaxe-303 = ["asic-bm1366", "ble", "datum", "display-oled", "fan-emc2302", "tls", "vcore-tps546"]
+bitaxe-207 = ["asic-bm1366", "ble", "datum", "display-oled", "fan-emc2101", "tls", "vcore-tps546"]
+bitaxe-400 = ["asic-bm1368", "ble", "asic-temp-internal", "datum", "display-oled", "fan-emc2101", "tls", "vcore-dac"]
+bitaxe-401 = ["asic-bm1368", "ble", "asic-temp-internal", "datum", "display-oled", "fan-emc2101", "tls", "vcore-dac"]
+bitaxe-402 = ["asic-bm1368", "ble", "datum", "display-oled", "fan-emc2101", "tls", "vcore-tps546"]
+bitaxe-403 = ["asic-bm1368", "ble", "datum", "display-oled", "fan-emc2101", "tls", "vcore-tps546"]
+bitaxe-600 = ["asic-bm1370", "ble", "datum", "display-oled", "fan-emc2101", "tls", "vcore-tps546"]
+bitaxe-601 = ["asic-bm1370", "ble", "datum", "display-oled", "fan-emc2101", "tls", "vcore-tps546"]
+bitaxe-602 = ["asic-bm1370", "ble", "datum", "display-oled", "fan-emc2101", "tls", "vcore-tps546"]
+bitaxe-603 = ["asic-bm1370", "ble", "datum", "display-oled", "fan-emc2101", "tls", "vcore-tps546"]
+bitaxe-650 = ["asic-bm1370", "ble", "datum", "display-oled", "fan-emc2101", "tls", "vcore-tps546"]
+bitaxe-701 = ["asic-bm1368", "ble", "datum", "display-oled", "fan-emc2302", "tls", "vcore-tps546"]
+bitaxe-702 = ["asic-bm1368", "ble", "datum", "display-oled", "fan-emc2302", "tls", "vcore-tps546"]
+bitaxe-801 = ["asic-bm1370", "ble", "datum", "display-oled", "fan-emc2103", "tls", "vcore-tps546"]
 bitaxe-1201 = [
     "asic-bm1372",
     "asic-enable",
+    "ble",
+    "datum",
     "display-st7789",
     "fan-emc2103",
     "pins-color",
+    "tls",
     "vcore-tps546",
 ]
 bitaxe-1300 = [
     "asic-bm1370",
     "asic-enable",
+    "ble",
+    "datum",
     "display-st7789",
     "fan-emc2103",
     "pins-color",
+    "tls",
     "vcore-tps546",
 ]
 # An ESP32-S3 module alone (no ASIC, regulator, fan or display): Wi-Fi, web interface, settings,
@@ -207,6 +224,12 @@ pins-color = []
 vcore-dac = ["dep:ds4432", "dep:ina260"]
 # TPS546D24A buck over PMBus.
 vcore-tps546 = ["dep:pmbus-adapter", "dep:smbus-adapter", "dep:tps546"]
+# Stratum V1 over TLS: about 440 KB of application, more than the 8 MB modules' partitions hold.
+tls = ["dep:embedded-tls", "dep:p256", "dep:p384", "dep:rsa", "dep:sha2"]
+# DATUM sessions, which keep their block templates in PSRAM.
+datum = []
+# The setup service over Bluetooth LE while the setup access point is on.
+ble = ["dep:trouble-host", "dep:bt-hci", "esp-radio/ble", "esp-radio/coex"]
 
 [profile.dev]
 # Rust debug is too slow.
@@ -221,3 +244,19 @@ incremental = false
 lto = 'fat'
 opt-level = 3
 overflow-checks = false
+
+# The TLS crates check certificates once per connection: size matters more than speed.
+[profile.release.package.p384]
+opt-level = "z"
+[profile.release.package.primeorder]
+opt-level = "z"
+[profile.release.package.p256]
+opt-level = "z"
+[profile.release.package.num-bigint-dig]
+opt-level = "z"
+[profile.release.package.rsa]
+opt-level = "z"
+[profile.release.package.der]
+opt-level = "z"
+[profile.release.package.embedded-tls]
+opt-level = "z"

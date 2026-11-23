@@ -103,28 +103,60 @@ impl<State, PathParameters> Layer<State, PathParameters> for OriginCheck {
     }
 }
 
-/// Writes a pool entry as the API shows it: with its id, the password hidden.
+/// The members of a pool entry the API shows, with their values when the entry lacks them.
+const POOL_DEFAULTS: [(&str, &str); 14] = [
+    ("stratumProtocol", "\"SV1\""),
+    ("stratumURL", "\"\""),
+    ("stratumPort", "3333"),
+    ("stratumUser", "\"\""),
+    ("stratumPassword", "\"x\""),
+    ("stratumSuggestedDifficulty", "1000"),
+    ("stratumExtranonceSubscribe", "false"),
+    ("stratumTLS", "0"),
+    ("stratumCert", "\"x\""),
+    ("stratumDecodeCoinbase", "true"),
+    ("stratumShareWarning", "true"),
+    ("stratumV2ChannelType", "\"extended\""),
+    ("stratumV2AuthorityPubkey", "\"\""),
+    ("stratumV2RequireAuth", "false"),
+];
+
+/// Calls `f` with each member of a pool entry, (name, raw value): those it has, then the
+/// defaults of those it lacks.
+fn pool_members(entry: &str, mut f: impl FnMut(&str, &str)) {
+    for (key, value) in members(entry).filter_map(Result::ok) {
+        f(&key[1..key.len() - 1], value);
+    }
+    for (name, value) in POOL_DEFAULTS {
+        let present = members(entry)
+            .filter_map(Result::ok)
+            .any(|(key, _)| &key[1..key.len() - 1] == name);
+        if !present {
+            f(name, value);
+        }
+    }
+}
+
+/// Writes a pool entry as the API shows it: with its id, the passwords hidden.
 fn write_pool<W: core::fmt::Write>(json: &mut JsonWriter<W>, id: usize, entry: &str) {
     json.begin_object().field_num("id", id);
-    for (key, value) in members(entry).filter_map(Result::ok) {
-        let name = &key[1..key.len() - 1];
+    pool_members(entry, |name, value| {
         if name == "stratumPassword" || name == "datumNodePassword" {
             json.field_str(name, HIDDEN_PASSWORD);
         } else {
             json.key(name).raw(value);
         }
-    }
+    });
     json.end_object();
 }
 
 /// The legacy fields of the primary and fallback pools: `prefix` + member name, e.g.
-/// `fallbackStratumURL`.
+/// `fallbackStratumURL`. An empty slot gives the defaults.
 fn write_legacy_pool<W: core::fmt::Write>(json: &mut JsonWriter<W>, prefix: &str, entry: &str) {
-    for (key, value) in members(entry).filter_map(Result::ok) {
-        let name = &key[1..key.len() - 1];
+    pool_members(entry, |name, value| {
         if name == "stratumPassword" || name == "stratumV2RequireAuth" || name.starts_with("datum")
         {
-            continue;
+            return;
         }
         let mut full = heapless::String::<48>::new();
         match prefix {
@@ -140,7 +172,7 @@ fn write_legacy_pool<W: core::fmt::Write>(json: &mut JsonWriter<W>, prefix: &str
             }
         }
         json.key(&full).raw(value);
-    }
+    });
 }
 
 fn ipv4(stack_ip: Option<embassy_net::Ipv4Cidr>) -> heapless::String<16> {
@@ -156,9 +188,17 @@ pub async fn info_json() -> String {
     let s: Status = status::get();
     let set: Settings = settings::get();
     let partitions = ota::partitions().await;
-    let ip = ipv4(status::with(|s| s.ipv4));
+    let station = status::with(|s| s.ipv4);
+    let ip = ipv4(station);
+    // the link-local address, once the station is connected
+    let mut ipv6 = String::new();
+    if station.is_some() {
+        let _ = write!(ipv6, "{}", super::station_ipv6());
+    }
     let rssi = net::wifi_rssi();
     let uptime = Instant::now().as_secs();
+    let (heap_free, heap_min_free) = crate::system::heap();
+    let total_hashes = crate::system::total_hashes(s.total_hashes);
     let mut out = String::with_capacity(6144);
     let mut j = JsonWriter::new(&mut out);
     let opt = |v: Option<f32>| v.map_or(0.0, f64::from);
@@ -188,7 +228,7 @@ pub async fn info_json() -> String {
         .field_float("expectedHashrate", f64::from(s.expected_hashrate_ghs))
         .field_float("fanspeed", f64::from(s.fan_percent))
         .field_num("fanrpm", s.fan_rpm.unwrap_or(0))
-        .field_num("fan2rpm", 0)
+        .field_num("fan2rpm", s.fan2_rpm.unwrap_or(0))
         .field_float("hashRate", f64::from(s.hashrate_ghs))
         .field_float("hashRate_1m", f64::from(s.hashrate_1m))
         .field_float("hashRate_10m", f64::from(s.hashrate_10m))
@@ -206,10 +246,12 @@ pub async fn info_json() -> String {
         )
         .field_num("bestSessionDiff", s.best_difficulty as u64)
         .field_float("poolDifficulty", s.pool_difficulty)
+        .field_num("asicDifficulty", crate::asic::asic_difficulty_now())
         .field_float("responseTime", opt(s.response_time_ms))
         .field_float("responseTimeMin", opt(s.response_time_min_ms))
         .field_float("responseTimeMax", opt(s.response_time_max_ms))
-        .field_num("responseShareBatch", 1)
+        .field_num("responseShareBatch", s.share_batch)
+        .field_float("processTime", opt(s.process_time_ms))
         .field_num("workReceived", s.work_received)
         .field_num("blockFound", s.block_found)
         .field_bool("showNewBlock", s.show_new_block)
@@ -222,40 +264,58 @@ pub async fn info_json() -> String {
             s.coinbase.as_ref().map_or("", |c| c.scriptsig.as_str()),
         )
         .field_num("networkDifficulty", s.network_difficulty as u64)
-        .field_num("coinbaseValueTotalSatoshis", 0)
-        .field_num("coinbaseValueUserSatoshis", 0)
-        .field_str("coinbasePayoutStatus", "unknown")
-        .field_num("freeHeap", stats::free_heap())
-        .field_num("freeHeapInternal", stats::free_heap())
-        .field_num("freeHeapSpiram", 0)
-        .field_num("minFreeHeap", 0)
-        .field_num("maxAllocHeap", 0)
+        .field_num(
+            "coinbaseValueTotalSatoshis",
+            s.coinbase.as_ref().map_or(0, |c| c.total_value),
+        )
+        .field_num(
+            "coinbaseValueUserSatoshis",
+            s.coinbase.as_ref().map_or(0, |c| c.user_value),
+        )
+        .field_str(
+            "coinbasePayoutStatus",
+            s.coinbase.as_ref().map_or("unknown", |c| c.payout.as_str()),
+        )
+        .field_num("freeHeap", heap_free + crate::system::free_psram())
+        .field_num("freeHeapInternal", heap_free)
+        .field_num("freeHeapSpiram", crate::system::free_psram())
+        .field_num("minFreeHeap", heap_min_free)
+        .field_num("maxAllocHeap", crate::system::largest_free_block())
         .field_num("uptimeSeconds", uptime)
-        .field_num("totalUptimeSeconds", uptime)
-        .field_float("totalHashes", s.total_hashes)
+        .field_num("totalUptimeSeconds", crate::system::total_uptime())
+        .field_float("totalHashes", total_hashes)
         .field_float(
             "totalLog2Work",
-            if s.total_hashes > 0.0 {
-                libm_log2(s.total_hashes)
+            if total_hashes > 0.0 {
+                libm_log2(total_hashes)
             } else {
                 0.0
             },
         )
-        .field_num("cpuUsage", 0)
+        .field_float("cpuUsage", f64::from(crate::cpu::usage()))
         .field_bool("miningPaused", s.mining_paused)
         .field_num("overheat_mode", u8::from(set.overheat_mode))
         .field_str("wifiStatus", &s.wifi_status)
         .field_num("wifiRSSI", rssi.unwrap_or(0));
+    if let Some(fault) = s.power_fault {
+        j.field_str("power_fault", fault);
+    }
+    if let Some(fault) = &s.hardware_fault {
+        j.field_str("hardware_fault", fault);
+    }
     j.field_str("version", VERSION)
-        .field_str("axeOSVersion", "Unified")
+        .field_str("axeOSVersion", &super::www::axeos_version())
         .field_str("idfVersion", "none (Rust)")
         .field_str("boardVersion", env!("BOARD_VERSION"))
         .field_num("maxPower", board::MAX_POWER_W)
-        .field_num("nominalVoltage", board::NOMINAL_VOLTAGE_V)
+        .field_num("nominalVoltage", board::nominal_voltage_v())
         .field_num("smallCoreCount", board::SMALL_CORE_COUNT)
         .field_str("ASICModel", board::ASIC_MODEL)
-        .field_num("isPSRAMAvailable", 0)
-        .field_str("resetReason", "unknown")
+        .field_num(
+            "isPSRAMAvailable",
+            u8::from(crate::system::psram_size() > 0),
+        )
+        .field_str("resetReason", crate::system::reset_reason())
         .field_str(
             "runningPartition",
             partitions
@@ -267,7 +327,7 @@ pub async fn info_json() -> String {
         .field_str("hostname", &set.hostname)
         .field_str("ssid", &set.ssid)
         .field_str("ipv4", &ip)
-        .field_str("ipv6", "")
+        .field_str("ipv6", &ipv6)
         .field_num("apEnabled", u8::from(s.ap_enabled))
         .field_num("useNTP", u8::from(set.use_ntp))
         .field_str(
@@ -279,7 +339,7 @@ pub async fn info_json() -> String {
             },
         )
         .field_str("primaryPoolError", &s.primary_pool_error)
-        .field_str("poolBanner", "")
+        .field_str("poolBanner", &s.pool_banner)
         .field_num("isUsingFallbackStratum", u8::from(s.using_fallback))
         .field_num("primaryPoolIndex", set.primary_pool_index)
         .field_num("secondaryPoolIndex", set.secondary_pool_index)
@@ -291,13 +351,10 @@ pub async fn info_json() -> String {
         }
     }
     j.end_array();
-    if let Some(primary) = set.pools.get(usize::from(set.primary_pool_index)) {
-        write_legacy_pool(&mut j, "", primary);
-    }
-    if let Some(secondary) = set.pools.get(usize::from(set.secondary_pool_index)) {
-        write_legacy_pool(&mut j, "fallbackStratum", secondary);
-    }
-    j.field_num("useCustomWWW", 0)
+    let slot = |i: u16| set.pools.get(usize::from(i)).map_or("", |e| e.as_str());
+    write_legacy_pool(&mut j, "", slot(set.primary_pool_index));
+    write_legacy_pool(&mut j, "fallbackStratum", slot(set.secondary_pool_index));
+    j.field_num("useCustomWWW", u8::from(set.use_custom_www))
         .field_num("overclockEnabled", u8::from(set.overclock_enabled))
         .field_str("display", &set.display)
         .field_num("rotation", set.rotation)
@@ -311,11 +368,32 @@ pub async fn info_json() -> String {
         .field_float("frequency", f64::from(set.frequency))
         .field_num("statsFrequency", set.stats_frequency)
         .field_num("statsLimit", STATS_LIMIT);
-    j.key("sharesRejectedReasons").begin_array().end_array();
+    j.key("sharesRejectedReasons").begin_array();
+    for (message, count) in &s.rejected_reasons {
+        j.begin_object()
+            .field_str("message", message)
+            .field_num("count", *count)
+            .end_object();
+    }
+    j.end_array();
     j.key("blockSignals").begin_array().end_array();
-    j.key("coinbaseOutputs").begin_array().end_array();
-    j.field_num("coinbaseOthersCount", 0)
-        .field_num("coinbaseOthersValueSatoshis", 0);
+    j.key("coinbaseOutputs").begin_array();
+    for output in s.coinbase.iter().flat_map(|c| &c.outputs) {
+        j.begin_object()
+            .field_num("value", output.value)
+            .field_str("address", &output.address)
+            .field_num("isUserOutput", u8::from(output.is_user))
+            .end_object();
+    }
+    j.end_array();
+    j.field_num(
+        "coinbaseOthersCount",
+        s.coinbase.as_ref().map_or(0, |c| c.others_count),
+    )
+    .field_num(
+        "coinbaseOthersValueSatoshis",
+        s.coinbase.as_ref().map_or(0, |c| c.others_value),
+    );
     j.key("partitions").begin_array();
     for p in &partitions {
         j.begin_object()
@@ -352,6 +430,7 @@ pub async fn info_json() -> String {
     for chip in &s.chip_hashrates {
         j.begin_object()
             .field_float("total", f64::from(chip.total))
+            .field_num("errorCount", chip.error_count)
             .key("domains")
             .begin_array();
         for domain in &chip.domains {
@@ -451,9 +530,9 @@ impl RequestHandlerService for Statistics {
         let mut out = String::with_capacity(2048);
         let mut j = JsonWriter::new(&mut out);
         let now = Instant::now().as_millis() as u32;
-        if enabled {
-            stats::with_ring(|ring| ring.write_json(&mut j, &columns, now));
-        } else {
+        let written =
+            enabled && stats::with_ring(|ring| ring.write_json(&mut j, &columns, now)).is_some();
+        if !written {
             miner_core::stats::StatsRing::<1>::new().write_json(&mut j, &columns, now);
         }
         let _ = j.finish();
@@ -568,6 +647,9 @@ pub async fn apply_settings(body: &str) -> Result<patch::Changed, ()> {
         let saved = settings::update(|s| *s = copy.clone()).await;
         if changed.pools {
             crate::pool::RECONNECT.signal(());
+        }
+        if changed.hostname {
+            crate::net::HOSTNAME_CHANGED.signal(());
         }
         outcome = saved.map(|()| changed);
     }
@@ -767,7 +849,8 @@ impl RequestHandlerService for Ota {
             Reply::message(StatusCode::INTERNAL_SERVER_ERROR, "Not allowed in AP mode")
         } else {
             let mut body = request.body_connection.body().reader();
-            match ota::update(&mut body).await {
+            let total = body.content_length();
+            match ota::update(&mut body, total).await {
                 Ok(()) => {
                     restart_soon();
                     Reply::text(StatusCode::OK, "Firmware update complete, rebooting now!\n")
@@ -780,11 +863,33 @@ impl RequestHandlerService for Ota {
     }
 }
 
-pub async fn ota_www() -> Reply {
-    Reply::message(
-        StatusCode::BAD_REQUEST,
-        "The web interface is part of the firmware: update the firmware instead",
-    )
+/// `POST /api/system/OTAWWW`: a SPIFFS image of a web interface in the body.
+pub struct OtaWww;
+
+impl RequestHandlerService for OtaWww {
+    async fn call_request_handler_service<R: Read, W: ResponseWriter<Error = R::Error>>(
+        &self,
+        _state: &(),
+        _path_parameters: (),
+        mut request: Request<'_, R>,
+        response_writer: W,
+    ) -> Result<ResponseSent, W::Error> {
+        let reply = if status::with(|s| s.ap_enabled) {
+            Reply::message(StatusCode::INTERNAL_SERVER_ERROR, "Not allowed in AP mode")
+        } else {
+            let mut body = request.body_connection.body().reader();
+            let total = body.content_length();
+            match ota::update_www(&mut body, total).await {
+                Ok(()) => {
+                    restart_soon();
+                    Reply::text(StatusCode::OK, "WWW update complete, rebooting now!\n")
+                }
+                Err(e) => Reply::text(StatusCode::INTERNAL_SERVER_ERROR, e),
+            }
+        };
+        let connection = request.body_connection.finalize().await?;
+        reply.write_to(connection, response_writer).await
+    }
 }
 
 fn theme_json() -> String {

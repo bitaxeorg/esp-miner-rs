@@ -4,7 +4,7 @@
 
 use core::{
     fmt::Write as _,
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
 };
 
 use defmt::{debug, warn};
@@ -46,7 +46,7 @@ static SCAN_RESULT: Signal<CriticalSectionRawMutex, Option<Vec<Network, SCAN_MAX
 /// Signaled when the station gets an address: the access point goes off.
 static STATION_UP: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 /// Tasks waiting on [`STATION_ADDRESS`].
-const STATION_WAITERS: usize = 2;
+const STATION_WAITERS: usize = 3;
 /// The station's address, `None` without one. A stack keeps one waker for its configuration, so
 /// tasks waiting on it together wake each other in a loop: only [`address_task`] waits on the
 /// station stack, and the other tasks wait on this.
@@ -78,6 +78,9 @@ pub async fn station_down(station: &mut StationAddress) {
 }
 /// Signaled by a long press of the button: the access point goes on or off.
 pub static TOGGLE_AP: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Signaled when the host name changes: mDNS answers the new one at once (DHCP takes it at the
+/// next start).
+pub static HOSTNAME_CHANGED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
 /// RSSI of the access point the station is connected to (dBm), `None` when not connected.
 pub fn wifi_rssi() -> Option<i8> {
@@ -85,6 +88,19 @@ pub fn wifi_rssi() -> Option<i8> {
     // SAFETY: the Wi-Fi driver writes the RSSI to `rssi`, which outlives the call.
     let err = unsafe { esp_wifi_sys_esp32s3::include::esp_wifi_sta_get_rssi(&mut rssi) };
     (err == 0).then_some(rssi as i8)
+}
+
+/// Clients connected to the setup access point (0 when it is off).
+pub fn ap_clients() -> usize {
+    // SAFETY: a plain C struct, valid when zeroed; the Wi-Fi driver fills it during the call.
+    let mut list: esp_wifi_sys_esp32s3::include::wifi_sta_list_t = unsafe { core::mem::zeroed() };
+    // SAFETY: `list` outlives the call.
+    let err = unsafe { esp_wifi_sys_esp32s3::include::esp_wifi_ap_get_sta_list(&mut list) };
+    if err == 0 {
+        list.num.max(0) as usize
+    } else {
+        0
+    }
 }
 
 /// SSID of the setup access point: `Bitaxe_` and the last two bytes of its MAC address.
@@ -189,24 +205,30 @@ fn set_ap(controller: &mut WifiController<'static>, on: bool) {
     }
 }
 
-/// Follows the station's address.
+/// Follows the station's IPv4 address, checked every [`ADDRESS_CHECK`]: the stack's own
+/// "configuration up" also counts the static IPv6 link-local address, there from the start.
 #[embassy_executor::task]
 pub async fn address_task(stack: Stack<'static>) {
     let station = STATION_ADDRESS.sender();
+    let mut last = None;
     loop {
-        stack.wait_config_up().await;
         let address = stack.config_v4().map(|c| c.address);
-        if let Some(a) = address {
-            wlog!(Info, "wifi", "address {}", a);
+        if address != last {
+            last = address;
+            if let Some(a) = address {
+                wlog!(Info, "wifi", "address {}", a);
+            }
+            status::update(|s| s.ipv4 = address);
+            station.send(address);
+            if address.is_some() {
+                STATION_UP.signal(());
+            }
         }
-        status::update(|s| s.ipv4 = address);
-        station.send(address);
-        STATION_UP.signal(());
-        stack.wait_config_down().await;
-        status::update(|s| s.ipv4 = None);
-        station.send(None);
+        Timer::after(ADDRESS_CHECK).await;
     }
 }
+
+const ADDRESS_CHECK: Duration = Duration::from_millis(500);
 
 /// Keeps the station connected, retrying every 5 s, runs the scans asked for, and keeps the
 /// setup access point on while the station has no address.
@@ -224,6 +246,26 @@ pub async fn connection_task(mut controller: WifiController<'static>, configured
             match select(SCAN_REQUEST.wait(), TOGGLE_AP.wait()).await {
                 Either::First(()) => SCAN_RESULT.signal(do_scan(&mut controller).await),
                 Either::Second(()) => {}
+            }
+            continue;
+        }
+        if ap && ap_clients() > 0 {
+            // trying the station would take the radio off the access point's channel, away from
+            // the client setting the miner up
+            set_wifi_status("Config AP connected!");
+            match select3(
+                Timer::after(RETRY_DELAY),
+                SCAN_REQUEST.wait(),
+                TOGGLE_AP.wait(),
+            )
+            .await
+            {
+                Either3::Second(()) => SCAN_RESULT.signal(do_scan(&mut controller).await),
+                Either3::Third(()) => {
+                    ap = !ap;
+                    set_ap(&mut controller, ap);
+                }
+                Either3::First(()) => {}
             }
             continue;
         }
@@ -369,7 +411,43 @@ pub async fn captive_dns_task(stack: Stack<'static>) {
     }
 }
 
-/// Answers `<hostname>.local` with the station's address.
+/// The address of another host that answers for `<hostname>.local`, asked once for a second.
+async fn name_taken(stack: Stack<'_>, hostname: &str, ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    let mut query = [0u8; 96];
+    let len = miner_core::mdns::query_a(hostname, &mut query)?;
+    let mut rx_meta = [embassy_net::udp::PacketMetadata::EMPTY; 2];
+    let mut tx_meta = [embassy_net::udp::PacketMetadata::EMPTY; 1];
+    let (mut rx, mut tx) = ([0u8; 512], [0u8; 128]);
+    let mut socket =
+        embassy_net::udp::UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
+    socket.bind(0).ok()?;
+    socket
+        .send_to(&query[..len], (Ipv4Addr::new(224, 0, 0, 251), 5353))
+        .await
+        .ok()?;
+    let deadline = Instant::now() + NAME_CHECK;
+    let mut packet = [0u8; 512];
+    loop {
+        let (n, _) = embassy_time::with_deadline(deadline, socket.recv_from(&mut packet))
+            .await
+            .ok()?
+            .ok()?;
+        if let Some(address) = miner_core::mdns::answer_a(&packet[..n], hostname) {
+            let address = Ipv4Addr::from(address);
+            if address != ip {
+                return Some(address);
+            }
+        }
+    }
+}
+
+/// How long other hosts are given to answer for the miner's name.
+const NAME_CHECK: Duration = Duration::from_secs(1);
+
+/// Answers `<hostname>.local` with the station's address, and announces the web interface as a
+/// DNS-SD service: `_http._tcp` on port 80, subtype `_axeos`, with the board, family, ASIC,
+/// ASIC count and firmware version in its TXT record. A name another host already answers for
+/// gets `-` and the last two bytes of the MAC address appended, and saved.
 #[embassy_executor::task]
 pub async fn mdns_task(stack: Stack<'static>, rng: esp_hal::rng::Rng) {
     let buffers: UdpBuffers<1, 768, 768, 2> = UdpBuffers::new();
@@ -377,7 +455,28 @@ pub async fn mdns_task(stack: Stack<'static>, rng: esp_hal::rng::Rng) {
     let mut station = station_address();
     loop {
         let ip = station_up(&mut station).await.address();
-        let hostname = settings::with(|s| s.hostname.clone());
+        let mut hostname = settings::with(|s| s.hostname.clone());
+        if let Some(other) = name_taken(stack, &hostname, ip).await {
+            let mac = esp_hal::efuse::base_mac_address();
+            let mac = mac.as_bytes();
+            let mut suffix = heapless::String::<5>::new();
+            let _ = write!(suffix, "-{:02x}{:02x}", mac[4], mac[5]);
+            // once: a name with the suffix already is this miner's
+            if !hostname.ends_with(suffix.as_str()) {
+                let renamed = alloc::format!("{hostname}{suffix}");
+                wlog!(
+                    Warn,
+                    "mdns",
+                    "{}.local is taken by {}: renamed {}",
+                    hostname,
+                    other,
+                    renamed
+                );
+                let new = renamed.clone();
+                let _ = settings::update(|s| s.hostname = new).await;
+                hostname = renamed;
+            }
+        }
         let socket = edge_mdns::io::bind(
             &udp,
             edge_mdns::io::IPV4_DEFAULT_SOCKET,
@@ -397,9 +496,42 @@ pub async fn mdns_task(stack: Stack<'static>, rng: esp_hal::rng::Rng) {
         let host = edge_mdns::host::Host {
             hostname: &hostname,
             ipv4: ip,
-            ipv6: Ipv6Addr::UNSPECIFIED,
+            ipv6: crate::web::station_ipv6(),
             ttl: edge_mdns::domain::base::Ttl::from_secs(60),
         };
+        let mac = esp_hal::efuse::base_mac_address();
+        let mac = mac.as_bytes();
+        let mut instance = heapless::String::<64>::new();
+        let _ = write!(
+            instance,
+            "Bitaxe {} {} ({:02X}{:02X})",
+            env!("BOARD_NAME"),
+            env!("BOARD_VERSION"),
+            mac[4],
+            mac[5]
+        );
+        let mut asic_count = heapless::String::<4>::new();
+        let _ = write!(asic_count, "{}", crate::board::ASIC_COUNT);
+        let txt = [
+            ("board", env!("BOARD_VERSION")),
+            ("family", env!("BOARD_NAME")),
+            ("asic", crate::board::ASIC_MODEL),
+            ("asic_count", asic_count.as_str()),
+            ("fw_version", env!("CARGO_PKG_VERSION")),
+        ];
+        let service = edge_mdns::host::Service {
+            name: &instance,
+            priority: 0,
+            weight: 0,
+            service: "_http",
+            protocol: "_tcp",
+            port: 80,
+            service_subtypes: &["_axeos"],
+            txt_kvs: &txt,
+        };
+        let answers = edge_mdns::NoHostAnswers
+            .chain(&host)
+            .chain(edge_mdns::host::ServiceAnswers::new(&host, &service));
         let signal = Signal::<NoopRawMutex, ()>::new();
         let recv_buf = edge_mdns::buf::VecBufAccess::<NoopRawMutex, 768>::new();
         let send_buf = edge_mdns::buf::VecBufAccess::<NoopRawMutex, 768>::new();
@@ -413,10 +545,18 @@ pub async fn mdns_task(stack: Stack<'static>, rng: esp_hal::rng::Rng) {
             rng,
             &signal,
         );
-        wlog!(Info, "mdns", "answering {}.local", hostname.as_str());
-        if let Either::First(Err(e)) = select(
-            mdns.run(edge_mdns::HostAnswersMdnsHandler::new(&host)),
+        wlog!(
+            Info,
+            "mdns",
+            "answering {}.local, announcing {}",
+            hostname.as_str(),
+            instance.as_str()
+        );
+        HOSTNAME_CHANGED.reset();
+        if let Either3::First(Err(e)) = select3(
+            mdns.run(edge_mdns::HostAnswersMdnsHandler::new(&answers)),
             station_down(&mut station),
+            HOSTNAME_CHANGED.wait(),
         )
         .await
         {

@@ -1,10 +1,23 @@
 //! ASIC chain: brings the chips up with bm13xx-chain, feeds them jobs and checks their nonces.
 
-use core::{cell::Cell, convert::Infallible, fmt::Write};
+use core::{
+    cell::Cell,
+    convert::Infallible,
+    fmt::Write,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
+use bm13xx_asic::{
+    register::{Register, TicketMask},
+    Asic,
+};
 use bm13xx_chain::{Baud, Chain, HASHES_PER_COUNT, MAX_HASH_DOMAINS};
-use bm13xx_protocol::response::ResponseType;
+use bm13xx_protocol::{
+    command::{Command, Destination},
+    response::ResponseType,
+};
 use defmt::{debug, error, info, warn};
+use embassy_sync::{blocking_mutex::raw::NoopRawMutex, mutex::Mutex};
 use embassy_time::{Delay, Duration, Instant, Timer};
 use esp_hal::{
     gpio::Output,
@@ -16,15 +29,16 @@ use heapless::String;
 use miner_core::{
     hashrate::{HashCounters, HashrateMeter},
     job::{JobBook, MiningJob},
+    midstate::{self, MAX_MIDSTATES},
     scoreboard::Entry,
     share::{check_nonce, Share},
-    timing::job_interval_ms,
+    timing::{asic_difficulty, job_interval_ms},
 };
 
 use crate::{
     board,
-    pool::{CLEAN_JOBS, JOBS, POOL_DIFFICULTY, SHARES, VERSION_MASK, VERSION_MASK_REQUEST},
-    power::{self, POWER_READY, RESTART_CHAIN},
+    pool::{CLEAN_JOBS, JOBS, POOL_DIFFICULTY, SHARES, VERSION_MASK_REQUEST},
+    power::{self, NEW_FREQUENCY, POWER_READY, RESTART_CHAIN},
     settings, stats,
     status::{self, ChipHashrate},
     wlog,
@@ -48,6 +62,8 @@ const HASHES_PER_DIFFICULTY: f64 = 4_294_967_296.0;
 const STATUS_PERIOD: Duration = Duration::from_secs(1);
 /// How often to read the hash counters of the chips.
 const COUNTER_PERIOD: Duration = Duration::from_secs(5);
+/// How long nonces below a raised chip difficulty are still taken: those found before.
+const RAISE_GRACE: Duration = Duration::from_secs(1);
 
 type UartError = <Uart<'static, Async> as embedded_io::ErrorType>::Error;
 type ChainError = bm13xx_chain::Error<UartError, Infallible, Infallible>;
@@ -98,9 +114,113 @@ impl embedded_io_async::Write for AsicUart {
     }
 }
 
-impl Baud for &mut AsicUart {
+/// The UART of a chain, shared with the frequency ramp, which writes its frames between two
+/// chain calls: one task makes both.
+#[derive(Clone, Copy)]
+struct SharedUart<'a, 'u>(&'a Mutex<NoopRawMutex, &'u mut AsicUart>);
+
+impl SharedUart<'_, '_> {
+    /// Writes a frame to the chips.
+    async fn send(&self, frame: &[u8]) -> Result<(), ChainError> {
+        let mut uart = self.0.lock().await;
+        embedded_io_async::Write::write_all(&mut **uart, frame)
+            .await
+            .map_err(bm13xx_chain::Error::Io)
+    }
+}
+
+impl embedded_io::ErrorType for SharedUart<'_, '_> {
+    type Error = UartError;
+}
+
+impl embedded_io_async::Read for SharedUart<'_, '_> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        let mut uart = self.0.lock().await;
+        embedded_io_async::Read::read(&mut **uart, buf).await
+    }
+}
+
+impl embedded_io::ReadReady for SharedUart<'_, '_> {
+    fn read_ready(&mut self) -> Result<bool, Self::Error> {
+        match self.0.try_lock() {
+            Ok(mut uart) => embedded_io::ReadReady::read_ready(&mut **uart),
+            Err(_) => Ok(false),
+        }
+    }
+}
+
+impl embedded_io_async::Write for SharedUart<'_, '_> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        let mut uart = self.0.lock().await;
+        embedded_io_async::Write::write(&mut **uart, buf).await
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        let mut uart = self.0.lock().await;
+        embedded_io_async::Write::flush(&mut **uart).await
+    }
+}
+
+impl Baud for SharedUart<'_, '_> {
     fn set_baudrate(&mut self, baudrate: u32) {
-        AsicUart::set_baudrate(self, baudrate);
+        if let Ok(mut uart) = self.0.try_lock() {
+            uart.set_baudrate(baudrate);
+        }
+    }
+}
+
+/// A frequency in MHz as the chips' crates take it.
+fn hertz(mhz: f32) -> HertzU64 {
+    HertzU64::kHz((mhz * 1000.0) as u64)
+}
+
+/// A frequency change while mining: the chip model gives the PLL steps toward the new
+/// frequency, each sent once the delay of the one before is over, the chain mining meanwhile. At
+/// the new frequency the hash counting number follows it (the chain writes it only at its
+/// bring-up) and the chips' difficulty the new hashrate.
+struct Ramp {
+    /// The frequency asked for, in MHz.
+    target: f32,
+    next: Instant,
+}
+
+/// A model of the chips at `frequency` MHz, for the frames the chain doesn't send while mining:
+/// the PLL steps of a frequency change, the hash counting number after it, a new version mask.
+/// Brought to the chain's state through every step from the reset frequency.
+fn chip_model(frequency: f32) -> board::Asic {
+    let mut model = board::Asic::default();
+    while model.set_hash_freq_next(hertz(frequency)).is_some() {}
+    model
+}
+
+/// The versions the chips hash a job of `mask` with: those of the mask's bits they roll, or its
+/// midstates.
+fn rolled_versions(mask: u32) -> f32 {
+    if board::HW_VERSION_ROLLING {
+        (1u64 << (mask & VERSION_MASK_REQUEST).count_ones()) as f32
+    } else {
+        midstate::count(mask, MAX_MIDSTATES) as f32
+    }
+}
+
+/// How long the chips take to hash a job of `mask` at `expected_ghs`.
+fn job_interval(expected_ghs: f32, mask: u32) -> Duration {
+    Duration::from_millis(u64::from(job_interval_ms(
+        expected_ghs,
+        rolled_versions(mask),
+    )))
+}
+
+/// The chips' difficulty for `asic_count` chips at `frequency` MHz.
+fn difficulty_for(frequency: f32, asic_count: usize) -> u32 {
+    let expected_ghs =
+        f64::from(frequency) * board::SMALL_CORE_COUNT as f64 * asic_count as f64 / 1000.0;
+    let difficulty = asic_difficulty(expected_ghs);
+    if crate::selftest::active() {
+        // nonces often enough to measure the hashrate in the test's 30 seconds
+        miner_core::self_test::difficulty(difficulty)
+    } else {
+        difficulty
     }
 }
 
@@ -150,13 +270,15 @@ pub async fn asic_task(mut uart: AsicUart, mut reset: Output<'static>) {
 }
 
 async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(), ChainError> {
-    let frequency = settings::with(|s| s.frequency);
+    let mut frequency = settings::with(|s| s.frequency);
     // Start from reset chips at their default baudrate, also after a chain error.
     // `enumerate` releases the reset.
     reset.set_low();
     uart.set_baudrate(DEFAULT_BAUDRATE);
     Timer::after(RESET_DURATION).await;
-    let mut chain = Chain::enumerate(board::Asic::default(), uart, NoBusy, reset, Delay).await?;
+    let uart = Mutex::<NoopRawMutex, _>::new(uart);
+    let shared = SharedUart(&uart);
+    let mut chain = Chain::enumerate(board::Asic::default(), shared, NoBusy, reset, Delay).await?;
     wlog!(Info, "asic", "{} ASIC(s) found", chain.asic_cnt);
     if chain.asic_cnt == 0 {
         let message = status_text(format_args!("ASIC chain detection failed"));
@@ -165,28 +287,26 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
         return Ok(());
     }
     chain.set_domain_cnt(board::VOLTAGE_DOMAINS);
-    chain.init(board::ASIC_DIFFICULTY).await?;
+    // a nonce every 1.5 to 3 seconds at the hashrate the chain will have
+    let difficulty = difficulty_for(frequency, chain.asic_cnt);
+    ASIC_DIFFICULTY.store(difficulty, Ordering::Relaxed);
+    wlog!(Info, "asic", "ASIC difficulty {}", difficulty);
+    chain.init(difficulty).await?;
     chain.change_baudrate(board::ASIC_BAUDRATE).await?;
     chain.reset_all_cores().await?;
-    chain.set_hash_freq(HertzU64::MHz(frequency as u64)).await?;
+    chain.set_hash_freq(hertz(frequency)).await?;
     if board::HW_VERSION_ROLLING {
         chain.enable_version_rolling(VERSION_MASK_REQUEST).await?;
-    } else {
-        warn!("bm13xx-chain doesn't compute midstates yet: the chips will hash wrong jobs");
     }
-    let job_interval = Duration::from_millis(job_interval_ms(
-        chain.theoretical_hashrate_ghs(),
-        board::ROLLED_VERSIONS,
-    ) as u64);
+    let mut expected = chain.theoretical_hashrate_ghs() as f32;
     wlog!(
         Info,
         "asic",
         "mining at {} MHz, {} GH/s expected, a new job every {} ms",
         frequency,
-        chain.theoretical_hashrate_ghs(),
-        job_interval.as_millis()
+        expected,
+        job_interval(expected, VERSION_MASK_REQUEST).as_millis()
     );
-    let expected = chain.theoretical_hashrate_ghs() as f32;
     let asics = chain.asic_cnt as u8;
     status::update(|s| {
         s.asic_status = None;
@@ -196,6 +316,18 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
     });
 
     let mut book = JobBook::<JOB_IDS>::new();
+    let mut ramp: Option<Ramp> = None;
+    let mut model = chip_model(frequency);
+    // the version bits the chips roll
+    let mut chip_mask = if board::HW_VERSION_ROLLING {
+        VERSION_MASK_REQUEST
+    } else {
+        0
+    };
+    // the job id of the last midstate job (chips without hardware version rolling)
+    let mut midstate_job: u8 = 0;
+    // a raised chip difficulty, taken once the nonces found before it are in
+    let mut raised: Option<(u32, Instant)> = None;
     let mut next_job = Instant::now();
     let now = Instant::now().as_millis();
     let mut meter_1m = HashrateMeter::<6>::new(now, BUCKET_10S_MS);
@@ -216,24 +348,110 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
         if !power::mining() || RESTART_CHAIN.signaled() {
             return Ok(());
         }
+        if let Some(target) = NEW_FREQUENCY.try_take() {
+            match ramp.as_mut() {
+                Some(ramp) => ramp.target = target,
+                None if target != frequency => {
+                    wlog!(
+                        Info,
+                        "asic",
+                        "frequency {} MHz to {} MHz",
+                        frequency,
+                        target
+                    );
+                    ramp = Some(Ramp {
+                        target,
+                        next: Instant::now(),
+                    });
+                }
+                None => {}
+            }
+        }
+        if let Some((difficulty, at)) = raised {
+            if Instant::now() >= at {
+                ASIC_DIFFICULTY.store(difficulty, Ordering::Relaxed);
+                raised = None;
+            }
+        }
+        if let Some(r) = ramp.as_mut().filter(|r| Instant::now() >= r.next) {
+            if let Some(step) = model.set_hash_freq_next(hertz(r.target)) {
+                shared.send(&step.cmd).await?;
+                r.next = Instant::now() + Duration::from_millis(u64::from(step.delay_ms));
+            } else {
+                frequency = r.target;
+                if board::HW_VERSION_ROLLING {
+                    // the hash counting number for the new frequency, and the mask again
+                    while let Some(step) = model.set_version_rolling_next(
+                        chip_mask,
+                        chain.asic_cnt,
+                        chain.asic_addr_interval,
+                    ) {
+                        shared.send(&step.cmd).await?;
+                        Timer::after_millis(u64::from(step.delay_ms)).await;
+                    }
+                }
+                let reached = model.hash_freq().to_kHz() as f32 / 1000.0;
+                ramp = None;
+                let difficulty = difficulty_for(reached, chain.asic_cnt);
+                let before = asic_difficulty_now();
+                if difficulty != before {
+                    let mask = TicketMask::from_difficulty(difficulty).val();
+                    shared
+                        .send(&Command::write_reg(
+                            TicketMask::ADDR,
+                            mask,
+                            Destination::All,
+                        ))
+                        .await?;
+                    wlog!(Info, "asic", "ASIC difficulty {}", difficulty);
+                    if difficulty < before {
+                        ASIC_DIFFICULTY.store(difficulty, Ordering::Relaxed);
+                    } else {
+                        // the nonces found before arrive meanwhile
+                        raised = Some((difficulty, Instant::now() + RAISE_GRACE));
+                    }
+                }
+                expected =
+                    reached * board::SMALL_CORE_COUNT as f32 * chain.asic_cnt as f32 / 1000.0;
+                wlog!(
+                    Info,
+                    "asic",
+                    "mining at {} MHz, {} GH/s expected, a new job every {} ms",
+                    frequency,
+                    expected,
+                    job_interval(expected, chip_mask).as_millis()
+                );
+                status::update(|s| {
+                    s.expected_hashrate_ghs = expected;
+                    s.frequency_mhz = frequency;
+                });
+                let asked = settings::with(|s| s.frequency);
+                if asked != frequency {
+                    // changed again at the end of the ramp
+                    NEW_FREQUENCY.signal(asked);
+                }
+            }
+        }
         while let Some(resp) = chain.poll_response().await? {
             let now = Instant::now().as_millis();
             match handle_response(&book, resp) {
                 Some(Ok(difficulty)) => {
-                    meter_1m.record(now);
-                    meter_10m.record(now);
-                    meter_1h.record(now);
+                    // in nonces of difficulty 1: the chips' difficulty can change
+                    let weight = asic_difficulty_now();
+                    meter_1m.record_n(now, weight);
+                    meter_10m.record_n(now, weight);
+                    meter_1h.record_n(now, weight);
                     status::update(|s| {
                         s.best_difficulty = s.best_difficulty.max(difficulty);
                         s.best_difficulty_ever = s.best_difficulty_ever.max(difficulty);
-                        s.total_hashes += board::ASIC_DIFFICULTY as f64 * HASHES_PER_DIFFICULTY;
+                        s.total_hashes += asic_difficulty_now() as f64 * HASHES_PER_DIFFICULTY;
                         if s.network_difficulty > 0.0 && difficulty >= s.network_difficulty {
                             s.block_found += 1;
                             s.show_new_block = true;
                         }
                     });
                 }
-                Some(Err(())) => invalid_10m.record(now),
+                Some(Err(())) => invalid_10m.record_n(now, asic_difficulty_now()),
                 None => {}
             }
         }
@@ -256,6 +474,9 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                     counts = counts.saturating_add(delta);
                     chip.total = ghs(delta);
                 }
+                if let Some(value) = chain.read_register(i, NONCE_ERROR_COUNTER).await? {
+                    chip.error_count = value;
+                }
                 if let Some(values) = chain.read_hash_domain_counters(i).await? {
                     for (d, value) in values.iter().enumerate() {
                         let delta = domain_counters.delta(i * MAX_HASH_DOMAINS + d, *value);
@@ -264,7 +485,11 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                 }
                 let _ = chips.push(chip);
             }
-            status::update(|s| s.chip_hashrates = chips);
+            let at = Instant::now().as_millis();
+            status::update(|s| {
+                s.chip_hashrates = chips;
+                s.chip_hashrates_at_ms = at;
+            });
             let now = Instant::now().as_millis();
             counted_1m.record_n(now, counts);
             counted_10m.record_n(now, counts);
@@ -273,8 +498,7 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
         }
         if Instant::now() >= next_status {
             let now = Instant::now().as_millis();
-            let d = board::ASIC_DIFFICULTY;
-            let nonce_10m = meter_10m.ghs(now, d);
+            let nonce_10m = meter_10m.ghs(now, 1);
             let (h1, h10, h60) = if board::HASH_COUNTERS {
                 (
                     counted_1m.ghs(now, 1),
@@ -282,9 +506,9 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                     counted_1h.ghs(now, 1),
                 )
             } else {
-                (meter_1m.ghs(now, d), nonce_10m, meter_1h.ghs(now, d))
+                (meter_1m.ghs(now, 1), nonce_10m, meter_1h.ghs(now, 1))
             };
-            let invalid = invalid_10m.ghs(now, d);
+            let invalid = invalid_10m.ghs(now, 1);
             let errors = if nonce_10m + invalid > 0.0 {
                 invalid / (nonce_10m + invalid) * 100.0
             } else {
@@ -306,17 +530,47 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
         }
         if Instant::now() >= next_job {
             if let Ok(job) = JOBS.try_receive() {
-                let id = chain
-                    .send_job(
-                        job.version,
-                        job.prev_blockhash_display(),
-                        job.merkle_root_display(),
+                let id = if board::HW_VERSION_ROLLING {
+                    // the chips roll the bits the job allows
+                    let mask = job.version_mask & VERSION_MASK_REQUEST;
+                    if mask != chip_mask {
+                        wlog!(Info, "asic", "version mask {:#010x}", mask);
+                        while let Some(step) = model.set_version_rolling_next(
+                            mask,
+                            chain.asic_cnt,
+                            chain.asic_addr_interval,
+                        ) {
+                            shared.send(&step.cmd).await?;
+                            Timer::after_millis(u64::from(step.delay_ms)).await;
+                        }
+                        chip_mask = mask;
+                    }
+                    chain
+                        .send_job(
+                            job.version,
+                            job.prev_blockhash_display(),
+                            job.merkle_root_display(),
+                            job.nbits,
+                            job.ntime,
+                        )
+                        .await?
+                } else {
+                    // a midstate for each small core of a core, each of its own version
+                    midstate_job = (midstate_job + 1) % JOB_IDS as u8;
+                    let frame = Command::job_midstate(
+                        midstate_job,
                         job.nbits,
                         job.ntime,
-                    )
-                    .await?;
+                        midstate::merkle_root_end(&job),
+                        midstate::midstates(&job, job.version_mask, MAX_MIDSTATES),
+                        MAX_MIDSTATES,
+                    );
+                    shared.send(&frame).await?;
+                    midstate_job
+                };
+                // a job that rolls fewer versions lasts less
+                next_job = Instant::now() + job_interval(expected, job.version_mask);
                 book.insert(id, job);
-                next_job = Instant::now() + job_interval;
             }
         }
         Timer::after(POLL_PERIOD).await;
@@ -336,12 +590,25 @@ fn status_text(args: core::fmt::Arguments) -> String<128> {
     text
 }
 
+/// The chips' difficulty (ticket mask), chosen at each bring-up from the expected hashrate.
+static ASIC_DIFFICULTY: AtomicU32 = AtomicU32::new(board::ASIC_DIFFICULTY);
+
+/// The chips' difficulty: they only report nonces at least this difficult.
+pub fn asic_difficulty_now() -> u32 {
+    ASIC_DIFFICULTY.load(Ordering::Relaxed)
+}
+
+/// The register counting a chip's nonce errors.
+const NONCE_ERROR_COUNTER: u8 = 0x4C;
+
 /// Checks a nonce returned by a chip and queues it as a share if the pool wants it. Returns the
 /// nonce difficulty when it is valid, an error when it is not, `None` for other responses.
 fn handle_response(book: &JobBook<JOB_IDS>, resp: ResponseType) -> Option<Result<f64, ()>> {
-    let (job_id, nonce, version_bits) = match resp {
-        ResponseType::JobVer(r) => (r.job_id, r.nonce, Some(r.version_bit)),
-        ResponseType::Job(r) => (r.job_id, r.nonce, None),
+    let found_us = embassy_time::Instant::now().as_micros();
+    let (job_id, nonce, version_bits, midstate_index) = match resp {
+        ResponseType::JobVer(r) => (r.job_id, r.nonce, Some(r.version_bit), None),
+        // a midstate job: the small core that found it hashed its own midstate
+        ResponseType::Job(r) => (r.job_id, r.nonce, None, Some(r.small_core_id)),
         ResponseType::Reg(r) => {
             debug!("register response: {}", r);
             return None;
@@ -351,15 +618,26 @@ fn handle_response(book: &JobBook<JOB_IDS>, resp: ResponseType) -> Option<Result
         warn!("nonce {:#010x} for unknown job id {}", nonce, job_id);
         return None;
     };
-    let checked = check_nonce(job, nonce, version_bits, VERSION_MASK.lock(Cell::get));
+    let mask = job.version_mask;
+    let version_bits = version_bits.or_else(|| {
+        midstate_index
+            .filter(|_| mask != 0)
+            .map(|i| midstate::version_of(job.version, mask, i))
+    });
+    let checked = check_nonce(job, nonce, version_bits, mask);
     let pool_difficulty = POOL_DIFFICULTY.lock(Cell::get);
-    if checked.difficulty < board::ASIC_DIFFICULTY as f64 {
+    if checked.difficulty < asic_difficulty_now() as f64 {
         // the chips only report nonces above their ticket mask
         warn!(
             "invalid nonce {:#010x} (difficulty {}): wrong job data or hardware error",
             nonce, checked.difficulty
         );
         return Some(Err(()));
+    }
+    if crate::selftest::active() {
+        // the self-test's job: no share, no record
+        crate::selftest::record_nonce();
+        return None;
     }
     stats::score(score_entry(
         job,
@@ -379,6 +657,7 @@ fn handle_response(book: &JobBook<JOB_IDS>, resp: ResponseType) -> Option<Result
             nonce,
             version: checked.version,
             version_bits: checked.version_bits,
+            found_us,
         };
         if SHARES.try_send(share).is_err() {
             warn!("share queue full, dropping a share");

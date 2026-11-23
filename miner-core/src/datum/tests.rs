@@ -192,6 +192,8 @@ fn jobs_roll_and_a_regtest_share_makes_the_block() {
         nonce,
         version,
         version_bits: Some(0x0004_0000),
+
+        found_us: 0,
     };
     let s = w.submission(&share).unwrap();
     assert!(s.is_block);
@@ -238,6 +240,8 @@ fn shares_of_unknown_or_dropped_jobs_are_refused() {
         nonce: 1,
         version: job.version,
         version_bits: None,
+
+        found_us: 0,
     };
     assert!(w.submission(&share).is_some());
     let mut other = share.clone();

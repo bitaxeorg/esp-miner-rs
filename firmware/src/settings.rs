@@ -35,6 +35,8 @@ pub struct Settings {
     pub rotation: u16,
     pub invert_screen: bool,
     pub display_offset: u16,
+    /// Whether `displayOffset` was ever set: an SH1107 takes 0x60 otherwise.
+    pub display_offset_set: bool,
     /// Minutes without a button press before the display turns off; 0 after 5 s, -1 never.
     pub display_timeout: i32,
     pub auto_fan_speed: bool,
@@ -49,28 +51,52 @@ pub struct Settings {
     pub stats_frequency: u16,
     /// Best share difficulty ever.
     pub best_diff: u64,
+    /// Uptime and hashes across restarts, saved once an hour (the hashes as two 64-bit halves).
+    pub total_uptime: u64,
+    pub cum_hashes_hi: u64,
+    pub cum_hashes_lo: u64,
     pub theme_scheme: String,
     pub theme_color: String,
+    /// The firmware the device last started: the SHA-256 of its image, in hex.
+    pub last_firmware: String,
+    /// The board's values a board maker may set in the NVS; read only.
+    pub board: BoardValues,
     /// The scoreboard entries, in their stored form, empty when unused.
     pub scoreboard: [String; SCOREBOARD_SIZE],
+    /// Set on a factory image: the self-test runs at boot until it passes.
+    pub self_test: bool,
+    /// The web interface comes from the `www` partition's files instead of the firmware.
+    pub use_custom_www: bool,
+    /// The self-test's chip temperatures (°C): held by the fan, reached before measuring, and
+    /// the most it accepts; and the least fan speed it accepts (RPM).
+    pub self_test_temp: u16,
+    pub self_test_warmup: u16,
+    pub self_test_max_temp: u16,
+    pub self_test_fan_rpm: u16,
 }
 
 impl Settings {
     fn defaults() -> Self {
         let mut pools: [String; MAX_POOLS] = Default::default();
-        pools[0] = format!(
-            concat!(
-                r#"{{"stratumProtocol":"SV1","stratumURL":"{}","stratumPort":{},"#,
-                r#""stratumUser":"{}","stratumPassword":"{}","stratumSuggestedDifficulty":{},"#,
-                r#""stratumExtranonceSubscribe":false,"stratumTLS":0,"stratumCert":"","#,
-                r#""stratumDecodeCoinbase":true}}"#
-            ),
-            pool::DEFAULT_URL,
-            pool::DEFAULT_PORT,
-            pool::DEFAULT_USER,
-            pool::DEFAULT_PASSWORD,
-            pool::DEFAULT_DIFFICULTY,
-        );
+        let entry = |url: &str, port: u16| {
+            format!(
+                concat!(
+                    r#"{{"stratumProtocol":"SV1","stratumURL":"{}","stratumPort":{},"#,
+                    r#""stratumUser":"{}","stratumPassword":"{}","stratumSuggestedDifficulty":{},"#,
+                    r#""stratumExtranonceSubscribe":false,"stratumTLS":0,"stratumCert":"x","#,
+                    r#""stratumDecodeCoinbase":true,"stratumShareWarning":true,"#,
+                    r#""stratumV2ChannelType":"extended","stratumV2AuthorityPubkey":"","#,
+                    r#""stratumV2RequireAuth":false}}"#
+                ),
+                url,
+                port,
+                pool::DEFAULT_USER,
+                pool::DEFAULT_PASSWORD,
+                pool::DEFAULT_DIFFICULTY,
+            )
+        };
+        pools[0] = entry(pool::DEFAULT_URL, pool::DEFAULT_PORT);
+        pools[1] = entry(pool::DEFAULT_FALLBACK_URL, pool::DEFAULT_FALLBACK_PORT);
         Self {
             ssid: option_env!("WIFI_SSID").unwrap_or("").into(),
             wifi_pass: option_env!("WIFI_PASSWORD").unwrap_or("").into(),
@@ -87,6 +113,7 @@ impl Settings {
             rotation: 0,
             invert_screen: false,
             display_offset: 0,
+            display_offset_set: false,
             display_timeout: -1,
             auto_fan_speed: true,
             manual_fan_speed: 100,
@@ -95,9 +122,20 @@ impl Settings {
             overheat_mode: false,
             stats_frequency: 0,
             best_diff: 0,
+            total_uptime: 0,
+            cum_hashes_hi: 0,
+            cum_hashes_lo: 0,
             theme_scheme: "dark".into(),
             theme_color: "#F80421".into(),
+            last_firmware: String::new(),
+            board: BoardValues::default(),
             scoreboard: Default::default(),
+            self_test: false,
+            use_custom_www: false,
+            self_test_temp: 65,
+            self_test_warmup: 55,
+            self_test_max_temp: 70,
+            self_test_fan_rpm: 1000,
         }
     }
 }
@@ -170,11 +208,21 @@ fn for_each(s: &Settings, mut f: impl FnMut(&str, Value)) {
     f("overheat_mode", Value::Bool(s.overheat_mode));
     f("statsFrequency", Value::U16(s.stats_frequency));
     f("bestdiff", Value::U64(s.best_diff));
+    f("total_uptime", Value::U64(s.total_uptime));
+    f("cum_hashes_hi", Value::U64(s.cum_hashes_hi));
+    f("cum_hashes_lo", Value::U64(s.cum_hashes_lo));
     f("themescheme", Value::Str(&s.theme_scheme));
     f("themecolor", Value::Str(&s.theme_color));
+    f("last_fw_fp", Value::Str(&s.last_firmware));
     for (i, e) in s.scoreboard.iter().enumerate() {
         f(&indexed_key("scoreboard", i, 2), Value::Str(e));
     }
+    f("selftest", Value::Bool(s.self_test));
+    f("use_custom_www", Value::Bool(s.use_custom_www));
+    f("selftest_temp", Value::U16(s.self_test_temp));
+    f("selftest_warm", Value::U16(s.self_test_warmup));
+    f("selftest_max", Value::U16(s.self_test_max_temp));
+    f("selftest_fan", Value::U16(s.self_test_fan_rpm));
 }
 
 /// Key of pool slot `i`: `pool_1` to `pool_8`.
@@ -228,6 +276,7 @@ pub async fn load() {
                     found += ok as usize;
                 };
                 for_each(&defaults, &mut read);
+                s.board = BoardValues::read(&mut nvs);
                 info!("settings: {} values read", found);
             }
             Err(e) => error!("NVS unreadable, default settings: {}", e),
@@ -236,6 +285,86 @@ pub async fn load() {
         warn!("no NVS partition, default settings");
     }
     SETTINGS.lock(|cell| *cell.borrow_mut() = Some(s));
+}
+
+/// Values of the board's description that the NVS may hold in place of the board's own (a board
+/// maker's settings; never written here). `None` when not set.
+#[derive(Clone, Default, PartialEq)]
+pub struct BoardValues {
+    /// Added to the ASIC temperature (°C).
+    pub temp_offset: Option<i32>,
+    /// The self-test's power target (W).
+    pub power_target: Option<u16>,
+    /// The input voltage (V).
+    pub nominal_voltage: Option<u16>,
+    /// The EMC2101's internal sensor as the ASIC temperature.
+    pub emc_internal_temp: Option<bool>,
+    /// The fan controller's ideality factor and beta compensation for the chips' diodes.
+    pub emc_ideality: Option<u16>,
+    pub emc_beta: Option<u16>,
+    /// The ASIC power enable on, and the DC jack's sense that turns it on.
+    pub asic_enable: Option<bool>,
+    pub plug_sense: Option<bool>,
+    pub tps546: Tps546Values,
+}
+
+/// TPS546 values the NVS may set.
+#[derive(Clone, Default, PartialEq)]
+pub struct Tps546Values {
+    pub phase: Option<u16>,
+    pub vin_on: Option<f32>,
+    pub vin_off: Option<f32>,
+    pub vin_uv_warn: Option<f32>,
+    pub vin_ov_fault: Option<f32>,
+    pub vout_scale_loop: Option<f32>,
+    pub vout_min: Option<f32>,
+    pub vout_max: Option<f32>,
+    pub vout_command: Option<f32>,
+    pub iout_oc_warn: Option<f32>,
+    pub iout_oc_fault: Option<f32>,
+    pub stack: Option<u16>,
+    pub sync: Option<u16>,
+    /// Switching frequency (kHz).
+    pub frequency: Option<u16>,
+}
+
+impl BoardValues {
+    fn read<F: esp_nvs::platform::Platform>(nvs: &mut Nvs<F>) -> Self {
+        let temp_offset = Get::<i32>::get(nvs, &NAMESPACE, &Key::from_str("temp_offset")).ok();
+        let mut u16_of = |key: &str| Get::<u16>::get(nvs, &NAMESPACE, &Key::from_str(key)).ok();
+        let mut values = Self {
+            temp_offset,
+            power_target: u16_of("power_cons_tgt"),
+            nominal_voltage: u16_of("nominal_voltage"),
+            emc_internal_temp: u16_of("emc_int_temp").map(|v| v != 0),
+            emc_ideality: u16_of("emc_ideality_f"),
+            emc_beta: u16_of("emc_beta_comp"),
+            asic_enable: u16_of("asic_enable").map(|v| v != 0),
+            plug_sense: u16_of("plug_sense").map(|v| v != 0),
+            tps546: Tps546Values::default(),
+        };
+        let t = &mut values.tps546;
+        t.phase = u16_of("tps546_phase");
+        t.stack = u16_of("tps546_stack");
+        t.sync = u16_of("tps546_sync");
+        t.frequency = u16_of("tps546_freq");
+        let mut float = |key: &str| {
+            Get::<String>::get(nvs, &NAMESPACE, &Key::from_str(key))
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+        };
+        t.vin_on = float("tps546_vin_on");
+        t.vin_off = float("tps546_vin_off");
+        t.vin_uv_warn = float("tps546_vin_uvw");
+        t.vin_ov_fault = float("tps546_vin_ovf");
+        t.vout_scale_loop = float("tps546_scale");
+        t.vout_min = float("tps546_vout_min");
+        t.vout_max = float("tps546_vout_max");
+        t.vout_command = float("tps546_vout_cmd");
+        t.iout_oc_warn = float("tps546_oc_warn");
+        t.iout_oc_fault = float("tps546_oc_fault");
+        values
+    }
 }
 
 /// Writes the settings of `new` that differ from `old`.
@@ -310,6 +439,7 @@ fn set_str(s: &mut Settings, key: &str, v: String) {
         "display" => s.display = v,
         "themescheme" => s.theme_scheme = v,
         "themecolor" => s.theme_color = v,
+        "last_fw_fp" => s.last_firmware = v,
         _ => {
             if let Some(i) = key
                 .strip_prefix("scoreboard_")
@@ -338,13 +468,22 @@ fn set_u16(s: &mut Settings, key: &str, v: u16) {
         "oc_enabled" => s.overclock_enabled = v != 0,
         "rotation" => s.rotation = v,
         "invertscreen" => s.invert_screen = v != 0,
-        "displayOffset" => s.display_offset = v,
+        "displayOffset" => {
+            s.display_offset = v;
+            s.display_offset_set = true;
+        }
         "autofanspeed" => s.auto_fan_speed = v != 0,
         "manualfanspeed" => s.manual_fan_speed = v,
         "minfanspeed" => s.min_fan_speed = v,
         "temptarget" => s.temp_target = v,
         "overheat_mode" => s.overheat_mode = v != 0,
         "statsFrequency" => s.stats_frequency = v,
+        "selftest" => s.self_test = v != 0,
+        "use_custom_www" => s.use_custom_www = v != 0,
+        "selftest_temp" => s.self_test_temp = v,
+        "selftest_warm" => s.self_test_warmup = v,
+        "selftest_max" => s.self_test_max_temp = v,
+        "selftest_fan" => s.self_test_fan_rpm = v,
         _ => {}
     }
 }
@@ -356,8 +495,12 @@ fn set_i32(s: &mut Settings, key: &str, v: i32) {
 }
 
 fn set_u64(s: &mut Settings, key: &str, v: u64) {
-    if key == "bestdiff" {
-        s.best_diff = v;
+    match key {
+        "bestdiff" => s.best_diff = v,
+        "total_uptime" => s.total_uptime = v,
+        "cum_hashes_hi" => s.cum_hashes_hi = v,
+        "cum_hashes_lo" => s.cum_hashes_lo = v,
+        _ => {}
     }
 }
 

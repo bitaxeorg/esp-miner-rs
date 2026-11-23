@@ -146,12 +146,10 @@ fn round(value: f32) -> f32 {
 /// One sample: the values of every column, `None` when unknown.
 pub type Values = [Option<f32>; COLUMNS];
 
-/// The last `N` samples.
+/// Up to `N` samples, oldest first.
 pub struct StatsRing<const N: usize> {
     samples: [[u16; COLUMNS]; N],
     timestamps: [u32; N],
-    /// Index of the oldest sample.
-    start: usize,
     len: usize,
 }
 
@@ -166,7 +164,6 @@ impl<const N: usize> StatsRing<N> {
         Self {
             samples: [[u16::MAX; COLUMNS]; N],
             timestamps: [0; N],
-            start: 0,
             len: 0,
         }
     }
@@ -180,37 +177,108 @@ impl<const N: usize> StatsRing<N> {
     }
 
     pub fn clear(&mut self) {
-        self.start = 0;
         self.len = 0;
+    }
+
+    fn encode(values: &Values) -> [u16; COLUMNS] {
+        let mut raw = [u16::MAX; COLUMNS];
+        for (r, (column, value)) in raw.iter_mut().zip(Column::ALL.iter().zip(values)) {
+            *r = column.encode(*value);
+        }
+        raw
+    }
+
+    /// Removes sample `i`, the later ones moving up.
+    fn remove(&mut self, i: usize) {
+        self.samples.copy_within(i + 1..self.len, i);
+        self.timestamps.copy_within(i + 1..self.len, i);
+        self.len -= 1;
+    }
+
+    fn append(&mut self, timestamp_ms: u32, raw: [u16; COLUMNS]) {
+        self.samples[self.len] = raw;
+        self.timestamps[self.len] = timestamp_ms;
+        self.len += 1;
     }
 
     /// Adds a sample taken at `timestamp_ms`, dropping the oldest when full.
     pub fn push(&mut self, timestamp_ms: u32, values: &Values) {
-        let index = (self.start + self.len) % N;
-        for (raw, (column, value)) in self.samples[index]
-            .iter_mut()
-            .zip(Column::ALL.iter().zip(values))
-        {
-            *raw = column.encode(*value);
+        if N == 0 {
+            return;
         }
-        self.timestamps[index] = timestamp_ms;
-        if self.len < N {
-            self.len += 1;
-        } else {
-            self.start = (self.start + 1) % N;
+        if self.len == N {
+            self.remove(0);
+        }
+        self.append(timestamp_ms, Self::encode(values));
+    }
+
+    /// Adds a sample taken at `timestamp_ms`; when full, makes room where the samples are
+    /// densest, so that the history thins out with age, up to `span_ms` (then the oldest goes).
+    /// A sample removed hands its response time extremes to the next one.
+    pub fn push_thinned(&mut self, timestamp_ms: u32, values: &Values, span_ms: u32) {
+        if N < 3 {
+            return self.push(timestamp_ms, values);
+        }
+        if self.len == N {
+            let i = if timestamp_ms.wrapping_sub(self.timestamps[0]) >= span_ms {
+                0
+            } else {
+                self.densest()
+            };
+            if i > 0 {
+                self.merge_response_times(i, i + 1);
+            }
+            self.remove(i);
+        }
+        self.append(timestamp_ms, Self::encode(values));
+    }
+
+    /// The sample to remove when full: halving the time range toward the half that holds more
+    /// samples, down to one interval.
+    fn densest(&self) -> usize {
+        let (mut low, mut high) = (1, self.len - 1);
+        while high - low > 1 {
+            let middle = (u64::from(self.timestamps[low]) + u64::from(self.timestamps[high])) / 2;
+            let mut split = (low..=high)
+                .find(|&i| u64::from(self.timestamps[i]) >= middle)
+                .unwrap_or(low);
+            if split == low {
+                split += 1;
+            }
+            split = split.min(high);
+            if split - low > high - split + 1 {
+                high = split - 1;
+            } else {
+                low = split;
+            }
+        }
+        low
+    }
+
+    /// Sample `to` takes the response time extremes of `from` too.
+    fn merge_response_times(&mut self, from: usize, to: usize) {
+        for (column, keep_min) in [
+            (Column::ResponseTimeMin, true),
+            (Column::ResponseTimeMax, false),
+        ] {
+            let c = column as usize;
+            let (a, b) = (
+                column.decode(self.samples[from][c]),
+                column.decode(self.samples[to][c]),
+            );
+            let merged = match (a.filter(|v| *v > 0.0), b.filter(|v| *v > 0.0)) {
+                (Some(a), Some(b)) if keep_min => Some(a.min(b)),
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => b.or(a),
+            };
+            self.samples[to][c] = column.encode(merged);
         }
     }
 
     /// Timestamp and value of `column` in each sample, oldest first.
     pub fn series(&self, column: Column) -> impl Iterator<Item = (u32, Option<f32>)> + '_ {
         let c = column as usize;
-        (0..self.len).map(move |i| {
-            let index = (self.start + i) % N;
-            (
-                self.timestamps[index],
-                column.decode(self.samples[index][c]),
-            )
-        })
+        (0..self.len).map(move |i| (self.timestamps[i], column.decode(self.samples[i][c])))
     }
 
     /// Writes the statistics API object: the selected columns (all when none), the time of the
@@ -229,8 +297,7 @@ impl<const N: usize> StatsRing<N> {
         }
         json.str("timestamp").end_array();
         json.key("statistics").begin_array();
-        for i in 0..self.len {
-            let index = (self.start + i) % N;
+        for index in 0..self.len {
             json.begin_array();
             for c in Column::ALL.iter().filter(|c| selected(c)) {
                 match c.decode(self.samples[index][*c as usize]) {
@@ -287,6 +354,63 @@ mod tests {
             .map(|(t, v)| (t, v.unwrap()))
             .collect();
         assert_eq!(hashrates, [(3, 3.0), (4, 4.0), (5, 5.0)]);
+    }
+
+    #[test]
+    fn a_full_history_thins_out_with_age() {
+        // 60 samples of room, one sample a second for 10 minutes, a 10 s logging interval: the
+        // history may span 600 s
+        let mut ring = StatsRing::<60>::new();
+        for t in 0..600u32 {
+            ring.push_thinned(t * 1000, &values(t as f32, None, 0.0), 60 * 10 * 1000);
+        }
+        let times: std::vec::Vec<u32> = ring.series(Column::Hashrate).map(|(t, _)| t).collect();
+        assert_eq!(times.len(), 60);
+        assert!(times.windows(2).all(|w| w[0] < w[1]));
+        // the newest seconds kept, the start of the history too
+        assert_eq!(times[59], 599_000);
+        assert_eq!(times[58], 598_000);
+        assert_eq!(times[0], 0);
+        // older samples further apart than newer ones
+        let first_gap = times[2] - times[1];
+        let last_gap = times[59] - times[58];
+        assert!(first_gap > 4 * last_gap, "{first_gap} {last_gap}");
+        // past the span, the oldest go
+        for t in 600..700u32 {
+            ring.push_thinned(t * 1000, &values(t as f32, None, 0.0), 60 * 10 * 1000);
+        }
+        let oldest = ring.series(Column::Hashrate).next().unwrap().0;
+        assert!(oldest >= 90_000, "{oldest}");
+    }
+
+    #[test]
+    fn a_removed_sample_hands_on_its_response_times() {
+        let mut ring = StatsRing::<4>::new();
+        let mut v = values(1.0, None, 0.0);
+        for (t, min, max) in [
+            (0, None, None),
+            (1, Some(12.0), Some(80.0)),
+            (2, Some(30.0), Some(40.0)),
+            (3, None, None),
+        ] {
+            v[Column::ResponseTimeMin as usize] = min;
+            v[Column::ResponseTimeMax as usize] = max;
+            ring.push_thinned(t, &v, 1000);
+        }
+        v[Column::ResponseTimeMin as usize] = None;
+        v[Column::ResponseTimeMax as usize] = None;
+        ring.push_thinned(4, &v, 1000);
+        let mins: std::vec::Vec<_> = ring
+            .series(Column::ResponseTimeMin)
+            .map(|(_, v)| v)
+            .collect();
+        let maxs: std::vec::Vec<_> = ring
+            .series(Column::ResponseTimeMax)
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(ring.len(), 4);
+        assert!(mins.contains(&Some(12.0)), "{mins:?}");
+        assert!(maxs.contains(&Some(80.0)), "{maxs:?}");
     }
 
     #[test]

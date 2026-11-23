@@ -111,12 +111,6 @@ pub const HW_VERSION_ROLLING: bool = true;
 /// has no such counter.
 pub const HASH_COUNTERS: bool = cfg!(not(feature = "asic-bm1397"));
 
-/// Versions rolled per job: 4 midstates on the BM1397, 16 version bits on the others.
-#[cfg(feature = "asic-bm1397")]
-pub const ROLLED_VERSIONS: f32 = 4.0;
-#[cfg(not(feature = "asic-bm1397"))]
-pub const ROLLED_VERSIONS: f32 = 65_536.0;
-
 /// The ASIC temperature comes from the EMC2101 internal sensor plus an offset, or from the chip's
 /// diode on the EMC2101 external channel.
 #[cfg(feature = "fan-emc2101")]
@@ -329,7 +323,8 @@ pub const POWER_OFFSET_W: f32 = 10.0;
 #[cfg(any(feature = "bitaxe-1201", feature = "devkit"))]
 pub const POWER_OFFSET_W: f32 = 0.0;
 
-/// ASIC difficulty (ticket mask): chips only report nonces at least this difficult.
+/// ASIC difficulty (ticket mask) until a chain is up, which takes its own from its expected
+/// hashrate.
 pub const ASIC_DIFFICULTY: u32 = 256;
 
 /// Serial baudrate to the chips once they are initialized.
@@ -512,3 +507,176 @@ pub const SWARM_COLOR: &str = "cyan";
 pub const SWARM_COLOR: &str = "magenta";
 #[cfg(feature = "devkit")]
 pub const SWARM_COLOR: &str = "gray";
+
+/// The most power the self-test accepts while the chips mine (W): the board's target plus its
+/// margin.
+#[cfg(any(
+    feature = "bitaxe-102",
+    feature = "bitaxe-201",
+    feature = "bitaxe-202",
+    feature = "bitaxe-205",
+    feature = "bitaxe-207",
+    feature = "bitaxe-400",
+    feature = "bitaxe-401"
+))]
+pub const POWER_TARGET_W: u16 = 12;
+#[cfg(any(feature = "bitaxe-402", feature = "bitaxe-403"))]
+pub const POWER_TARGET_W: u16 = 8;
+#[cfg(any(feature = "bitaxe-600", feature = "bitaxe-601"))]
+pub const POWER_TARGET_W: u16 = 19;
+#[cfg(any(feature = "bitaxe-602", feature = "bitaxe-603"))]
+pub const POWER_TARGET_W: u16 = 22;
+#[cfg(feature = "bitaxe-650")]
+pub const POWER_TARGET_W: u16 = 35;
+#[cfg(any(feature = "bitaxe-302", feature = "bitaxe-303"))]
+pub const POWER_TARGET_W: u16 = 40;
+#[cfg(any(feature = "bitaxe-701", feature = "bitaxe-702"))]
+pub const POWER_TARGET_W: u16 = 90;
+#[cfg(feature = "bitaxe-801")]
+pub const POWER_TARGET_W: u16 = 36;
+#[cfg(feature = "bitaxe-1201")]
+pub const POWER_TARGET_W: u16 = 50;
+#[cfg(feature = "bitaxe-1300")]
+pub const POWER_TARGET_W: u16 = 140;
+#[cfg(feature = "devkit")]
+pub const POWER_TARGET_W: u16 = 0;
+#[cfg(feature = "bitaxe-1201")]
+pub const POWER_MARGIN_W: u16 = 10;
+#[cfg(feature = "bitaxe-1300")]
+pub const POWER_MARGIN_W: u16 = 21;
+#[cfg(not(any(feature = "bitaxe-1201", feature = "bitaxe-1300")))]
+pub const POWER_MARGIN_W: u16 = 3;
+
+/// The least fan speed the self-test accepts (RPM), when the board sets one (else the
+/// settings').
+#[cfg(any(
+    feature = "bitaxe-801",
+    feature = "bitaxe-1201",
+    feature = "bitaxe-1300"
+))]
+pub const SELF_TEST_FAN_RPM: Option<u16> = Some(500);
+#[cfg(not(any(
+    feature = "bitaxe-801",
+    feature = "bitaxe-1201",
+    feature = "bitaxe-1300"
+)))]
+pub const SELF_TEST_FAN_RPM: Option<u16> = None;
+
+/// The share of the theoretical hashrate the self-test expects.
+#[cfg(feature = "asic-bm1368")]
+pub const HASHRATE_TEST_TARGET: f32 = 0.80;
+#[cfg(not(feature = "asic-bm1368"))]
+pub const HASHRATE_TEST_TARGET: f32 = 0.85;
+
+/// Phases of the core regulator.
+#[cfg(feature = "vcore-tps546")]
+pub const VCORE_PHASES: u8 = match TPS546.stack {
+    crate::vcore::PhaseCount::Single => 1,
+    crate::vcore::PhaseCount::TwoPhase => 2,
+    crate::vcore::PhaseCount::ThreePhase => 3,
+    crate::vcore::PhaseCount::FourPhase => 4,
+};
+#[cfg(not(feature = "vcore-tps546"))]
+pub const VCORE_PHASES: u8 = 1;
+
+// The board's values the NVS may replace (`settings::BoardValues`), as a board maker sets them.
+
+/// The temperature offset (°C) of the board's sensor: the NVS's, else `board`'s.
+pub fn temp_offset_c(board: f32) -> f32 {
+    crate::settings::with(|s| s.board.temp_offset).map_or(board, |v| v as f32)
+}
+
+/// The self-test's power target (W).
+pub fn power_target_w() -> u16 {
+    crate::settings::with(|s| s.board.power_target).unwrap_or(POWER_TARGET_W)
+}
+
+/// The nominal input voltage (V).
+pub fn nominal_voltage_v() -> u16 {
+    crate::settings::with(|s| s.board.nominal_voltage).unwrap_or(NOMINAL_VOLTAGE_V.into())
+}
+
+/// Whether the ASIC temperature is the EMC2101's internal sensor.
+#[cfg(feature = "fan-emc2101")]
+pub fn asic_temp_internal() -> bool {
+    crate::settings::with(|s| s.board.emc_internal_temp).unwrap_or(ASIC_TEMP_INTERNAL)
+}
+
+/// The EMC2101's ideality factor and beta compensation, each when set.
+#[cfg(feature = "fan-emc2101")]
+pub fn emc2101_diode() -> (Option<u8>, Option<u8>) {
+    let (ideality, beta) = crate::settings::with(|s| (s.board.emc_ideality, s.board.emc_beta));
+    (
+        ideality.map(|v| v as u8).or(EMC2101_DIODE.map(|d| d.0)),
+        beta.map(|v| v as u8).or(EMC2101_DIODE.map(|d| d.1)),
+    )
+}
+
+/// The EMC2103's ideality factor and beta compensation, each when set.
+#[cfg(feature = "fan-emc2103")]
+pub fn emc2103_diode() -> (Option<u8>, Option<emc2103::BetaCompensation>) {
+    use emc2103::BetaCompensation as Beta;
+    let (ideality, beta) = crate::settings::with(|s| (s.board.emc_ideality, s.board.emc_beta));
+    let beta = beta.and_then(|raw| match raw {
+        0 => Some(Beta::Min0_08),
+        1 => Some(Beta::Min0_111),
+        2 => Some(Beta::Min0_176),
+        3 => Some(Beta::Min0_29),
+        4 => Some(Beta::Min0_48),
+        5 => Some(Beta::Min0_9),
+        6 => Some(Beta::Min2_33),
+        7 => Some(Beta::Disabled),
+        0x10 => Some(Beta::Auto),
+        _ => None,
+    });
+    (
+        ideality.map(|v| v as u8).or(EMC2103_DIODE.map(|d| d.0)),
+        beta.or(EMC2103_DIODE.map(|d| d.1)),
+    )
+}
+
+/// The TPS546 settings and switching frequency (kHz).
+#[cfg(feature = "vcore-tps546")]
+pub fn tps546() -> (crate::vcore::Tps546Config, f32) {
+    let mut config = TPS546;
+    let mut frequency = crate::vcore::SWITCH_FREQ_KHZ;
+    crate::settings::with(|s| {
+        let t = &s.board.tps546;
+        if let Some(v) = t.phase {
+            config.phase = v as u8;
+        }
+        if let Some(v) = t.stack {
+            config.stack = tps546::StackConfig::from_raw(v).phase_count;
+        }
+        if let Some(v) = t.sync {
+            config.sync = v as u8;
+        }
+        let set = |field: &mut f32, value: Option<f32>| {
+            if let Some(v) = value {
+                *field = v;
+            }
+        };
+        set(&mut config.vin_on, t.vin_on);
+        set(&mut config.vin_off, t.vin_off);
+        if t.vin_uv_warn.is_some() {
+            config.vin_uv_warn = t.vin_uv_warn;
+        }
+        set(&mut config.vin_ov_fault, t.vin_ov_fault);
+        set(&mut config.vout_scale_loop, t.vout_scale_loop);
+        set(&mut config.vout_min, t.vout_min);
+        set(&mut config.vout_max, t.vout_max);
+        set(&mut config.iout_oc_warn, t.iout_oc_warn);
+        set(&mut config.iout_oc_fault, t.iout_oc_fault);
+        if let Some(v) = t.frequency {
+            frequency = f32::from(v);
+        }
+    });
+    (config, frequency)
+}
+
+/// Whether the ASIC power enable may turn on: the NVS's `asic_enable`, or the DC jack sensed when
+/// its `plug_sense` asks for it; on by default.
+pub fn asic_power_allowed(jack_plugged: impl FnOnce() -> bool) -> bool {
+    let (enable, sense) = crate::settings::with(|s| (s.board.asic_enable, s.board.plug_sense));
+    enable.unwrap_or(true) || (sense == Some(true) && jack_plugged())
+}

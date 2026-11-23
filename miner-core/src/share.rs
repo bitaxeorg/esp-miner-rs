@@ -21,6 +21,9 @@ pub struct Share {
     pub version: u32,
     /// `version_bits` of `mining.submit` (BIP 310), `None` without version rolling.
     pub version_bits: Option<u32>,
+    /// When the chip's nonce came, in microseconds of the board's clock: the processing time
+    /// runs from it to the share's submission.
+    pub found_us: u64,
 }
 
 /// The version a chip hashed: the job version with the rolled bits in `mask` (BIP 310).
@@ -57,7 +60,10 @@ pub fn check_nonce(
     let hash = job.header(version, nonce).hash();
     CheckedNonce {
         version,
-        version_bits: version_bits.map(|_| version & version_mask),
+        // no version bits for a job that rolls none
+        version_bits: version_bits
+            .filter(|_| version_mask != 0)
+            .map(|_| version & version_mask),
         hash,
         difficulty: difficulty(&hash),
     }

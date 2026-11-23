@@ -7,19 +7,30 @@
 
 extern crate alloc;
 
+pub mod address;
+pub mod bap;
+pub mod ble_setup;
 pub mod carousel;
 pub mod coinbase;
 pub mod datum;
+pub mod failover;
 pub mod hashrate;
 pub mod header;
 pub mod job;
 pub mod json;
+pub mod json_diff;
 pub mod json_read;
+pub mod mdns;
+pub mod midstate;
+pub mod pem;
 pub mod pool_config;
 pub mod scoreboard;
+pub mod self_test;
 pub mod share;
 pub mod sntp;
+pub mod spiffs;
 pub mod stats;
+pub mod stratum_line;
 pub mod sv2;
 pub mod thermal;
 pub mod timing;
@@ -27,3 +38,4 @@ pub mod ui;
 pub mod units;
 pub mod vcore;
 pub mod web;
+pub mod x509;

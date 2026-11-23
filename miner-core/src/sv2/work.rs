@@ -57,8 +57,9 @@ pub struct Work {
     prev: Option<PrevHash>,
     /// The active job and its ntime.
     active: Option<(Job, u32)>,
-    /// The active job was handed out once (a standard job goes to the chips once).
-    sent: bool,
+    /// A standard job, which only its ntime can roll: when it was first handed out and the
+    /// ntime offset handed out last (seconds).
+    sent: Option<(u32, u32)>,
     /// Next extranonce of the active extended job.
     extranonce: u64,
 }
@@ -100,7 +101,7 @@ impl Work {
 
     fn activate(&mut self, job: Job, ntime: u32) {
         self.active = Some((job, ntime));
-        self.sent = false;
+        self.sent = None;
         self.extranonce = 0;
     }
 
@@ -117,10 +118,17 @@ impl Work {
 
     /// The next job for the chips, `None` without active work. An extended job comes with a new
     /// extranonce of `extranonce_size` bytes each time, after `extranonce_prefix`; a standard
-    /// job, which can't be rolled here, comes once.
-    pub fn roll(&mut self, extranonce_prefix: &[u8], extranonce_size: usize) -> Option<MiningJob> {
+    /// job comes again each new second `now_s`, its ntime moved on by the seconds since it first
+    /// came, so the chips never hash the same headers twice.
+    pub fn roll(
+        &mut self,
+        extranonce_prefix: &[u8],
+        extranonce_size: usize,
+        now_s: u32,
+    ) -> Option<MiningJob> {
         let prev = self.prev?;
         let (job, ntime) = self.active.as_ref()?;
+        let mut ntime = *ntime;
         let size = extranonce_size.min(EXTRANONCE_LEN_MAX);
         let (merkle_root, extranonce2) = match &job.merkle {
             Merkle::Coinbase {
@@ -136,18 +144,27 @@ impl Work {
                 let root = merkle_root(prefix, extranonce_prefix, &extranonce, suffix, path);
                 (root, extranonce)
             }
-            _ if self.sent => return None,
-            Merkle::Root(root) => (*root, Vec::new()),
-            Merkle::Coinbase {
-                prefix,
-                suffix,
-                path,
-            } => (
-                merkle_root(prefix, extranonce_prefix, &[], suffix, path),
-                Vec::new(),
-            ),
+            merkle => {
+                let (first, last) = *self.sent.get_or_insert((now_s, u32::MAX));
+                let offset = now_s.wrapping_sub(first);
+                if offset == last {
+                    return None;
+                }
+                self.sent = Some((first, offset));
+                ntime = ntime.wrapping_add(offset);
+                match merkle {
+                    Merkle::Root(root) => (*root, Vec::new()),
+                    Merkle::Coinbase {
+                        prefix,
+                        suffix,
+                        path,
+                    } => (
+                        merkle_root(prefix, extranonce_prefix, &[], suffix, path),
+                        Vec::new(),
+                    ),
+                }
+            }
         };
-        self.sent = true;
         let mut pool_job_id = String::new();
         let _ = write!(pool_job_id, "{}", job.id);
         Some(MiningJob {
@@ -156,8 +173,13 @@ impl Work {
             version: job.version,
             prev_blockhash: prev.hash,
             merkle_root,
-            ntime: *ntime,
+            ntime,
             nbits: prev.nbits,
+            version_mask: if job.version_rolling {
+                crate::job::BIP320_MASK
+            } else {
+                0
+            },
         })
     }
 }
@@ -229,19 +251,37 @@ mod tests {
         let mut work = Work::default();
         assert!(!work.new_job(standard(1), None));
         assert!(!work.new_job(standard(2), None));
-        assert!(work.roll(&[], 0).is_none());
+        assert!(work.roll(&[], 0, 100).is_none());
         assert!(work.new_prev_hash(prev(2)));
-        let job = work.roll(&[], 0).unwrap();
+        let job = work.roll(&[], 0, 100).unwrap();
         assert_eq!(job.pool_job_id.as_str(), "2");
         assert_eq!(job.merkle_root, [2; 32]);
         assert_eq!(
             (job.prev_blockhash, job.ntime, job.nbits),
             ([0x11; 32], 1_700_000_000, 0x1703_0ecd)
         );
-        // a standard job goes to the chips once
-        assert!(work.roll(&[], 0).is_none());
+        // a standard job comes once a second, its ntime moved on by the seconds since
+        assert!(work.roll(&[], 0, 100).is_none());
+        let later = work.roll(&[], 0, 103).unwrap();
+        assert_eq!((later.ntime, later.merkle_root), (1_700_000_003, [2; 32]));
+        assert!(work.roll(&[], 0, 103).is_none());
+        assert_eq!(work.roll(&[], 0, 104).unwrap().ntime, 1_700_000_004);
         // job 1 was dropped with the new block
         assert!(!work.new_prev_hash(prev(1)));
+    }
+
+    #[test]
+    fn a_job_without_version_rolling_rolls_no_bits() {
+        let mut work = Work::default();
+        work.new_job(standard(4), None);
+        work.new_prev_hash(prev(4));
+        assert_eq!(work.roll(&[], 0, 100).unwrap().version_mask, 0x1fff_e000);
+        let fixed = Job {
+            version_rolling: false,
+            ..standard(5)
+        };
+        assert!(work.new_job(fixed, Some(1_700_000_100)));
+        assert_eq!(work.roll(&[], 0, 101).unwrap().version_mask, 0);
     }
 
     #[test]
@@ -251,11 +291,11 @@ mod tests {
         assert!(!work.new_job(standard(5), Some(1_700_000_100)));
         assert!(work.new_prev_hash(prev(5)));
         assert!(work.new_job(standard(6), Some(1_700_000_200)));
-        let job = work.roll(&[], 0).unwrap();
+        let job = work.roll(&[], 0, 100).unwrap();
         assert_eq!((job.pool_job_id.as_str(), job.ntime), ("6", 1_700_000_200));
         // a new block for another job leaves no work
         assert!(!work.new_prev_hash(prev(9)));
-        assert!(work.roll(&[], 0).is_none());
+        assert!(work.roll(&[], 0, 100).is_none());
     }
 
     #[test]
@@ -263,8 +303,8 @@ mod tests {
         let mut work = Work::default();
         work.new_job(extended(3), None);
         work.new_prev_hash(prev(3));
-        let a = work.roll(&[0xaa, 0xbb], 4).unwrap();
-        let b = work.roll(&[0xaa, 0xbb], 4).unwrap();
+        let a = work.roll(&[0xaa, 0xbb], 4, 100).unwrap();
+        let b = work.roll(&[0xaa, 0xbb], 4, 100).unwrap();
         assert_eq!(a.extranonce2.as_slice(), &[0, 0, 0, 0]);
         assert_eq!(b.extranonce2.as_slice(), &[1, 0, 0, 0]);
         assert_ne!(a.merkle_root, b.merkle_root);

@@ -24,23 +24,38 @@ pub struct Region {
 static FLASH: Mutex<CriticalSectionRawMutex, Option<FlashStorage<'static>>> = Mutex::new(None);
 static NVS: BlockingMutex<CriticalSectionRawMutex, Cell<Option<Region>>> =
     BlockingMutex::new(Cell::new(None));
+static WWW: BlockingMutex<CriticalSectionRawMutex, Cell<Option<Region>>> =
+    BlockingMutex::new(Cell::new(None));
 
 /// Takes the flash and finds the NVS partition in the partition table.
 pub async fn init(flash: esp_hal::peripherals::FLASH<'static>) {
     let mut storage = FlashStorage::new(flash).multicore_auto_park();
     let mut buffer = [0; PARTITION_TABLE_MAX_LEN];
     match read_partition_table(&mut storage, &mut buffer) {
-        Ok(table) => match table.find_partition(PartitionType::Data(DataPartitionSubType::Nvs)) {
-            Ok(Some(nvs)) => {
-                let region = Region {
-                    offset: nvs.offset(),
-                    size: nvs.len(),
-                };
-                info!("NVS partition: {}", region);
-                NVS.lock(|n| n.set(Some(region)));
+        Ok(table) => {
+            match table.find_partition(PartitionType::Data(DataPartitionSubType::Nvs)) {
+                Ok(Some(nvs)) => {
+                    let region = Region {
+                        offset: nvs.offset(),
+                        size: nvs.len(),
+                    };
+                    info!("NVS partition: {}", region);
+                    NVS.lock(|n| n.set(Some(region)));
+                }
+                _ => error!("no NVS partition: settings won't be kept"),
             }
-            _ => error!("no NVS partition: settings won't be kept"),
-        },
+            // the custom web interface's file system
+            if let Ok(Some(www)) =
+                table.find_partition(PartitionType::Data(DataPartitionSubType::Spiffs))
+            {
+                WWW.lock(|w| {
+                    w.set(Some(Region {
+                        offset: www.offset(),
+                        size: www.len(),
+                    }))
+                });
+            }
+        }
         Err(e) => error!("partition table unreadable: {}", e),
     }
     *FLASH.lock().await = Some(storage);
@@ -49,6 +64,11 @@ pub async fn init(flash: esp_hal::peripherals::FLASH<'static>) {
 /// The NVS partition, if the partition table has one.
 pub fn nvs_partition() -> Option<Region> {
     NVS.lock(Cell::get)
+}
+
+/// The SPIFFS partition of the custom web interface, if the partition table has one.
+pub fn www_partition() -> Option<Region> {
+    WWW.lock(Cell::get)
 }
 
 /// The flash, for exclusive use while the guard lives. Panics before [`init`].

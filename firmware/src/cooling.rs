@@ -59,7 +59,7 @@ mod emc2302_fan {
                 }
                 Err(e) => error!("reading the fan PWM setup failed: {}", Debug2Format(&e)),
             }
-            self.set_fan(100).await;
+            let _ = self.set_fan(100).await;
         }
 
         /// The board sensors plus [`board::TMP1075_OFFSET_C`].
@@ -74,7 +74,7 @@ mod emc2302_fan {
                 match sensor.get_temperature_float().await {
                     Ok(t) => {
                         debug!("TMP1075 {:x}: {} °C", address, t);
-                        *chip = t + board::TMP1075_OFFSET_C;
+                        *chip = t + board::temp_offset_c(board::TMP1075_OFFSET_C);
                     }
                     Err(e) => error!("reading the TMP1075 at {:x} failed: {}", address, e),
                 }
@@ -94,10 +94,22 @@ mod emc2302_fan {
                 .filter(|&rpm| rpm != u16::MAX)
         }
 
-        pub async fn set_fan(&mut self, percent: u8) {
+        /// The second fan's speed.
+        pub async fn fan2_rpm(&mut self) -> Option<u16> {
+            self.fans
+                .rpm(FanSelect(FANS[1]))
+                .await
+                .ok()
+                .filter(|&rpm| rpm != u16::MAX)
+        }
+
+        /// False when the controller can't be set.
+        pub async fn set_fan(&mut self, percent: u8) -> bool {
             let percent = percent.min(100);
+            let mut ok = true;
             for fan in FANS {
                 if let Err(e) = self.fans.set_duty_cycle(FanSelect(fan), percent).await {
+                    ok = false;
                     error!(
                         "setting fan {} to {}% failed: {}",
                         fan,
@@ -106,6 +118,7 @@ mod emc2302_fan {
                     );
                 }
             }
+            ok
         }
     }
 }
@@ -140,21 +153,22 @@ mod emc2101_fan {
             if let Err(e) = self.sensor.enable_tach_input().await {
                 error!("enabling the fan TACH input failed: {}", e);
             }
-            self.set_fan(100).await;
-            if let Some((ideality, beta)) = board::EMC2101_DIODE {
+            let _ = self.set_fan(100).await;
+            let (ideality, beta) = board::emc2101_diode();
+            if ideality.is_some() || beta.is_some() {
                 self.configure_diode(ideality, beta).await;
             }
         }
 
         /// The ASIC temperature.
         pub async fn asic_temp(&mut self) -> Temps {
-            let temp = if board::ASIC_TEMP_INTERNAL {
+            let temp = if board::asic_temp_internal() {
                 self.sensor.temp_internal().await.map(f32::from)
             } else {
                 self.sensor.temp_external_precise().await
             };
             let temp = match temp {
-                Ok(t) => t + board::ASIC_TEMP_OFFSET_C,
+                Ok(t) => t + board::temp_offset_c(board::ASIC_TEMP_OFFSET_C),
                 Err(e) => {
                     error!("reading the ASIC temperature failed: {}", e);
                     f32::NAN
@@ -171,35 +185,45 @@ mod emc2101_fan {
             self.sensor.fan_rpm().await.ok()
         }
 
-        pub async fn set_fan(&mut self, percent: u8) {
+        /// One fan only.
+        pub async fn fan2_rpm(&mut self) -> Option<u16> {
+            None
+        }
+
+        /// False when the controller can't be set.
+        pub async fn set_fan(&mut self, percent: u8) -> bool {
             let step = BoundedU8::new(thermal::emc2101_fan_step(percent)).unwrap_or(BoundedU8::MAX);
             if let Err(e) = self.sensor.set_fan_power(step).await {
                 error!("setting the fan to {}% failed: {}", percent, e);
+                return false;
             }
+            true
         }
 
         /// Sets the external diode ideality factor and beta compensation to the chip's diode.
-        async fn configure_diode(&mut self, ideality: u8, beta: u8) {
-            let (Some(ideality), Ok(beta)) =
-                (BoundedU8::new(ideality), BetaCompensation::try_from(beta))
-            else {
-                error!(
-                    "invalid EMC2101 diode settings: ideality {:x}, beta {:x}",
-                    ideality, beta
-                );
-                return;
-            };
-            if let Err(e) = self.sensor.set_ideality_factor(ideality).await {
-                error!("setting the EMC2101 ideality factor failed: {}", e);
+        /// Writes the diode settings given.
+        async fn configure_diode(&mut self, ideality: Option<u8>, beta: Option<u8>) {
+            if let Some(raw) = ideality {
+                match BoundedU8::new(raw) {
+                    Some(ideality) => {
+                        if let Err(e) = self.sensor.set_ideality_factor(ideality).await {
+                            error!("setting the EMC2101 ideality factor failed: {}", e);
+                        }
+                    }
+                    None => error!("invalid EMC2101 ideality factor {:x}", raw),
+                }
             }
-            if let Err(e) = self.sensor.set_beta_compensation(beta).await {
-                error!("setting the EMC2101 beta compensation failed: {}", e);
+            if let Some(raw) = beta {
+                match BetaCompensation::try_from(raw) {
+                    Ok(beta) => {
+                        if let Err(e) = self.sensor.set_beta_compensation(beta).await {
+                            error!("setting the EMC2101 beta compensation failed: {}", e);
+                        }
+                    }
+                    Err(_) => error!("invalid EMC2101 beta compensation {:x}", raw),
+                }
             }
-            info!(
-                "EMC2101 diode: ideality {:x}, beta {:x}",
-                ideality.get(),
-                beta as u8
-            );
+            info!("EMC2101 diode: ideality {}, beta {}", ideality, beta);
         }
     }
 }
@@ -244,8 +268,9 @@ mod emc2103_fan {
             if let Err(e) = self.sensor.set_fan_direct().await {
                 error!("setting the fan to direct drive failed: {}", e);
             }
-            self.set_fan(100).await;
-            if let Some((ideality, beta)) = board::EMC2103_DIODE {
+            let _ = self.set_fan(100).await;
+            let (ideality, beta) = board::emc2103_diode();
+            if ideality.is_some() || beta.is_some() {
                 self.configure_diodes(ideality, beta).await;
             }
         }
@@ -270,37 +295,54 @@ mod emc2103_fan {
             self.sensor.fan_rpm().await.ok()
         }
 
-        pub async fn set_fan(&mut self, percent: u8) {
+        /// One fan only.
+        pub async fn fan2_rpm(&mut self) -> Option<u16> {
+            None
+        }
+
+        /// False when the controller can't be set.
+        pub async fn set_fan(&mut self, percent: u8) -> bool {
             let percent = BoundedU8::new(percent).unwrap_or(BoundedU8::MAX);
             if let Err(e) = self.sensor.set_fan_percent(percent).await {
                 error!("setting the fan to {}% failed: {}", percent.get(), e);
+                return false;
             }
+            true
         }
 
         /// Sets the ideality factor and beta compensation of both external channels to the chips'
         /// diodes.
-        async fn configure_diodes(&mut self, ideality: u8, beta: BetaCompensation) {
-            let Some(ideality) = BoundedU8::new(ideality) else {
-                error!("invalid EMC2103 ideality factor {:x}", ideality);
-                return;
+        /// Writes the diode settings given, on both external channels.
+        async fn configure_diodes(&mut self, ideality: Option<u8>, beta: Option<BetaCompensation>) {
+            let ideality = match ideality.map(|raw| (raw, BoundedU8::new(raw))) {
+                Some((raw, None)) => {
+                    error!("invalid EMC2103 ideality factor {:x}", raw);
+                    None
+                }
+                Some((_, valid)) => valid,
+                None => None,
             };
             for diode in [ExternalDiode::External1, ExternalDiode::External2] {
-                if let Err(e) = self.sensor.set_ideality_factor(diode, ideality).await {
-                    error!(
-                        "setting the EMC2103 {} ideality factor failed: {}",
-                        diode, e
-                    );
+                if let Some(ideality) = ideality {
+                    if let Err(e) = self.sensor.set_ideality_factor(diode, ideality).await {
+                        error!(
+                            "setting the EMC2103 {} ideality factor failed: {}",
+                            diode, e
+                        );
+                    }
                 }
-                if let Err(e) = self.sensor.set_beta_compensation(diode, beta).await {
-                    error!(
-                        "setting the EMC2103 {} beta compensation failed: {}",
-                        diode, e
-                    );
+                if let Some(beta) = beta {
+                    if let Err(e) = self.sensor.set_beta_compensation(diode, beta).await {
+                        error!(
+                            "setting the EMC2103 {} beta compensation failed: {}",
+                            diode, e
+                        );
+                    }
                 }
             }
             info!(
-                "EMC2103 diodes: ideality {:x}, beta {}",
-                ideality.get(),
+                "EMC2103 diodes: ideality {}, beta {}",
+                ideality.map(|i| i.get()),
                 beta
             );
         }
@@ -308,7 +350,7 @@ mod emc2103_fan {
         /// Temperature of the chip on `channel` (°C), NaN when it can't be read.
         async fn chip_temp(&mut self, channel: Channel) -> f32 {
             match self.sensor.temperature(channel).await {
-                Ok(t) => t,
+                Ok(t) => t + board::temp_offset_c(0.0),
                 Err(e) => {
                     error!("reading the ASIC temperature on {} failed: {}", channel, e);
                     f32::NAN

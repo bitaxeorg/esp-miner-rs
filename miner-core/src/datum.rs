@@ -557,6 +557,7 @@ impl<'a> Work<'a> {
             merkle_root,
             ntime: job.ntime,
             nbits: job.nbits,
+            version_mask: crate::job::BIP320_MASK,
         };
         self.counter = self.counter.wrapping_add(1);
         Some(mining)

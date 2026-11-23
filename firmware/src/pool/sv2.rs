@@ -101,6 +101,7 @@ pub(super) async fn session(
         s.submitted = 0;
         s.accepted = 0;
         s.rejected = 0;
+        s.rejected_reasons.clear();
         s.work_received = 0;
     });
 
@@ -115,7 +116,7 @@ pub(super) async fn session(
         match client.poll_message().await {
             Ok(Some(event)) => {
                 busy = true;
-                handle_event(&client, event, &mut submitted)?;
+                handle_event(&client, event, &mut submitted, pool.payout_user())?;
             }
             Ok(None) => {}
             Err(e) => return Err(SessionError::Sv2(e)),
@@ -123,6 +124,7 @@ pub(super) async fn session(
         while let Ok(share) = SHARES.try_receive() {
             busy = true;
             client.submit(&share).await.map_err(SessionError::Sv2)?;
+            super::record_process_time(&share);
             if submitted.is_full() {
                 submitted.pop_front();
             }
@@ -130,7 +132,7 @@ pub(super) async fn session(
             status::update(|s| s.submitted += 1);
         }
         while !JOBS.is_full() {
-            let Some(job) = client.roll_job() else {
+            let Some(job) = client.roll_job(Instant::now().as_secs() as u32) else {
                 break;
             };
             busy = true;
@@ -146,6 +148,7 @@ fn handle_event(
     client: &Sv2Client<'_>,
     event: Event,
     submitted: &mut Deque<Instant, 16>,
+    payout_user: Option<&str>,
 ) -> Result<(), SessionError> {
     match event {
         Event::Work { clean } => {
@@ -162,10 +165,17 @@ fn handle_event(
                     let coinbase = match &job.merkle {
                         Merkle::Coinbase { prefix, suffix, .. } => {
                             let (extranonce_prefix, size) = client.extranonce();
-                            coinbase_info(prefix, suffix, extranonce_prefix.len(), size)
+                            coinbase_info(
+                                prefix,
+                                suffix,
+                                extranonce_prefix.len(),
+                                size,
+                                payout_user,
+                            )
                         }
                         Merkle::Root(_) => None,
                     };
+                    crate::clock::follow_ntime(prev.ntime);
                     (network_difficulty(prev.nbits), coinbase)
                 }
                 None => (0.0, None),
@@ -190,6 +200,7 @@ fn handle_event(
             }
             wlog!(Info, "pool", "{} share(s) accepted", count);
             status::update(|s| {
+                s.share_batch = count;
                 s.accepted += u64::from(count);
                 if let Some(ms) = response_ms {
                     s.response_time_ms = Some(ms);
@@ -201,7 +212,7 @@ fn handle_event(
         Event::Rejected(code) => {
             submitted.pop_front();
             wlog!(Warn, "pool", "share rejected: {}", code.as_str());
-            status::update(|s| s.rejected += 1);
+            status::record_rejection(code.as_str());
         }
         Event::Reconnect => return Err(SessionError::Reconnect),
     }

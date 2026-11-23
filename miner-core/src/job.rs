@@ -24,13 +24,19 @@ pub struct MiningJob {
     pub merkle_root: [u8; 32],
     pub ntime: u32,
     pub nbits: u32,
+    /// The version bits the chips may roll for this job (0: none).
+    pub version_mask: u32,
 }
+
+/// BIP 320's general-purpose version bits, the ones rolled when a pool lets the miner roll.
+pub const BIP320_MASK: u32 = 0x1fff_e000;
 
 impl MiningJob {
     /// Builds a job from the fields of a `stratum_v1::Job`.
     ///
     /// stratum-v1 gives `prev_blockhash` in display order and `merkle_root` in internal byte
-    /// order.
+    /// order. `version_mask` is the mask the pool granted.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_stratum_v1(
         pool_job_id: String<32>,
         extranonce2: &[u8],
@@ -39,6 +45,7 @@ impl MiningJob {
         merkle_root: [u8; 32],
         ntime: u32,
         nbits: u32,
+        version_mask: u32,
     ) -> Self {
         Self {
             pool_job_id,
@@ -48,6 +55,7 @@ impl MiningJob {
             merkle_root,
             ntime,
             nbits,
+            version_mask,
         }
     }
 
@@ -128,6 +136,7 @@ pub(crate) mod tests {
             )),
             1_231_006_505,
             0x1d00_ffff,
+            0,
         )
     }
 
@@ -144,6 +153,7 @@ pub(crate) mod tests {
             merkle_internal,
             0,
             0,
+            BIP320_MASK,
         );
         assert_eq!(job.prev_blockhash, reversed(prev_display));
         assert_eq!(job.prev_blockhash_display(), prev_display);

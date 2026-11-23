@@ -12,13 +12,16 @@ use picoserve::{
     extract::{Form, FromRequest, FromRequestParts, Query},
     io::Read,
     request::{Path, Request},
-    response::{IntoResponse, ResponseWriter, StatusCode},
+    response::{
+        ws::{WebSocketCallback, WebSocketUpgrade},
+        IntoResponse, ResponseWriter, StatusCode,
+    },
     routing::{PathRouterService, RequestHandlerService},
     ResponseSent,
 };
 use serde::de::DeserializeOwned;
 
-use super::{api, assets, pages};
+use super::{api, assets, pages, ws};
 
 /// The future answering a request.
 type Answer<'a, E> = Pin<Box<dyn Future<Output = Result<ResponseSent, E>> + 'a>>;
@@ -53,8 +56,15 @@ fn route<'a, R: Read + 'a, W: ResponseWriter<Error = R::Error> + 'a>(
 ) -> Answer<'a, W::Error> {
     let r = request;
     let pool_delete = index(path, "/pool/", "/delete");
-    let pool = index(path, "/pool/", "");
+    let pool_form = index(path, "/fragment/pool/", "");
     let api_pool = index(path, "/api/system/pools/", "");
+    // the custom web interface in place of the pages; the API and the recovery page stay
+    let page = !path.starts_with("/api/") && path != "/recovery";
+    if r.parts.method() == "GET" && page && super::www::active() {
+        return Box::pin(reply(r, w, move || {
+            core::future::ready(super::www::serve(path))
+        }));
+    }
     match (r.parts.method(), path) {
         // pages and their parts
         ("GET", "/") => Box::pin(reply(r, w, pages::home)),
@@ -78,7 +88,6 @@ fn route<'a, R: Read + 'a, W: ResponseWriter<Error = R::Error> + 'a>(
         ("POST", "/ap") => Box::pin(form(r, w, pages::save_network)),
         ("GET", "/fragment/top") => Box::pin(reply(r, w, pages::top_live)),
         ("GET", "/fragment/home") => Box::pin(reply(r, w, pages::home_live)),
-        ("GET", "/fragment/chart") => Box::pin(reply(r, w, pages::chart)),
         ("GET", "/fragment/scoreboard") => Box::pin(reply(r, w, pages::scoreboard_live)),
         ("GET", "/fragment/logs") => Box::pin(query(r, w, pages::logs_live)),
         ("GET", "/fragment/system") => Box::pin(reply(r, w, pages::system_live)),
@@ -101,8 +110,10 @@ fn route<'a, R: Read + 'a, W: ResponseWriter<Error = R::Error> + 'a>(
             Box::pin(reply(r, w, api::dismiss_block_found))
         }
         ("POST", "/api/system/OTA") => Box::pin(service(r, w, api::Ota, ())),
-        ("POST", "/api/system/OTAWWW") => Box::pin(reply(r, w, api::ota_www)),
+        ("POST", "/api/system/OTAWWW") => Box::pin(service(r, w, api::OtaWww, ())),
         ("GET", "/api/theme") => Box::pin(reply(r, w, api::theme)),
+        ("GET", "/api/ws") => Box::pin(websocket(r, w, ws::Logs)),
+        ("GET", "/api/ws/live") => Box::pin(websocket(r, w, ws::Live)),
         ("POST", "/api/theme") => Box::pin(service(r, w, api::PostTheme, ())),
         // static files
         ("GET", "/htmx.min.js") => Box::pin(reply(r, w, assets::htmx)),
@@ -110,6 +121,7 @@ fn route<'a, R: Read + 'a, W: ResponseWriter<Error = R::Error> + 'a>(
         ("GET", "/app.js") => Box::pin(reply(r, w, assets::app)),
         ("GET", "/logo.svg") => Box::pin(reply(r, w, assets::logo)),
         ("GET", "/fonts/Nippo-Regular.woff2") => Box::pin(reply(r, w, assets::font)),
+        ("GET", "/recovery") => Box::pin(reply(r, w, assets::recovery)),
         // what operating systems ask to detect a captive portal
         (
             "GET",
@@ -124,13 +136,13 @@ fn route<'a, R: Read + 'a, W: ResponseWriter<Error = R::Error> + 'a>(
             | "/success.txt",
         ) => Box::pin(reply(r, w, pages::not_found)),
         // the pools by index
+        ("GET", _) if pool_form.is_some() => {
+            let i = pool_form.unwrap_or_default();
+            Box::pin(reply(r, w, move || pages::pool_form(i)))
+        }
         ("POST", _) if pool_delete.is_some() => {
             let i = pool_delete.unwrap_or_default();
             Box::pin(reply(r, w, move || pages::delete_pool(i)))
-        }
-        ("POST", _) if pool.is_some() => {
-            let i = pool.unwrap_or_default();
-            Box::pin(form(r, w, move |f| pages::save_pool(i, f)))
         }
         ("PUT", _) if api_pool.is_some() => {
             let i = api_pool.unwrap_or_default();
@@ -204,6 +216,32 @@ async fn query<
         Ok(q) => {
             let answer = handler(q).await;
             answer
+                .write_to(request.body_connection.finalize().await?, w)
+                .await
+        }
+        Err(rejection) => {
+            rejection
+                .write_to(request.body_connection.finalize().await?, w)
+                .await
+        }
+    }
+}
+
+/// A WebSocket, when a place is free among them.
+async fn websocket<R: Read, W: ResponseWriter<Error = R::Error>, C: WebSocketCallback>(
+    mut request: Request<'_, R>,
+    w: W,
+    callback: impl FnOnce(ws::Slot) -> C,
+) -> Result<ResponseSent, W::Error> {
+    let Some(slot) = ws::Slot::take() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "too many WebSockets\r\n")
+            .write_to(request.body_connection.finalize().await?, w)
+            .await;
+    };
+    match WebSocketUpgrade::from_request(&(), request.parts, request.body_connection.body()).await {
+        Ok(upgrade) => {
+            upgrade
+                .on_upgrade(callback(slot))
                 .write_to(request.body_connection.finalize().await?, w)
                 .await
         }

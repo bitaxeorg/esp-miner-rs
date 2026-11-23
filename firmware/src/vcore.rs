@@ -9,7 +9,7 @@
 #[cfg(feature = "vcore-dac")]
 pub use dac::Vcore;
 #[cfg(feature = "vcore-tps546")]
-pub use pmbus::{PhaseCount, Tps546Config, Vcore};
+pub use pmbus::{PhaseCount, Tps546Config, Vcore, SWITCH_FREQ_KHZ};
 
 /// What the board measures of its power, each `None` when it can't be read.
 #[derive(Clone, Copy, Default)]
@@ -21,6 +21,8 @@ pub struct Reading {
     pub current_a: Option<f32>,
     /// Regulator temperature (°C), on the boards that measure it.
     pub vr_temp_c: Option<f32>,
+    /// A fault the regulator reports.
+    pub fault: Option<&'static str>,
 }
 
 #[cfg(feature = "vcore-dac")]
@@ -29,7 +31,7 @@ mod dac {
     use ds4432::{AsyncDS4432, Status};
     use esp_hal::{
         analog::adc::{Adc, AdcCalCurve, AdcPin},
-        gpio::Output,
+        gpio::{Input, Output},
         peripherals::{ADC1, GPIO2},
         Async,
     };
@@ -47,6 +49,8 @@ mod dac {
         monitor: AsyncINA260<BusDevice>,
         /// PWR_EN, active low.
         enable: Output<'static>,
+        /// The DC jack's sense, high with a plug in.
+        plug: Input<'static>,
         adc: Adc<'static, ADC1<'static>, Async>,
         vcore_pin: VcorePin,
     }
@@ -56,6 +60,7 @@ mod dac {
             dac: AsyncDS4432<BusDevice>,
             monitor: AsyncINA260<BusDevice>,
             enable: Output<'static>,
+            plug: Input<'static>,
             adc: Adc<'static, ADC1<'static>, Async>,
             vcore_pin: VcorePin,
         ) -> Self {
@@ -63,6 +68,7 @@ mod dac {
                 dac,
                 monitor,
                 enable,
+                plug,
                 adc,
                 vcore_pin,
             }
@@ -71,6 +77,19 @@ mod dac {
         /// Sets the DAC for `volts`, then enables the regulator: set before, it starts at the target
         /// voltage instead of its nominal ~1.5 V. False when the core power stays off.
         pub async fn on(&mut self, volts: f32) -> bool {
+            if !board::asic_power_allowed(|| self.plug.is_high()) {
+                error!("the ASIC power enable is off: no DC plug sensed");
+                return false;
+            }
+            if !self.set_voltage(volts).await {
+                return false;
+            }
+            self.enable.set_low();
+            true
+        }
+
+        /// Moves the output to `volts`, on or off. False when the DAC can't be set.
+        pub async fn set_voltage(&mut self, volts: f32) -> bool {
             let current_ua =
                 vcore::feedback_current_ua(volts, board::VCORE_RA_OHM, board::VCORE_RB_OHM);
             let status = if current_ua >= 0.0 {
@@ -82,13 +101,31 @@ mod dac {
                 error!("setting the core voltage failed: {}", e);
                 return false;
             }
-            self.enable.set_low();
             info!("core voltage set to {} V", volts);
             true
         }
 
         pub async fn off(&mut self) {
             self.enable.set_high();
+        }
+
+        /// Whether the DAC answers: its output 0 register reads.
+        pub async fn test(&mut self) -> bool {
+            match self.dac.status(ds4432::Output::Zero).await {
+                Ok(status) => {
+                    info!("DS4432 output 0: {}", defmt::Debug2Format(&status));
+                    true
+                }
+                Err(e) => {
+                    error!("reading the DS4432 failed: {}", e);
+                    false
+                }
+            }
+        }
+
+        /// Whether each phase carries at least `min_a`: a single phase here.
+        pub async fn phases_carry(&mut self, _phases: u8, _min_a: f32) -> bool {
+            true
         }
 
         /// Logs the input power and the core voltage with the ASIC temperature, and returns them:
@@ -116,6 +153,7 @@ mod dac {
                         vcore_v,
                         current_a: Some(ua as f32 / 1_000_000.0),
                         vr_temp_c: None,
+                        fault: None,
                     }
                 }
                 _ => {
@@ -138,7 +176,7 @@ mod pmbus {
     use defmt::{error, info, warn};
     use embassy_time::{Duration, Timer};
     use esp_hal::gpio::Output;
-    use pmbus_adapter::PmbusAdaptor;
+    use pmbus_adapter::{PmbusAdaptor, StatusWord};
     use smbus_adapter::SmbusAdaptor;
     pub use tps546::PhaseCount;
     use tps546::{
@@ -163,7 +201,7 @@ mod pmbus {
     /// Time for the ASIC power enable to settle before the regulator is used.
     const ENABLE_SETTLE: Duration = Duration::from_millis(20);
 
-    const SWITCH_FREQ_KHZ: f32 = 650.0;
+    pub const SWITCH_FREQ_KHZ: f32 = 650.0;
     /// Output limits and margins, relative to VOUT_COMMAND (the TPS546 default format).
     const VOUT_OV_FAULT: f32 = 1.25;
     const VOUT_OV_WARN: f32 = 1.16;
@@ -184,6 +222,7 @@ mod pmbus {
     const TON_RISE_MS: f32 = 3.0;
 
     /// Board-specific TPS546 settings (V, A).
+    #[derive(Clone, Copy)]
     pub struct Tps546Config {
         /// PHASE: 0x00 for a single TPS546, 0xFF for every phase of a stack.
         pub phase: u8,
@@ -218,11 +257,38 @@ mod pmbus {
             }
         }
 
+        /// Moves the output to `volts` for each of the [`board::VOLTAGE_DOMAINS`] in series, the
+        /// regulator on. False when out of range or not written.
+        pub async fn set_voltage(&mut self, volts: f32) -> bool {
+            let (config, _) = board::tps546();
+            let vout = volts * board::VOLTAGE_DOMAINS as f32;
+            if !(config.vout_min..=config.vout_max).contains(&vout) {
+                error!(
+                    "regulator output {} V outside of {} V to {} V",
+                    vout, config.vout_min, config.vout_max
+                );
+                return false;
+            }
+            match self.tps.set_vout_command(vout).await {
+                Ok(()) => {
+                    info!(
+                        "core voltage set to {} V (regulator output {} V)",
+                        volts, vout
+                    );
+                    true
+                }
+                Err(e) => {
+                    error!("setting the TPS546 output failed: {}", e);
+                    false
+                }
+            }
+        }
+
         /// Enables the ASIC power, configures the regulator with the output off, then sets the
         /// output to `volts` for each of the [`board::VOLTAGE_DOMAINS`] in series and turns it on.
         /// False when the core power stays off.
         pub async fn on(&mut self, volts: f32) -> bool {
-            let config = &board::TPS546;
+            let (config, frequency) = board::tps546();
             let vout = volts * board::VOLTAGE_DOMAINS as f32;
             if !(config.vout_min..=config.vout_max).contains(&vout) {
                 error!(
@@ -232,6 +298,10 @@ mod pmbus {
                 return false;
             }
             if let Some(enable) = &mut self.enable {
+                if !board::asic_power_allowed(|| false) {
+                    error!("the ASIC power enable is off in the board's settings");
+                    return false;
+                }
                 enable.set_high();
                 Timer::after(ENABLE_SETTLE).await;
             }
@@ -239,7 +309,7 @@ mod pmbus {
                 error!("no TPS546 found");
                 return false;
             }
-            if let Err(e) = self.configure(config, vout).await {
+            if let Err(e) = self.configure(&config, frequency, vout).await {
                 error!("configuring the TPS546 failed: {}", e);
                 return false;
             }
@@ -268,6 +338,77 @@ mod pmbus {
             }
         }
 
+        /// Whether the regulator answers: no DAC on this board.
+        pub async fn test(&mut self) -> bool {
+            true
+        }
+
+        /// Whether each of the `phases` phases carries at least `min_a`, read one phase at a
+        /// time (PHASE then READ_IOUT); the PHASE setting is restored after.
+        pub async fn phases_carry(&mut self, phases: u8, min_a: f32) -> bool {
+            let Ok(original) = self.tps.get_phase().await else {
+                error!("reading PHASE failed");
+                return false;
+            };
+            let mut ok = true;
+            for phase in 0..phases {
+                let current = match self.tps.set_phase(phase).await {
+                    Ok(()) => self.tps.read_iout().await.ok(),
+                    Err(_) => None,
+                };
+                match current {
+                    Some(a) if a >= min_a => info!("phase {}: {} A", phase, a),
+                    Some(a) => {
+                        error!("phase {} carries {} A, less than {} A", phase, a, min_a);
+                        ok = false;
+                        break;
+                    }
+                    None => {
+                        error!("reading the current of phase {} failed", phase);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if self.tps.set_phase(original).await.is_err() {
+                error!("restoring PHASE {:#04x} failed", original);
+                ok = false;
+            }
+            ok
+        }
+
+        /// The fault the regulator's status word reports, the most serious first.
+        async fn fault(&mut self) -> Option<&'static str> {
+            let status = self.tps.get_status_word().await.ok()?;
+            let faults = [
+                (
+                    StatusWord::VOUT_OV_FAULT,
+                    "An output overvoltage fault has occurred",
+                ),
+                (
+                    StatusWord::IOUT_OC_FAULT,
+                    "An output overcurrent fault has occurred",
+                ),
+                (
+                    StatusWord::VIN_UV_FAULT,
+                    "An input undervoltage fault has occurred",
+                ),
+                (
+                    StatusWord::TEMPERATURE,
+                    "A temperature fault/warning has occurred",
+                ),
+                (StatusWord::OFF, "The voltage regulator is turned off"),
+            ];
+            let fault = faults
+                .iter()
+                .find(|(flag, _)| status.contains(*flag))
+                .map(|(_, message)| *message);
+            if let Some(message) = fault {
+                warn!("TPS546 status {:#06x}: {}", status.bits(), message);
+            }
+            fault
+        }
+
         /// Logs the regulator readings with the ASIC temperature, and returns them: the output
         /// power plus [`board::POWER_OFFSET_W`] for the rest of the board, the input voltage, the
         /// output voltage of each voltage domain and the output current.
@@ -294,6 +435,7 @@ mod pmbus {
                         vcore_v: Some(vout / board::VOLTAGE_DOMAINS as f32),
                         current_a: Some(iout),
                         vr_temp_c: Some(temp),
+                        fault: self.fault().await,
                     }
                 }
                 _ => {
@@ -326,8 +468,20 @@ mod pmbus {
         async fn configure(
             &mut self,
             config: &Tps546Config,
+            frequency_khz: f32,
             volts: f32,
         ) -> Result<(), <BusDevice as embedded_hal_async::i2c::ErrorType>::Error> {
+            info!(
+                "TPS546: phase {:x}, {} kHz, VIN on {} V off {} V, VOUT {} V to {} V, IOUT warn {} A fault {} A",
+                config.phase,
+                frequency_khz,
+                config.vin_on,
+                config.vin_off,
+                config.vout_min,
+                config.vout_max,
+                config.iout_oc_warn,
+                config.iout_oc_fault
+            );
             let tps = &mut self.tps;
             tps.set_operation(Operation::from_raw(0x00)).await?;
             // power conversion follows OPERATION and the CONTROL pin until configured
@@ -342,7 +496,7 @@ mod pmbus {
             tps.set_sync_config(SyncConfig::from_raw(config.sync))
                 .await?;
             tps.set_phase(config.phase).await?;
-            tps.set_frequency_switch(SWITCH_FREQ_KHZ).await?;
+            tps.set_frequency_switch(frequency_khz).await?;
             if let Some(compensation) = config.compensation {
                 tps.set_compensation_config(CompensationConfig::from_bytes(compensation))
                     .await?;

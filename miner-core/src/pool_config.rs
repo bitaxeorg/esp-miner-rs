@@ -34,6 +34,9 @@ pub struct PoolConfig {
     pub extranonce_subscribe: bool,
     #[serde(rename = "stratumTLS", default)]
     pub tls: u16,
+    /// Read the outputs of the work's coinbase, to check it pays the miner.
+    #[serde(rename = "stratumDecodeCoinbase", default = "yes")]
+    pub decode_coinbase: bool,
     /// Stratum V2 channel: `extended` (the default) or `standard`.
     #[serde(rename = "stratumV2ChannelType", default)]
     pub sv2_channel_type: String<16>,
@@ -61,6 +64,10 @@ pub struct PoolConfig {
     pub datum_coinbase_tag: String<64>,
 }
 
+fn yes() -> bool {
+    true
+}
+
 fn protocol_v1() -> String<8> {
     String::try_from(PROTOCOL_V1).unwrap_or_default()
 }
@@ -83,6 +90,12 @@ impl PoolConfig {
     /// The pool speaks Stratum V2.
     pub fn is_sv2(&self) -> bool {
         self.protocol.eq_ignore_ascii_case(PROTOCOL_V2)
+    }
+
+    /// The pool user name to check the coinbase payout against, `None` when the coinbase is not
+    /// to be decoded.
+    pub fn payout_user(&self) -> Option<&str> {
+        self.decode_coinbase.then_some(self.user.as_str())
     }
 
     /// The pool is a DATUM pool: the miner builds its own templates.

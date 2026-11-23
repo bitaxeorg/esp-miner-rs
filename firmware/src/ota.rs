@@ -179,6 +179,33 @@ pub async fn checksum() -> Option<Checksum> {
     })
 }
 
+/// After the firmware changed (another image than at the last start, also one flashed over USB),
+/// the custom web interface is turned off: its pages may not match this firmware's API.
+pub async fn check_firmware_change() {
+    let Some(current) = checksum().await.map(|c| c.sha256) else {
+        return;
+    };
+    let (last, custom) = crate::settings::with(|s| (s.last_firmware.clone(), s.use_custom_www));
+    if last.as_str() == current.as_str() {
+        return;
+    }
+    if custom {
+        crate::wlog!(
+            Info,
+            "ota",
+            "firmware changed: the custom web interface is turned off"
+        );
+    }
+    let saved = crate::settings::update(|s| {
+        s.use_custom_www = false;
+        s.last_firmware = current.as_str().into();
+    })
+    .await;
+    if saved.is_err() {
+        defmt::warn!("saving the firmware fingerprint failed");
+    }
+}
+
 /// Marks the running image as good, so that a bootloader with rollback keeps it.
 pub async fn confirm() {
     let mut guard = flash::lock().await;
@@ -197,7 +224,127 @@ pub async fn confirm() {
 }
 
 /// Writes the image read from `body` to the next OTA partition and makes it the one to boot.
-pub async fn update<R: Read>(body: &mut R) -> Result<(), &'static str> {
+pub async fn update<R: Read>(body: &mut R, total: usize) -> Result<(), &'static str> {
+    update_file(FIRMWARE_FILE);
+    update_state("Starting...", false);
+    let result = write_update(body, total).await;
+    match result {
+        Ok(()) => {
+            update_state("Rebooting...", false);
+            // the new firmware's own web interface
+            let _ = crate::settings::update(|s| s.use_custom_www = false).await;
+        }
+        Err(e) => update_state(e, true),
+    }
+    result
+}
+
+/// The files an update takes, shown on the display.
+const FIRMWARE_FILE: &str = "esp-miner-rs.bin";
+const WWW_FILE: &str = "www.bin";
+
+fn update_file(name: &'static str) {
+    crate::status::update(|s| s.firmware_update_file = name);
+}
+
+/// Writes the body, a SPIFFS image of `total` bytes, to the `www` partition, and turns the
+/// custom web interface on.
+pub async fn update_www<R: Read>(body: &mut R, total: usize) -> Result<(), &'static str> {
+    update_file(WWW_FILE);
+    update_state("Starting...", false);
+    let result = write_www(body, total).await;
+    match result {
+        Ok(()) => {
+            update_state("Rebooting...", false);
+            let _ = crate::settings::update(|s| s.use_custom_www = true).await;
+        }
+        Err(e) => update_state(e, true),
+    }
+    result
+}
+
+async fn write_www<R: Read>(body: &mut R, total: usize) -> Result<(), &'static str> {
+    let region = flash::www_partition().ok_or("WWW partition not found")?;
+    if total > region.size as usize {
+        return Err("File provided is too large for device");
+    }
+    // erased in 64 KiB steps, the other tasks running in between
+    const ERASE_STEP: u32 = 64 * 1024;
+    for start in (0..region.size).step_by(ERASE_STEP as usize) {
+        let end = (start + ERASE_STEP).min(region.size);
+        {
+            let mut guard = flash::lock().await;
+            let storage = guard.as_mut().ok_or("Flash unavailable")?;
+            storage
+                .erase(region.offset + start, region.offset + end)
+                .map_err(|_| "Write Error")?;
+        }
+        embassy_futures::yield_now().await;
+    }
+    let mut sector = alloc::vec![0xFFu8; SECTOR];
+    let mut written = 0usize;
+    loop {
+        let mut filled = 0;
+        while filled < SECTOR {
+            let n = body
+                .read(&mut sector[filled..])
+                .await
+                .map_err(|_| "Protocol Error")?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        if filled == 0 {
+            break;
+        }
+        if written + filled > region.size as usize {
+            return Err("File provided is too large for device");
+        }
+        sector[filled..].fill(0xFF);
+        {
+            let mut guard = flash::lock().await;
+            let storage = guard.as_mut().ok_or("Flash unavailable")?;
+            storage
+                .write(region.offset + written as u32, &sector)
+                .map_err(|_| "Write Error")?;
+        }
+        written += filled;
+        if let Some(percent) = (written * 100).checked_div(total) {
+            let mut state = heapless::String::<20>::new();
+            let _ = core::fmt::write(&mut state, format_args!("Working ({}%)", percent.min(100)));
+            update_state(&state, false);
+        }
+        if filled < SECTOR {
+            break;
+        }
+    }
+    if written == 0 {
+        return Err("Protocol Error");
+    }
+    wlog!(Info, "ota", "www partition written: {} bytes", written);
+    Ok(())
+}
+
+/// Shows the state of the update on the display; the state of a failed one for a while.
+fn update_state(state: &str, failed: bool) {
+    let until = if failed {
+        embassy_time::Instant::now().as_millis() + FAILED_UPDATE_SHOWN_MS
+    } else {
+        0
+    };
+    crate::status::update(|s| {
+        let mut text = heapless::String::new();
+        crate::status::set_str(&mut text, state);
+        s.firmware_update = Some(text);
+        s.firmware_update_until_ms = until;
+    });
+}
+
+/// How long the display shows that an update failed (ms).
+const FAILED_UPDATE_SHOWN_MS: u64 = 10_000;
+
+async fn write_update<R: Read>(body: &mut R, total: usize) -> Result<(), &'static str> {
     let mut guard = flash::lock().await;
     let storage = guard.as_mut().ok_or("Flash unavailable")?;
     // on the heap: the buffers live across the reads of the body, and only during an update
@@ -207,7 +354,7 @@ pub async fn update<R: Read>(body: &mut R) -> Result<(), &'static str> {
         .try_into()
         .map_err(|_| "Protocol Error")?;
     let mut updater = OtaUpdater::new(storage, table).map_err(|_| "No OTA partition")?;
-    let written = write_image(&mut updater, body).await?;
+    let written = write_image(&mut updater, body, total).await?;
     updater
         .activate_next_partition()
         .map_err(|_| "Validation / Activation Error")?;
@@ -220,6 +367,7 @@ pub async fn update<R: Read>(body: &mut R) -> Result<(), &'static str> {
 async fn write_image<R: Read>(
     updater: &mut OtaUpdater<'_, 'static>,
     body: &mut R,
+    total: usize,
 ) -> Result<usize, &'static str> {
     let (mut region, slot) = updater.next_partition().map_err(|_| "No OTA partition")?;
     let capacity = region.partition_size();
@@ -263,6 +411,12 @@ async fn write_image<R: Read>(
             .map_err(|_| "Write Error")?;
         nor.write(offset, &sector).map_err(|_| "Write Error")?;
         written += filled;
+        if let Some(percent) = (written * 100).checked_div(total) {
+            let percent = percent.min(100);
+            let mut state = heapless::String::<20>::new();
+            let _ = core::fmt::write(&mut state, format_args!("Working ({percent}%)"));
+            update_state(&state, false);
+        }
         if filled < SECTOR {
             break;
         }
@@ -303,5 +457,8 @@ pub async fn set_boot(label: &str) -> Result<(), &'static str> {
             .and_then(|mut data| data.set_current_app_partition(subtype))
             .map_err(|_| "Partition not found")?;
     }
+    drop(guard);
+    // the firmware to boot shows its own web interface
+    let _ = crate::settings::update(|s| s.use_custom_www = false).await;
     Ok(())
 }

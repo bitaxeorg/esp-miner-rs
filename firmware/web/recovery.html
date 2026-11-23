@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recovery</title>
+<style>
+body { background: #000; color: #3f3; font: 15px/1.5 monospace; margin: 0; padding: 24px 16px; }
+main { max-width: 640px; margin: 0 auto; }
+h1 { font-size: 20px; margin: 0 0 16px; }
+p { margin: 0 0 12px; }
+input, button { font: inherit; }
+button { background: #000; color: #3f3; border: 1px solid #3f3; padding: 6px 14px; margin: 8px 8px 0 0; cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+progress { width: 100%; height: 14px; margin-top: 12px; accent-color: #3f3; }
+#status { white-space: pre-wrap; margin-top: 12px; }
+</style>
+</head>
+<body>
+<main>
+<h1>esp-miner-rs recovery</h1>
+<p>To recover the web interface, upload a firmware image (<code>esp-miner-rs-bitaxe-&lt;board&gt;.bin</code>,
+the application image, not a merged flash image), or a custom web interface (<code>www.bin</code>), or turn
+the custom web interface off to get the firmware's own pages back.</p>
+<p>The upload takes about a minute. Do not restart the device before the answer comes; it
+restarts by itself on success.</p>
+<input type="file" id="file" accept=".bin">
+<div>
+<button id="upload">Upload</button>
+<button id="disable_custom">Disable Custom Web UI</button>
+<button id="restart">Restart</button>
+</div>
+<progress id="progress" max="100" value="0" hidden></progress>
+<div id="status"></div>
+</main>
+<script>
+const status = document.getElementById('status');
+const progress = document.getElementById('progress');
+const uploadButton = document.getElementById('upload');
+uploadButton.addEventListener('click', () => {
+  const file = document.getElementById('file').files[0];
+  if (!file) { status.textContent = 'Choose a .bin file first.'; return; }
+  const xhr = new XMLHttpRequest();
+  // a web interface image, or a firmware image
+  xhr.open('POST', file.name.startsWith('www') ? '/api/system/OTAWWW' : '/api/system/OTA');
+  xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+  xhr.upload.onprogress = (e) => {
+    if (e.lengthComputable) progress.value = Math.round(e.loaded * 100 / e.total);
+  };
+  xhr.onload = () => {
+    status.textContent = (xhr.status === 200 ? 'Done: ' : 'Error ' + xhr.status + ': ') + xhr.responseText;
+    uploadButton.disabled = false;
+  };
+  xhr.onerror = () => {
+    status.textContent = 'The connection failed.';
+    uploadButton.disabled = false;
+  };
+  progress.hidden = false;
+  progress.value = 0;
+  uploadButton.disabled = true;
+  status.textContent = 'Uploading ' + file.name + '...';
+  xhr.send(file);
+});
+document.getElementById('disable_custom').addEventListener('click', () => {
+  fetch('/api/system', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ useCustomWWW: 0 }),
+  })
+    .then((r) => r.text().then((t) => {
+      status.textContent = r.ok ? 'Custom web interface off: the firmware\'s pages are back.' : 'Error ' + r.status + ': ' + t;
+    }))
+    .catch(() => { status.textContent = 'The connection failed.'; });
+});
+document.getElementById('restart').addEventListener('click', () => {
+  fetch('/api/system/restart', { method: 'POST' })
+    .then((r) => r.text())
+    .then((t) => { status.textContent = t || 'Restarting...'; })
+    .catch(() => { status.textContent = 'Restarting...'; });
+});
+</script>
+</body>
+</html>

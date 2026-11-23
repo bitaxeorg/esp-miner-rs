@@ -1,21 +1,26 @@
 //! Board number and family name of the selected `bitaxe-<number>` feature (`DevKit` and no number
 //! for `devkit`), for the firmware:
-//! `BOARD_VERSION` and `BOARD_NAME`; and the web assets of `web/`, gzipped into `OUT_DIR`.
+//! `BOARD_VERSION` and `BOARD_NAME`; and the web assets of `web/`, gzipped into `OUT_DIR`, with
+//! `WEB_ASSETS_VERSION`, their CRC-32.
 
 use std::{env, fs, path::Path};
 
 /// Files of `web/` served gzipped.
-const WEB_ASSETS: [&str; 3] = ["htmx.min.js", "style.css", "app.js"];
+const WEB_ASSETS: [&str; 4] = ["htmx.min.js", "style.css", "app.js", "recovery.html"];
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let out = env::var("OUT_DIR").expect("OUT_DIR");
+    let mut all = Vec::new();
     for name in WEB_ASSETS {
         let path = Path::new("web").join(name);
         println!("cargo:rerun-if-changed={}", path.display());
         let data = fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         fs::write(Path::new(&out).join(format!("{name}.gz")), gzip(&data)).expect("write");
+        all.extend_from_slice(&data);
     }
+    // in the assets' addresses, so that browsers load them again once they change
+    println!("cargo:rustc-env=WEB_ASSETS_VERSION={:08x}", crc32(&all));
 
     let version = std::env::vars()
         .filter_map(|(key, _)| {

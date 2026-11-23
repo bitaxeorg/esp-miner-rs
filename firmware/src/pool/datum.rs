@@ -73,6 +73,7 @@ pub(super) async fn session(
     authorized: &mut bool,
 ) -> Result<Infallible, SessionError> {
     let memory = memory.ok_or(SessionError::NoPsram)?;
+    crate::system::set_psram_in_use(true);
     let pool_key = PublicKeys::from_hex(pool.datum_pool_key()).ok_or(SessionError::DatumKey)?;
     let node_at = pool.datum_node();
     if node_at.0.is_empty() {
@@ -122,11 +123,14 @@ pub(super) async fn session(
         );
     }
     VERSION_MASK.lock(|m| m.set(VERSION_MASK_REQUEST));
+    let motd = core::str::from_utf8(client.motd()).unwrap_or("");
     status::update(|s| {
+        status::set_str(&mut s.pool_banner, motd);
         s.pool_connected = true;
         s.submitted = 0;
         s.accepted = 0;
         s.rejected = 0;
+        s.rejected_reasons.clear();
         s.work_received = 0;
     });
 
@@ -166,6 +170,7 @@ pub(super) async fn session(
                 let (value, prev) = (template.coinbase_value, template.prev_hash);
                 tip = Some(prev);
                 status::update(|s| s.network_difficulty = network_difficulty(template.bits));
+                crate::clock::follow_ntime(template.cur_time);
                 work.template_loaded(template);
                 last_template = Some(Instant::now());
                 refresh = false;
@@ -192,7 +197,7 @@ pub(super) async fn session(
                                 None => work.new_job(&coinbase, 0, None::<core::iter::Empty<_>>),
                             };
                             pending = None;
-                            job_ready(&mut client, &work, index, new_block);
+                            job_ready(&mut client, &work, index, new_block, pool.payout_user());
                         }
                     }
                     Event::Validation(request) => {
@@ -227,7 +232,9 @@ pub(super) async fn session(
                             }
                             ShareStatus::Rejected(code) => {
                                 wlog!(Warn, "pool", "share rejected: reason {}", code);
-                                status::update(|s| s.rejected += 1);
+                                let mut reason = String::<24>::new();
+                                let _ = write!(reason, "Rejected, reason {code}");
+                                status::record_rejection(&reason);
                             }
                             ShareStatus::Unknown(code) => {
                                 warn!("share response {:x}", code);
@@ -256,7 +263,7 @@ pub(super) async fn session(
                 );
                 let index = work.new_job(&coinbase, 0, None::<core::iter::Empty<_>>);
                 pending = None;
-                job_ready(&mut client, &work, index, new_block);
+                job_ready(&mut client, &work, index, new_block, pool.payout_user());
             }
         }
 
@@ -298,6 +305,7 @@ pub(super) async fn session(
                     .submit(&pow, &job, &coinbase, &mut rng)
                     .await
                     .map_err(SessionError::Datum)?;
+                super::record_process_time(&share);
                 if submitted.is_full() {
                     submitted.pop_front();
                 }
@@ -357,6 +365,7 @@ fn job_ready<
     work: &Work<'_>,
     index: Result<u8, miner_core::datum::JobError>,
     new_block: bool,
+    payout_user: Option<&str>,
 ) {
     let index = match index {
         Ok(i) => i,
@@ -372,7 +381,7 @@ fn job_ready<
     }
     let info = work
         .job_data(index)
-        .and_then(|(_, c)| coinbase_info(c.coinb1, c.coinb2, 4, 8));
+        .and_then(|(_, c)| coinbase_info(c.coinb1, c.coinb2, 4, 8, payout_user));
     status::update(|s| {
         s.work_received += 1;
         s.coinbase = info;

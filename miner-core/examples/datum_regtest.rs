@@ -131,6 +131,8 @@ fn main() {
                     nonce,
                     version: job.version,
                     version_bits: None,
+
+                    found_us: 0,
                 };
                 let s = work.submission(&share).unwrap();
                 assert_eq!(s.is_block, want_block);

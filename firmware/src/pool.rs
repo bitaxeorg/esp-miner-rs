@@ -1,13 +1,16 @@
 //! Pool session, Stratum V1, V2 (`sv2`) or DATUM (`datum`): owns the client, hands jobs to the
 //! ASIC task and submits its shares.
 
+#[cfg(feature = "datum")]
 mod datum;
 mod sv2;
+#[cfg(feature = "tls")]
+mod tls;
 
-use core::{cell::Cell, convert::Infallible, net::Ipv4Addr, str::FromStr};
+use core::{cell::Cell, convert::Infallible, fmt::Write, net::Ipv4Addr, str::FromStr};
 
 use defmt::{info, warn};
-use embassy_futures::select::select;
+use embassy_futures::select::{select, Either};
 use embassy_net::{
     dns::{DnsQueryType, Error as DnsError},
     tcp::{ConnectError, TcpSocket},
@@ -22,7 +25,11 @@ use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec;
 use heapless::{Deque, String};
 use miner_core::{
-    coinbase::coinbase_info, job::MiningJob, pool_config::PoolConfig, share::Share,
+    coinbase::coinbase_info,
+    failover::{Choice, End, Failover},
+    job::MiningJob,
+    pool_config::PoolConfig,
+    share::Share,
     units::network_difficulty,
 };
 use stratum_v1::{Client, Extensions, Message, VersionRolling};
@@ -50,21 +57,24 @@ pub const VERSION_MASK_REQUEST: u32 = 0x1fff_e000;
 /// The pool of the default settings.
 pub const DEFAULT_URL: &str = "public-pool.io";
 pub const DEFAULT_PORT: u16 = 21496;
+/// The fallback pool of the default settings.
+pub const DEFAULT_FALLBACK_URL: &str = "solo.ckpool.org";
+pub const DEFAULT_FALLBACK_PORT: u16 = 3333;
 pub const DEFAULT_USER: &str = "1HLQGxzAQWnLore3fWHc2W8UP1CgMv1GKQ.miner1";
 pub const DEFAULT_PASSWORD: &str = "x";
 pub const DEFAULT_DIFFICULTY: u32 = 1000;
 const CLIENT_NAME: &str = "esp-miner-rs";
-/// Sessions in a row that end before the authorization, after which the fallback pool is used.
-const FAILURES_BEFORE_FALLBACK: u32 = 3;
+/// The longest a check of the primary pool may take, while on the fallback.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long to wait for the pool when there is nothing to do.
 const IDLE_POLL: Duration = Duration::from_millis(10);
-const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 /// A silent pool connection is dropped after this long.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(300);
 const SOCKET_KEEP_ALIVE: Duration = Duration::from_secs(60);
 
-type StratumClient<'a> = Client<TcpSocket<'a>, 1480, 512>;
+/// The Stratum V1 client, over TCP or TLS.
+type StratumClient<C> = Client<C, 1480, 512>;
 
 enum SessionError {
     Dns(DnsError),
@@ -93,6 +103,12 @@ enum SessionError {
     DatumKey,
     /// A DATUM pool without a Bitcoin node.
     NoNode,
+    #[cfg(feature = "tls")]
+    Tls(embedded_tls::TlsError),
+    /// TLS with the pool's certificate, and none in its settings.
+    NoCertificate,
+    /// A TLS pool, on a firmware without TLS.
+    NoTls,
 }
 
 impl defmt::Format for SessionError {
@@ -116,6 +132,10 @@ impl defmt::Format for SessionError {
             Self::NoPsram => defmt::write!(fmt, "DATUM needs PSRAM"),
             Self::DatumKey => defmt::write!(fmt, "invalid DATUM pool key"),
             Self::NoNode => defmt::write!(fmt, "no Bitcoin node for DATUM"),
+            #[cfg(feature = "tls")]
+            Self::Tls(e) => defmt::write!(fmt, "TLS error: {}", e),
+            Self::NoCertificate => defmt::write!(fmt, "no valid TLS certificate"),
+            Self::NoTls => defmt::write!(fmt, "this firmware has no TLS"),
         }
     }
 }
@@ -139,6 +159,10 @@ impl core::fmt::Display for SessionError {
             Self::NoPsram => f.write_str("DATUM needs PSRAM"),
             Self::DatumKey => f.write_str("invalid DATUM pool key"),
             Self::NoNode => f.write_str("no Bitcoin node for DATUM"),
+            #[cfg(feature = "tls")]
+            Self::Tls(e) => write!(f, "TLS error: {e:?}"),
+            Self::NoCertificate => f.write_str("no valid TLS certificate"),
+            Self::NoTls => f.write_str("this firmware has no TLS"),
         }
     }
 }
@@ -149,25 +173,53 @@ impl From<stratum_v1::Error> for SessionError {
     }
 }
 
-/// The pool to use, and whether it is the fallback: the primary, or the fallback after
-/// [`FAILURES_BEFORE_FALLBACK`] failed sessions in a row on the primary when the fallback is
-/// enabled.
-fn choose_pool(failures: u32) -> Option<(PoolConfig, bool)> {
+/// The pools of the settings: whether the user asks for the fallback, the primary, and the
+/// fallback when it is configured and not the primary.
+fn configured_pools() -> (bool, Option<PoolConfig>, Option<PoolConfig>) {
     settings::with(|s| {
-        let primary = s.pools.get(usize::from(s.primary_pool_index));
-        let secondary = s.pools.get(usize::from(s.secondary_pool_index));
-        let fallback = s.use_fallback_stratum
-            && failures >= FAILURES_BEFORE_FALLBACK
-            && s.secondary_pool_index != s.primary_pool_index;
-        if fallback {
-            if let Some(pool) = secondary.and_then(|p| PoolConfig::parse(p)) {
-                return Some((pool, true));
-            }
-        }
-        primary
-            .and_then(|p| PoolConfig::parse(p))
-            .map(|p| (p, false))
+        let pool = |index: u16| {
+            s.pools
+                .get(usize::from(index))
+                .and_then(|p| PoolConfig::parse(p))
+        };
+        let fallback = if s.secondary_pool_index == s.primary_pool_index {
+            None
+        } else {
+            pool(s.secondary_pool_index)
+        };
+        (s.use_fallback_stratum, pool(s.primary_pool_index), fallback)
     })
+}
+
+/// Returns once the primary pool takes a TCP connection, checked every `every`.
+async fn primary_answers(stack: Stack<'_>, pool: &PoolConfig, every: Duration) {
+    let (mut rx, mut tx) = ([0; 64], [0; 64]);
+    loop {
+        Timer::after(every).await;
+        let check = embassy_time::with_timeout(
+            CHECK_TIMEOUT,
+            open(stack, &mut rx, &mut tx, pool.host(), pool.effective_port()),
+        )
+        .await;
+        if let Ok(Ok(mut socket)) = check {
+            socket.abort();
+            let _ = socket.flush().await;
+            wlog!(
+                Info,
+                "pool",
+                "primary pool {}:{} answers again",
+                pool.host(),
+                pool.effective_port()
+            );
+            return;
+        }
+    }
+}
+
+/// Records the time a share took from the chip's nonce to its submission.
+fn record_process_time(share: &Share) {
+    let ms = Instant::now().as_micros().saturating_sub(share.found_us) as f32 / 1000.0;
+    status::update(|s| s.process_time_ms = Some(ms));
 }
 
 /// The hardware random number generator, random from the radio's noise while Wi-Fi runs.
@@ -200,9 +252,10 @@ impl rand_core::RngCore for HwRng {
 
 impl rand_core::CryptoRng for HwRng {}
 
-/// Keeps a session with the pool of the settings open, reconnecting after any error. After a
-/// session on the fallback pool, the primary is tried again. `psram`, when the module has it,
-/// holds what a DATUM session needs.
+/// Keeps a session with the pool of the settings open, reconnecting after any error: on the
+/// primary pool, on the fallback once the primary failed (until the primary answers again), or
+/// on the fallback alone when the user asks for it. `psram`, when the module has it, holds what
+/// a DATUM session needs.
 #[embassy_executor::task]
 pub async fn pool_task(
     stack: Stack<'static>,
@@ -210,48 +263,136 @@ pub async fn pool_task(
     tx_buf: &'static mut [u8; 1536],
     mut psram: Option<&'static mut [u8]>,
 ) {
-    let mut failures = 0;
+    let mut failover = Failover::new();
+    // why the primary pool failed last
+    let mut primary_error = String::<64>::new();
     let mut station = net::station_address();
     loop {
         net::station_up(&mut station).await;
-        RECONNECT.reset();
-        let Some((pool, fallback)) = choose_pool(failures) else {
-            wlog!(Error, "pool", "no pool configured");
-            Timer::after(RECONNECT_DELAY).await;
-            continue;
+        if RECONNECT.signaled() {
+            RECONNECT.reset();
+            failover.reset();
+        }
+        let (forced, primary, fallback) = configured_pools();
+        let choice = failover.choose(forced, primary.is_some(), fallback.is_some());
+        // the pool's settings slot, for its TLS certificate
+        let slot = settings::with(|s| {
+            usize::from(if choice.is_fallback() {
+                s.secondary_pool_index
+            } else {
+                s.primary_pool_index
+            })
+        });
+        let (pool, check) = match (choice, &primary, &fallback) {
+            (Choice::Primary, Some(pool), _) => (pool, None),
+            (Choice::Fallback { check_primary_ms }, _, Some(pool)) => (
+                pool,
+                check_primary_ms
+                    .zip(primary.as_ref())
+                    .map(|(ms, primary)| (Duration::from_millis(ms), primary)),
+            ),
+            _ => {
+                wlog!(Error, "pool", "no pool configured");
+                status::update(|s| s.pool_connected = false);
+                let wait = failover.ended(Choice::Nothing, End::Failed, false);
+                wait_or_reconfigured(&mut failover, wait).await;
+                continue;
+            }
         };
         status::update(|s| {
             s.pool_url = String::try_from(pool.host()).unwrap_or_default();
             s.pool_port = pool.effective_port();
             s.pool_user = String::try_from(pool.user.as_str()).unwrap_or_default();
-            s.using_fallback = fallback;
-            if fallback {
-                status::set_str(&mut s.primary_pool_error, "Pool unreachable");
+            s.using_fallback = choice.is_fallback();
+            if choice.is_fallback() && !forced {
+                let error = if primary_error.is_empty() {
+                    "Pool unreachable"
+                } else {
+                    primary_error.as_str()
+                };
+                status::set_str(&mut s.primary_pool_error, error);
             } else {
                 s.primary_pool_error.clear();
             }
         });
         let mut authorized = false;
         let (rx, tx) = (&mut rx_buf[..], &mut tx_buf[..]);
-        let Err(e) = if pool.is_datum() {
-            datum::session(stack, &pool, psram.as_deref_mut(), &mut authorized).await
-        } else if pool.is_sv2() {
-            sv2::session(stack, rx, tx, &pool, &mut authorized).await
-        } else {
-            session(stack, rx, tx, &pool, &mut authorized).await
+        let session = async {
+            let Err(e) = if pool.is_datum() {
+                // the DATUM session needs PSRAM: not built for modules without it
+                #[cfg(feature = "datum")]
+                let ended =
+                    datum::session(stack, pool, psram.as_deref_mut(), &mut authorized).await;
+                #[cfg(not(feature = "datum"))]
+                let ended = Err::<Infallible, _>(SessionError::NoPsram);
+                ended
+            } else if pool.is_sv2() {
+                sv2::session(stack, rx, tx, pool, &mut authorized).await
+            } else {
+                session(
+                    stack,
+                    rx,
+                    tx,
+                    pool,
+                    slot,
+                    psram.as_deref_mut(),
+                    &mut authorized,
+                )
+                .await
+            };
+            e
         };
-        wlog!(Error, "pool", "session ended: {}", e);
-        status::update(|s| s.pool_connected = false);
-        if fallback || authorized {
-            failures = 0;
-        } else {
-            failures += 1;
+        let outcome = match check {
+            Some((every, primary)) => {
+                match select(session, primary_answers(stack, primary, every)).await {
+                    Either::First(e) => Err(e),
+                    Either::Second(()) => Ok(()),
+                }
+            }
+            None => Err(session.await),
+        };
+        let end = match &outcome {
+            Ok(()) => End::PrimaryBack,
+            Err(e) => {
+                wlog!(Error, "pool", "session ended: {}", e);
+                if authorized {
+                    End::HadWork
+                } else {
+                    End::Failed
+                }
+            }
+        };
+        if choice == Choice::Primary && end == End::Failed {
+            if let Err(e) = &outcome {
+                primary_error.clear();
+                let _ = write!(primary_error, "{e}");
+            }
         }
+        crate::system::set_psram_in_use(false);
+        status::update(|s| {
+            s.pool_connected = false;
+            s.pool_banner.clear();
+            s.share_batch = 1;
+        });
         // jobs and shares of the old session are stale
         JOBS.clear();
         SHARES.clear();
         CLEAN_JOBS.signal(());
-        Timer::after(RECONNECT_DELAY).await;
+        if matches!(outcome, Err(SessionError::Reconfigured)) {
+            failover.reset();
+            continue;
+        }
+        let wait = failover.ended(choice, end, fallback.is_some());
+        if wait > 0 {
+            wait_or_reconfigured(&mut failover, wait).await;
+        }
+    }
+}
+
+/// Waits `ms`, or until the pool settings change.
+async fn wait_or_reconfigured(failover: &mut Failover, ms: u64) {
+    if let Either::Second(()) = select(Timer::after_millis(ms), RECONNECT.wait()).await {
+        failover.reset();
     }
 }
 
@@ -306,22 +447,204 @@ async fn open<'a>(
     Ok(socket)
 }
 
+/// The `stratumCert` of pool slot `slot` in the settings: PEM certificates.
+pub fn stored_certificate(slot: usize) -> alloc::string::String {
+    settings::with(|s| {
+        let mut pem = alloc::string::String::new();
+        if let Some(json) = s.pools.get(slot) {
+            for (key, value) in miner_core::json_read::members(json).flatten() {
+                if miner_core::json_read::key_is(key, "stratumCert") {
+                    let _ = miner_core::json_read::string_into(value, &mut pem);
+                }
+            }
+        }
+        pem
+    })
+}
+
+/// The DER certificates of the `stratumCert` of pool slot `slot`.
+fn stored_certificates(slot: usize) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
+    miner_core::pem::certificates(&stored_certificate(slot))
+}
+
 /// Runs one session, until the connection fails or the client can't send. A pool message the
-/// client can't parse is dropped, and the session goes on.
+/// client can't parse is dropped, and the session goes on. With `stratumTLS`, over TLS: checked
+/// against the common certificate authorities (1), or the certificates of the pool's
+/// `stratumCert` (2, from settings slot `slot`).
 async fn session(
     stack: Stack<'_>,
     rx_buf: &mut [u8],
     tx_buf: &mut [u8],
     pool: &PoolConfig,
+    slot: usize,
+    psram: Option<&mut [u8]>,
     authorized: &mut bool,
 ) -> Result<Infallible, SessionError> {
     let user = String::<64>::try_from(pool.user.as_str()).map_err(|_| SessionError::Credentials)?;
     let password =
         String::<64>::try_from(pool.password.as_str()).map_err(|_| SessionError::Credentials)?;
+    let credentials = (user, password);
+    let custom = if pool.tls == 2 {
+        let certs = stored_certificates(slot);
+        if certs.is_empty() {
+            return Err(SessionError::NoCertificate);
+        }
+        certs
+    } else {
+        alloc::vec::Vec::new()
+    };
+    if pool.tls != 0 && cfg!(not(feature = "tls")) {
+        return Err(SessionError::NoTls);
+    }
     let socket = connect(stack, rx_buf, tx_buf, pool).await?;
-    let mut client = StratumClient::new(socket);
+    if pool.tls == 0 {
+        return run(
+            StratumClient::new(Sniff::new(socket)),
+            pool,
+            &credentials,
+            authorized,
+        )
+        .await;
+    }
+    #[cfg(feature = "tls")]
+    {
+        tls_session(socket, pool, &custom, psram, &credentials, authorized).await
+    }
+    #[cfg(not(feature = "tls"))]
+    {
+        let _ = (custom, psram);
+        Err(SessionError::NoTls)
+    }
+}
 
+/// The Stratum V1 session over TLS on `socket`, against the common roots or `custom` ones.
+#[cfg(feature = "tls")]
+async fn tls_session(
+    socket: TcpSocket<'_>,
+    pool: &PoolConfig,
+    custom: &[alloc::vec::Vec<u8>],
+    psram: Option<&mut [u8]>,
+    credentials: &(String<64>, String<64>),
+    authorized: &mut bool,
+) -> Result<Infallible, SessionError> {
+    let roots: alloc::vec::Vec<&[u8]> = if pool.tls == 2 {
+        custom.iter().map(|c| c.as_slice()).collect()
+    } else {
+        tls::ROOTS.to_vec()
+    };
+    let socket = core::cell::RefCell::new(socket);
+    let mut buffers = tls::Buffers::new(psram);
+    let stream = tls::open(&socket, &mut buffers, pool.host(), &roots)
+        .await
+        .map_err(SessionError::Tls)?;
+    wlog!(Info, "pool", "TLS session open");
+    run(
+        StratumClient::new(Sniff::new(stream)),
+        pool,
+        credentials,
+        authorized,
+    )
+    .await
+}
+
+/// The reason of the last failed answer of the pool.
+static LAST_ERROR: Mutex<CriticalSectionRawMutex, core::cell::RefCell<Option<String<48>>>> =
+    Mutex::new(core::cell::RefCell::new(None));
+
+/// The pool connection, its lines read on the way for what the Stratum client doesn't report:
+/// the reason of a failed answer, and the pool's message for the user (its banner).
+struct Sniff<C> {
+    inner: C,
+    line: Vec<u8, 512>,
+    /// The line is longer than kept: it is skipped (job notifications, nothing looked for).
+    overflow: bool,
+}
+
+impl<C> Sniff<C> {
+    fn new(inner: C) -> Self {
+        Self {
+            inner,
+            line: Vec::new(),
+            overflow: false,
+        }
+    }
+
+    fn see(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b == b'\n' {
+                if !self.overflow {
+                    if let Ok(text) = core::str::from_utf8(&self.line) {
+                        notice(text);
+                    }
+                }
+                self.line.clear();
+                self.overflow = false;
+            } else if self.line.push(b).is_err() {
+                self.overflow = true;
+            }
+        }
+    }
+}
+
+fn notice(line: &str) {
+    match miner_core::stratum_line::inspect(line) {
+        Some(miner_core::stratum_line::Notice::Error(reason)) => {
+            LAST_ERROR.lock(|e| *e.borrow_mut() = Some(reason));
+        }
+        Some(miner_core::stratum_line::Notice::ShowMessage(message)) => {
+            wlog!(Info, "pool", "pool message: {}", message);
+            status::update(|s| status::set_str(&mut s.pool_banner, &message));
+        }
+        Some(miner_core::stratum_line::Notice::VersionMask(mask)) => {
+            if mask != VERSION_MASK_REQUEST {
+                wlog!(Info, "pool", "version mask {:#010x} granted", mask);
+            }
+            VERSION_MASK.lock(|m| m.set(mask));
+        }
+        None => {}
+    }
+}
+
+impl<C: embedded_io_async::ErrorType> embedded_io_async::ErrorType for Sniff<C> {
+    type Error = C::Error;
+}
+
+impl<C: embedded_io_async::Read> embedded_io_async::Read for Sniff<C> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        let n = self.inner.read(buf).await?;
+        self.see(&buf[..n]);
+        Ok(n)
+    }
+}
+
+impl<C: embedded_io_async::ReadReady> embedded_io_async::ReadReady for Sniff<C> {
+    fn read_ready(&mut self) -> Result<bool, Self::Error> {
+        self.inner.read_ready()
+    }
+}
+
+impl<C: embedded_io_async::Write> embedded_io_async::Write for Sniff<C> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        self.inner.write(buf).await
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        self.inner.flush().await
+    }
+}
+
+/// The Stratum V1 session over an open connection.
+async fn run<
+    C: embedded_io_async::Read + embedded_io_async::ReadReady + embedded_io_async::Write,
+>(
+    mut client: StratumClient<C>,
+    pool: &PoolConfig,
+    credentials: &(String<64>, String<64>),
+    authorized: &mut bool,
+) -> Result<Infallible, SessionError> {
     client.enable_software_rolling(false, true, false);
+    // no version rolling until the pool grants a mask
+    VERSION_MASK.lock(|m| m.set(0));
     client
         .send_configure(Extensions {
             version_rolling: Some(VersionRolling {
@@ -335,7 +658,6 @@ async fn session(
         })
         .await?;
 
-    let credentials = (user, password);
     // when each share awaiting the pool's answer was submitted
     let mut submitted = Deque::<Instant, 16>::new();
     loop {
@@ -347,7 +669,15 @@ async fn session(
         match client.poll_message().await {
             Ok(Some(msg)) => {
                 busy = true;
-                handle_message(&mut client, msg, authorized, &credentials, &mut submitted).await?;
+                handle_message(
+                    &mut client,
+                    msg,
+                    authorized,
+                    credentials,
+                    &mut submitted,
+                    pool.payout_user(),
+                )
+                .await?;
             }
             Ok(None) => {}
             Err(stratum_v1::Error::Network) => return Err(stratum_v1::Error::Network.into()),
@@ -368,6 +698,7 @@ async fn session(
                         version_bits: share.version_bits,
                     })
                     .await?;
+                record_process_time(&share);
                 if submitted.is_full() {
                     submitted.pop_front();
                 }
@@ -386,6 +717,7 @@ async fn session(
                             job.header.merkle_root,
                             job.header.ntime,
                             job.header.nbits,
+                            VERSION_MASK.lock(Cell::get),
                         ));
                     }
                     // no work received yet
@@ -405,12 +737,15 @@ async fn session(
     }
 }
 
-async fn handle_message(
-    client: &mut StratumClient<'_>,
+async fn handle_message<
+    C: embedded_io_async::Read + embedded_io_async::ReadReady + embedded_io_async::Write,
+>(
+    client: &mut StratumClient<C>,
     msg: Message,
     authorized: &mut bool,
     credentials: &(String<64>, String<64>),
     submitted: &mut Deque<Instant, 16>,
+    payout_user: Option<&str>,
 ) -> Result<(), SessionError> {
     match msg {
         Message::Configured => {
@@ -431,6 +766,7 @@ async fn handle_message(
                 s.submitted = 0;
                 s.accepted = 0;
                 s.rejected = 0;
+                s.rejected_reasons.clear();
                 s.work_received = 0;
             });
         }
@@ -440,6 +776,12 @@ async fn handle_message(
                 .map(|t| t.elapsed().as_micros() as f32 / 1000.0);
             let was_rejected = status::with(|s| rejected > s.rejected);
             if was_rejected {
+                let reason = LAST_ERROR.lock(|e| e.borrow_mut().take());
+                status::note_rejection(
+                    reason
+                        .as_deref()
+                        .unwrap_or(miner_core::stratum_line::UNKNOWN),
+                );
                 wlog!(
                     Warn,
                     "pool",
@@ -481,12 +823,16 @@ async fn handle_message(
             let difficulty = client
                 .work()
                 .map_or(0.0, |work| network_difficulty(work.nbits));
+            if let Some(work) = client.work() {
+                crate::clock::follow_ntime(work.ntime);
+            }
             let coinbase = client.work().and_then(|work| {
                 coinbase_info(
                     &work.coinb1,
                     &work.coinb2,
                     client.extranonce1().len(),
                     client.extranonce2_size(),
+                    payout_user,
                 )
             });
             status::update(|s| {

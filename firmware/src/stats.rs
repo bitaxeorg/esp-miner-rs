@@ -13,13 +13,48 @@ use miner_core::{
 use crate::{net, settings, status};
 
 /// Samples kept.
-pub const STATS_LIMIT: usize = 300;
+pub const STATS_LIMIT: usize = 720;
 const PERIOD: Duration = Duration::from_secs(1);
 /// How often the best difficulty and the scoreboard are saved, when they changed.
 const SAVE_PERIOD: Duration = Duration::from_secs(60);
+/// How often the counters across restarts are saved.
+const TOTALS_SAVE_PERIOD: Duration = Duration::from_secs(3600);
 
-static RING: Mutex<CriticalSectionRawMutex, RefCell<StatsRing<STATS_LIMIT>>> =
-    Mutex::new(RefCell::new(StatsRing::new()));
+/// The samples (27 KiB): in the PSRAM when the module has it, else on the heap; none when that
+/// fails ([`init`]).
+static RING: Mutex<CriticalSectionRawMutex, RefCell<Option<&'static mut StatsRing<STATS_LIMIT>>>> =
+    Mutex::new(RefCell::new(None));
+
+/// Places the samples at the start of `psram` when there is one, and returns the rest of it;
+/// else on the heap.
+pub fn init(psram: Option<&'static mut [u8]>) -> Option<&'static mut [u8]> {
+    let layout = core::alloc::Layout::new::<StatsRing<STATS_LIMIT>>();
+    let (ring, rest) = match psram {
+        Some(memory) if memory.len() > layout.size() + layout.align() => {
+            let offset = memory.as_ptr().align_offset(layout.align());
+            let (head, rest) = memory.split_at_mut(offset + layout.size());
+            // SAFETY: aligned, as long as a ring, borrowed for the program's life; zeroed
+            // memory is a ring (integers only), emptied below
+            let ring =
+                unsafe { &mut *(head[offset..].as_mut_ptr() as *mut StatsRing<STATS_LIMIT>) };
+            (Some(ring), Some(rest))
+        }
+        other => {
+            // SAFETY: a non-zero size; zeroed memory is a ring (integers only)
+            let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) } as *mut StatsRing<STATS_LIMIT>;
+            // SAFETY: freshly allocated, never freed
+            (unsafe { ptr.as_mut() }, other)
+        }
+    };
+    match ring {
+        Some(ring) => {
+            ring.clear();
+            RING.lock(|r| *r.borrow_mut() = Some(ring));
+        }
+        None => defmt::warn!("no memory for the statistics"),
+    }
+    rest
+}
 
 struct Board {
     board: Scoreboard,
@@ -45,8 +80,8 @@ pub fn with_scoreboard<R>(f: impl FnOnce(&Scoreboard) -> R) -> R {
     BOARD.lock(|b| f(&b.borrow().board))
 }
 
-pub fn with_ring<R>(f: impl FnOnce(&StatsRing<STATS_LIMIT>) -> R) -> R {
-    RING.lock(|r| f(&r.borrow()))
+pub fn with_ring<R>(f: impl FnOnce(&StatsRing<STATS_LIMIT>) -> R) -> Option<R> {
+    RING.lock(|r| r.borrow().as_deref().map(f))
 }
 
 /// Free heap (bytes).
@@ -105,18 +140,41 @@ pub async fn stats_task() {
 
     let mut last_sample: Option<Instant> = None;
     let mut last_save = Instant::now();
+    let mut last_totals_save = Instant::now();
     loop {
         Timer::after(PERIOD).await;
+        crate::cpu::sample();
+        let session_hashes = status::with(|s| s.total_hashes);
+        crate::system::keep_totals(session_hashes);
+        if last_totals_save.elapsed() >= TOTALS_SAVE_PERIOD {
+            last_totals_save = Instant::now();
+            let (uptime, hi, lo) = crate::system::totals(session_hashes);
+            let _ = settings::update(|s| {
+                s.total_uptime = uptime;
+                s.cum_hashes_hi = hi;
+                s.cum_hashes_lo = lo;
+            })
+            .await;
+        }
         let frequency = settings::with(|s| s.stats_frequency);
         if frequency == 0 {
-            RING.lock(|r| r.borrow_mut().clear());
+            RING.lock(|r| {
+                if let Some(ring) = r.borrow_mut().as_deref_mut() {
+                    ring.clear();
+                }
+            });
             last_sample = None;
-        } else if last_sample
-            .is_none_or(|t| t.elapsed() >= Duration::from_secs(u64::from(frequency)))
-        {
+        } else if last_sample.is_none_or(|t| t.elapsed() >= PERIOD) {
+            // a sample every second; the history spans up to its size times the interval,
+            // thinner with age
             let values = sample();
             let now = Instant::now();
-            RING.lock(|r| r.borrow_mut().push(now.as_millis() as u32, &values));
+            let span_ms = STATS_LIMIT as u32 * u32::from(frequency) * 1000;
+            RING.lock(|r| {
+                if let Some(ring) = r.borrow_mut().as_deref_mut() {
+                    ring.push_thinned(now.as_millis() as u32, &values, span_ms);
+                }
+            });
             status::update(|s| {
                 s.response_time_min_ms = None;
                 s.response_time_max_ms = None;

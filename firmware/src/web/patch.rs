@@ -236,7 +236,10 @@ pub fn apply(s: &mut Settings, body: &str) -> Result<Changed, ()> {
                 new.rotation = r as u16;
             }
             "invertscreen" => new.invert_screen = flag(value)?,
-            "displayOffset" => new.display_offset = integer(value, 0, 255)? as u16,
+            "displayOffset" => {
+                new.display_offset = integer(value, 0, 255)? as u16;
+                new.display_offset_set = true;
+            }
             "displayTimeout" => new.display_timeout = integer(value, -1, 65535)? as i32,
             "autofanspeed" => new.auto_fan_speed = flag(value)?,
             "manualFanSpeed" => new.manual_fan_speed = integer(value, 0, 100)? as u16,
@@ -246,9 +249,7 @@ pub fn apply(s: &mut Settings, body: &str) -> Result<Changed, ()> {
                 integer(value, 0, 0)?;
                 new.overheat_mode = false;
             }
-            "useCustomWWW" => {
-                integer(value, 0, 1)?;
-            }
+            "useCustomWWW" => new.use_custom_www = flag(value)?,
             "statsFrequency" => new.stats_frequency = integer(value, 0, 65535)? as u16,
             "pools" => {
                 for element in elements(value).ok_or(())? {

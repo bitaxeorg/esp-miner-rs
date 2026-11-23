@@ -32,7 +32,165 @@ document.addEventListener("DOMContentLoaded", () => {
     if (localStorage.getItem("STATIC_MENU_DESKTOP_INACTIVE") === "1") document.body.classList.add("menu-hidden");
   } catch (_) {}
   if (document.getElementById("swarm")) swarmInit();
+  if (document.getElementById("dashboard")) dashboardInit();
 });
+
+// Hashrate Registers: each domain's last samples, drawn over its nominal rate after each refresh
+// of the dashboard's cards (a new sample when the card's measurement time changed)
+const SPARKLINE_SAMPLES = 30;
+const sparklineHistory = {};
+let sparklineAt = null;
+function registersSparklines() {
+  const box = document.querySelector("#home-live .sparklines");
+  if (!box) return;
+  const nominal = Number(box.dataset.nominal) || 1;
+  const fresh = box.dataset.at !== sparklineAt;
+  sparklineAt = box.dataset.at;
+  const height = nominal * 1.5;
+  box.querySelectorAll(".sparkline-cell").forEach((cell) => {
+    const key = cell.dataset.asic + "-" + cell.dataset.domain;
+    const history = sparklineHistory[key] || (sparklineHistory[key] = []);
+    if (fresh) {
+      history.push(Number(cell.dataset.value) || 0);
+      if (history.length > SPARKLINE_SAMPLES) history.shift();
+    }
+    const pts = history.length === 1 ? [history[0], history[0]] : history;
+    const path = pts.map((v, k) => (k ? "L" : "M") + ((k / (pts.length - 1)) * 100).toFixed(1) + " " + Math.min(v, height).toFixed(2)).join(" ");
+    const svg = cell.querySelector("svg");
+    svg.setAttribute("viewBox", "0 0 100 " + height.toFixed(2));
+    svg.innerHTML = '<line x1="0" y1="' + nominal.toFixed(2) + '" x2="100" y2="' + nominal.toFixed(2) + '" class="nominal-line"/>' +
+      (pts.length > 1 ? '<path d="' + path + '" class="sparkline-path"/>' : "");
+  });
+}
+document.addEventListener("htmx:afterSwap", (e) => {
+  if (e.target && e.target.id === "home-live") registersSparklines();
+});
+
+// Dashboard layout: the widgets' order, width (in columns of 12) and visibility, kept in this
+// browser; edited in place, the live cards paused meanwhile.
+const DASHBOARD_LAYOUT_KEY = "DASHBOARD_LAYOUT_RS";
+const DASHBOARD_WIDE_KEY = "DASHBOARD_WIDE_VIEW";
+const WIDGETS = [
+  ["hashrate", "Hashrate", 3], ["efficiency", "Efficiency", 3], ["shares", "Shares", 3], ["best", "Best Difficulty", 3],
+  ["power", "Power", 4], ["heat", "Heat", 4], ["fan", "Fan Speed", 4],
+  ["pool", "Pool", 4], ["header", "Block Header", 4], ["misc", "Misc", 4],
+  ["registers", "Hashrate Registers", 12], ["chart", "Chart", 12],
+];
+const WIDGET_SPANS = [3, 4, 6, 8, 12];
+window.dashboardEditing = false;
+let dashboardLayout = null;
+function dashboardDefault() {
+  return { order: WIDGETS.map((w) => w[0]), span: Object.fromEntries(WIDGETS.map((w) => [w[0], w[2]])), hidden: [] };
+}
+function dashboardInit() {
+  const layout = dashboardDefault();
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(DASHBOARD_LAYOUT_KEY) || "null"); } catch (_) {}
+  if (saved && Array.isArray(saved.order)) {
+    const known = layout.order;
+    layout.order = saved.order.filter((id) => known.includes(id)).concat(known.filter((id) => !saved.order.includes(id)));
+    for (const [id, span] of Object.entries(saved.span || {})) if (WIDGET_SPANS.includes(span) && id in layout.span) layout.span[id] = span;
+    layout.hidden = (saved.hidden || []).filter((id) => known.includes(id));
+  }
+  dashboardLayout = layout;
+  dashboardApply();
+  const board = document.getElementById("dashboard");
+  board.addEventListener("dragstart", (e) => {
+    const widget = e.target.closest && e.target.closest("[data-widget]");
+    if (window.dashboardEditing && widget) e.dataTransfer.setData("text/plain", widget.dataset.widget);
+  });
+  board.addEventListener("dragover", (e) => { if (window.dashboardEditing) e.preventDefault(); });
+  board.addEventListener("drop", (e) => {
+    const target = e.target.closest && e.target.closest("[data-widget]");
+    const moved = e.dataTransfer.getData("text/plain");
+    if (!window.dashboardEditing || !target || !moved || moved === target.dataset.widget) return;
+    e.preventDefault();
+    const order = dashboardLayout.order.filter((id) => id !== moved);
+    order.splice(order.indexOf(target.dataset.widget), 0, moved);
+    dashboardLayout.order = order;
+    dashboardApply();
+  });
+}
+function dashboardSave() {
+  try { localStorage.setItem(DASHBOARD_LAYOUT_KEY, JSON.stringify(dashboardLayout)); } catch (_) {}
+}
+// the layout as style rules: order and visibility at every width, the widths on wide screens
+function dashboardApply() {
+  let style = document.getElementById("dashboard-layout");
+  if (!style) {
+    style = document.createElement("style");
+    style.id = "dashboard-layout";
+    document.head.appendChild(style);
+  }
+  const sel = (id) => '#dashboard [data-widget="' + id + '"]';
+  const order = dashboardLayout.order.map((id, i) => sel(id) + "{order:" + i + "}").join("");
+  const hidden = dashboardLayout.hidden.map((id) => sel(id) + "{display:none}").join("");
+  const spans = dashboardLayout.order.map((id) => sel(id) + "{grid-column:span " + dashboardLayout.span[id] + "}").join("");
+  style.textContent = order + hidden + "@media (min-width: 1201px){" + spans + "}";
+}
+function dashboardTools(id) {
+  const b = (action, arg, title, text) => '<button type="button" onclick="' + action + "('" + id + "'" + arg + ')" title="' + title + '">' + text + "</button>";
+  return '<div class="widget-tools">' + b("dashboardMove", ",-1", "Move earlier", "◀") + b("dashboardMove", ",1", "Move later", "▶") +
+    b("dashboardResize", ",-1", "Narrower", "−") + b("dashboardResize", ",1", "Wider", "+") + b("dashboardHide", "", "Hide", "✕") + "</div>";
+}
+function dashboardEdit() {
+  window.dashboardEditing = !window.dashboardEditing;
+  document.body.classList.toggle("dashboard-editing", window.dashboardEditing);
+  document.getElementById("dashboard-edit").title = window.dashboardEditing ? "Save Layout" : "Edit Layout";
+  document.querySelectorAll("#dashboard [data-widget]").forEach((w) => {
+    w.querySelectorAll(":scope > .widget-tools").forEach((t) => t.remove());
+    w.draggable = window.dashboardEditing;
+    if (window.dashboardEditing) w.insertAdjacentHTML("afterbegin", dashboardTools(w.dataset.widget));
+  });
+  if (!window.dashboardEditing) {
+    dashboardSave();
+    showToast("success", "Saved dashboard layout");
+  }
+}
+// moves a widget past its next visible neighbour
+function dashboardMove(id, step) {
+  const visible = dashboardLayout.order.filter((w) => !dashboardLayout.hidden.includes(w));
+  const i = visible.indexOf(id);
+  const other = visible[i + step];
+  if (other === undefined) return;
+  const order = dashboardLayout.order;
+  const a = order.indexOf(id), b = order.indexOf(other);
+  [order[a], order[b]] = [order[b], order[a]];
+  dashboardApply();
+}
+function dashboardResize(id, step) {
+  const i = WIDGET_SPANS.indexOf(dashboardLayout.span[id]);
+  const next = WIDGET_SPANS[Math.max(0, Math.min(WIDGET_SPANS.length - 1, i + step))];
+  dashboardLayout.span[id] = next;
+  dashboardApply();
+}
+function dashboardHide(id) {
+  if (!dashboardLayout.hidden.includes(id)) dashboardLayout.hidden.push(id);
+  dashboardApply();
+}
+function dashboardReset() {
+  dashboardLayout = dashboardDefault();
+  dashboardApply();
+  dashboardSave();
+}
+function dashboardWide() {
+  const wide = document.body.classList.toggle("wide-view");
+  try { localStorage.setItem(DASHBOARD_WIDE_KEY, String(wide)); } catch (_) {}
+}
+function dashboardWidgets() {
+  document.getElementById("widgets-list").innerHTML = WIDGETS.map(([id, name]) =>
+    '<label class="checkbox"><input type="checkbox" onchange="dashboardShow(\'' + id + "', this.checked)\"" +
+    (dashboardLayout.hidden.includes(id) ? "" : " checked") + ">" + name + "</label>").join("");
+  document.getElementById("widgets-panel").classList.remove("hidden");
+}
+function dashboardShow(id, shown) {
+  dashboardLayout.hidden = dashboardLayout.hidden.filter((w) => w !== id);
+  if (!shown) dashboardLayout.hidden.push(id);
+  dashboardApply();
+}
+function dashboardWidgetsClose() {
+  document.getElementById("widgets-panel").classList.add("hidden");
+}
 
 // logs: last line number, scrolling
 let logsScroll = true;
@@ -68,7 +226,8 @@ document.addEventListener("htmx:afterSwap", (e) => {
 });
 
 // firmware upload: the raw file in the request body
-function uploadFirmware(input) {
+// the firmware, or (`www`) the image of a custom web interface
+function uploadFirmware(input, www) {
   const file = input.files[0];
   if (!file) return;
   if (!file.name.endsWith(".bin")) {
@@ -81,7 +240,7 @@ function uploadFirmware(input) {
   const bar = document.getElementById("update-bar");
   modal.classList.remove("hidden");
   const xhr = new XMLHttpRequest();
-  xhr.open("POST", "/api/system/OTA");
+  xhr.open("POST", www ? "/api/system/OTAWWW" : "/api/system/OTA");
   xhr.setRequestHeader("Content-Type", "application/octet-stream");
   xhr.upload.onprogress = (e) => {
     if (e.lengthComputable) {
@@ -92,7 +251,8 @@ function uploadFirmware(input) {
   };
   xhr.onload = () => {
     if (xhr.status === 200) {
-      text.textContent = "Firmware updated. The page will reload when the device comes back online.";
+      text.textContent = (www ? "Web interface" : "Firmware") +
+        " updated. The page will reload when the device comes back online.";
       waitForDevice();
     } else {
       modal.classList.add("hidden");
@@ -124,6 +284,13 @@ function pickColor(color) {
 
 // swarm: devices kept in this browser, read from their own API
 const SWARM_KEY = "SWARM_DATA";
+const SWARM_SORTING_KEY = "SWARM_SORTING";
+const SWARM_GRID_VIEW_KEY = "SWARM_GRID_VIEW";
+const SWARM_REFRESH_TIME_KEY = "SWARM_REFRESH_TIME";
+let swarmGrid = false;
+let swarmRefreshTime = 30;
+let swarmCountdown = 30;
+let swarmSort = { sortField: "address", sortDirection: "asc" };
 let swarm = [];
 let swarmTimer = null;
 
@@ -136,8 +303,20 @@ function swarmSave() {
 }
 function swarmInit() {
   swarmLoad();
+  try {
+    const sort = JSON.parse(localStorage.getItem(SWARM_SORTING_KEY) || "null");
+    if (sort && sort.sortField) swarmSort = sort;
+  } catch (_) {}
+  try {
+    swarmGrid = localStorage.getItem(SWARM_GRID_VIEW_KEY) === "true";
+    const time = Number(localStorage.getItem(SWARM_REFRESH_TIME_KEY));
+    if (time >= 5 && time <= 30) swarmRefreshTime = time;
+  } catch (_) {}
+  const slider = document.getElementById("swarm-refresh-slider");
+  if (slider) slider.value = swarmRefreshTime;
+  document.getElementById("swarm-refresh-time").textContent = swarmRefreshTime + " s";
   swarmRefresh();
-  swarmTimer = setInterval(swarmRefresh, 30000);
+  swarmTimer = setInterval(swarmTick, 1000);
 }
 function swarmAdd() {
   const input = document.getElementById("swarm-address");
@@ -153,17 +332,29 @@ function swarmRemove(address) {
   swarmSave();
   swarmRefresh();
 }
+// A device's info merged with its ASIC info (model, family colour), as the swarm shows them.
 async function swarmFetch(address, timeout) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeout);
+  const get = async (path) => {
+    const r = await fetch("http://" + address + path, { signal: ctl.signal, cache: "no-store" });
+    return r.ok ? r.json() : null;
+  };
   try {
-    const r = await fetch("http://" + address + "/api/system/info", { signal: ctl.signal, cache: "no-store" });
-    return r.ok ? await r.json() : null;
+    const info = await get("/api/system/info");
+    if (!info) return null;
+    const asic = await get("/api/system/asic").catch(() => null);
+    const merged = Object.assign({}, info, asic || {});
+    merged.swarmColor = merged.swarmColor || familyColor(merged.deviceModel);
+    return merged;
   } catch (_) {
     return null;
   } finally {
     clearTimeout(timer);
   }
+}
+function familyColor(model) {
+  return { Max: "red", Ultra: "purple", Supra: "blue", UltraHex: "orange", Gamma: "green", GammaTurbo: "cyan" }[model] || "gray";
 }
 async function swarmScan(button) {
   const ip = (document.getElementById("swarm").dataset.ip || "").split(".");
@@ -212,49 +403,705 @@ async function swarmPost(address, action) {
   setTimeout(swarmRefresh, 1000);
 }
 async function swarmRefresh() {
-  const results = await Promise.all(swarm.map((a) => swarmFetch(a, 5000).then((info) => ({ address: a, info }))));
+  const button = document.getElementById("swarm-refresh");
+  if (button) button.textContent = "Refreshing...";
+  swarmLast = await Promise.all(swarm.map((a) => swarmFetch(a, 5000).then((info) => ({ address: a, info }))));
+  swarmCountdown = swarmRefreshTime;
+  swarmRender();
+}
+// once a second: the countdown to the next refresh, on the Refresh button
+function swarmTick() {
+  swarmCountdown--;
+  if (swarmCountdown <= 0) {
+    swarmCountdown = swarmRefreshTime;
+    swarmRefresh();
+    return;
+  }
+  const button = document.getElementById("swarm-refresh");
+  if (button) button.textContent = "Refresh " + swarmCountdown + "s";
+}
+function swarmSetRefresh(input) {
+  swarmRefreshTime = Number(input.value) || 30;
+  swarmCountdown = Math.min(swarmCountdown, swarmRefreshTime);
+  document.getElementById("swarm-refresh-time").textContent = swarmRefreshTime + " s";
+  try { localStorage.setItem(SWARM_REFRESH_TIME_KEY, String(swarmRefreshTime)); } catch (_) {}
+}
+function swarmView(grid) {
+  swarmGrid = grid;
+  try { localStorage.setItem(SWARM_GRID_VIEW_KEY, String(grid)); } catch (_) {}
+  swarmRender();
+}
+// "3 hours", "2 days": the largest unit of a duration
+function swarmAgo(seconds) {
+  const units = [["year", 31536000], ["month", 2592000], ["week", 604800], ["day", 86400], ["hour", 3600], ["minute", 60]];
+  for (const [name, size] of units) {
+    const n = Math.floor((seconds || 0) / size);
+    if (n >= 1) return n + " " + name + (n > 1 ? "s" : "");
+  }
+  return Math.floor(seconds || 0) + " seconds";
+}
+function swarmNotes(info) {
+  const notes = [];
+  if (info.miningPaused) notes.push("Paused");
+  if (info.overheat_mode) notes.push("Overheated");
+  if (info.isUsingFallbackStratum) notes.push("Fallback Pool");
+  if (info.showNewBlock) notes.push("Block found");
+  return notes;
+}
+function swarmButtons(address, info) {
+  const a = escapeHtml(address);
+  if (!info) return '<button class="btn btn-secondary" onclick="swarmRemove(\'' + a + "')\">Remove</button>";
+  return '<button class="btn btn-secondary" onclick="swarmEdit(\'' + a + "')\">Edit</button>" +
+    '<button class="btn btn-secondary" onclick="swarmPost(\'' + a + "', '" + (info.miningPaused ? "resume" : "pause") + "')\">" + (info.miningPaused ? "Resume" : "Pause") + "</button>" +
+    '<button class="btn btn-secondary" onclick="if(confirm(\'Restart ' + escapeHtml(info.hostname || address) + "?'))swarmPost('" + a + "', 'restart')\">Restart</button>" +
+    '<button class="btn btn-secondary" onclick="swarmPost(\'' + a + "', 'identify')\">Identify</button>" +
+    '<button class="btn btn-secondary" onclick="swarmRemove(\'' + a + "')\">Remove</button>";
+}
+function swarmRow(address, info) {
+  if (!info) {
+    return "<tr><td>" + escapeHtml(address) + '</td><td colspan="8" class="muted">Offline</td><td class="buttons" style="margin:0">' + swarmButtons(address, null) + "</td></tr>";
+  }
+  const temps = [info.temp, info.temp2, info.vrTemp].filter((t) => t > 0).map((t) => t.toFixed(1)).join(" / ");
+  const notes = swarmNotes(info);
+  const here = address === location.host ? " ★" : "";
+  return (
+    "<tr><td>" + swarmDot(info.swarmColor) + "<a href=\"http://" + escapeHtml(address) + '/" target="_blank">' + escapeHtml(info.hostname || address) + "</a>" + here +
+    '<div class="muted">' + escapeHtml(info.ipv4 || address) + " • " + escapeHtml(info.version || "") + "</div>" +
+    (notes.length ? '<div class="yellow">' + escapeHtml(notes.join(", ")) + "</div>" : "") + "</td>" +
+    "<td>" + hashSuffix(info.hashRate) + "</td>" +
+    "<td>" + (info.sharesAccepted || 0) + ' <span class="muted">/</span> <span class="red">' + (info.sharesRejected || 0) + "</span></td>" +
+    "<td>" + diffSuffix(info.bestSessionDiff) + ' <span class="muted">/</span> ' + diffSuffix(info.bestDiff) + "</td>" +
+    "<td>" + Math.floor((info.uptimeSeconds || 0) / 3600) + "h</td>" +
+    "<td>" + (info.power || 0).toFixed(1) + " W</td>" +
+    "<td>" + (temps || "--") + " °C</td>" +
+    "<td>" + diffSuffix(info.poolDifficulty) + "</td>" +
+    "<td>" + escapeHtml(info.ASICModel || "") + "</td>" +
+    '<td class="buttons" style="margin:0">' + swarmButtons(address, info) + "</td></tr>"
+  );
+}
+// a temperature, red and bold above `hot`
+function swarmTemp(t, hot, title) {
+  return '<span title="' + title + '"' + (t > hot ? ' class="red bold"' : "") + ">" + t.toFixed(1) + " °C</span>";
+}
+function swarmCard(address, info) {
+  if (!info) {
+    return '<div class="card swarm-card"><div><div>' + escapeHtml(address) + '</div><div class="muted">Offline</div>' +
+      '<div class="buttons">' + swarmButtons(address, null) + "</div></div></div>";
+  }
+  const notes = swarmNotes(info);
+  const here = address === location.host ? ' <span class="yellow" title="This device">★</span>' : "";
+  const temps = [];
+  if (info.vrTemp) temps.push(swarmTemp(info.vrTemp, 105, "Voltage Regulator Temperature"));
+  if (info.temp2 > 0) temps.push(swarmTemp(info.temp2, 70, "ASIC Temperature 2"));
+  temps.push(info.temp > 0 ? swarmTemp(info.temp, 70, "ASIC Temperature") : "--");
+  return (
+    '<div class="card swarm-card"><div class="swarm-card-left">' +
+    '<div><a href="http://' + escapeHtml(address) + '/" target="_blank" title="Hostname">' + escapeHtml(info.hostname || address) + "</a> " +
+    swarmDot(info.swarmColor) + here + "</div>" +
+    '<div class="muted swarm-small">' + escapeHtml(info.ipv4 || address) + "</div>" +
+    '<div class="muted swarm-small" title="Version">' + escapeHtml(info.version || "") + "</div>" +
+    '<div class="muted swarm-small" title="Uptime">' + swarmAgo(info.uptimeSeconds) + "</div>" +
+    (notes.length ? '<div class="yellow swarm-small">' + escapeHtml(notes.join(", ")) + "</div>" : "") +
+    '<div class="buttons">' + swarmButtons(address, info) + "</div></div>" +
+    '<div class="swarm-card-right">' +
+    '<div class="big-ish" title="Hashrate">' + hashSuffix(info.hashRate) + "</div>" +
+    '<div><span class="muted" title="Shares Rejected">' + (info.sharesRejected || 0) + '</span> <b title="Shares Accepted">' + (info.sharesAccepted || 0) + "</b></div>" +
+    '<div class="swarm-small"><span class="muted" title="Best Session Diff">' + diffSuffix(info.bestSessionDiff) + '</span> <b title="Best Diff">' + diffSuffix(info.bestDiff) + "</b></div>" +
+    "<div>" + temps.join(" ") + "</div>" +
+    '<div class="swarm-small" title="Power"><b>' + (info.power || 0).toFixed(1) + " W</b></div>" +
+    '<div class="swarm-small" title="Pool Diff">' + diffSuffix(info.poolDifficulty) + "</div>" +
+    "</div></div>"
+  );
+}
+function swarmRender() {
   let hashrate = 0, power = 0, best = 0, online = 0;
   const filter = (document.getElementById("swarm-filter") || {}).value || "";
-  const rows = results
+  const shown = swarmLast
     .filter(({ address, info }) => !filter || address.includes(filter) || (info && (info.hostname || "").includes(filter)))
-    .map(({ address, info }) => {
-      if (!info) {
-        return "<tr><td>" + escapeHtml(address) + '</td><td colspan="8" class="muted">Offline</td><td><button class="btn btn-secondary" onclick="swarmRemove(\'' + escapeHtml(address) + "')\">Remove</button></td></tr>";
-      }
-      online++;
-      hashrate += info.hashRate || 0;
-      power += info.power || 0;
-      best = Math.max(best, info.bestDiff || 0);
-      const temps = [info.temp, info.temp2, info.vrTemp].filter((t) => t > 0).map((t) => t.toFixed(1)).join(" / ");
-      const notes = [];
-      if (info.miningPaused) notes.push("Paused");
-      if (info.overheat_mode) notes.push("Overheated");
-      if (info.isUsingFallbackStratum) notes.push("Fallback Pool");
-      if (info.showNewBlock) notes.push("Block found");
-      const here = address === location.host ? " ★" : "";
-      return (
-        "<tr><td><a href=\"http://" + escapeHtml(address) + '/" target="_blank">' + escapeHtml(info.hostname || address) + "</a>" + here +
-        '<div class="muted">' + escapeHtml(info.ipv4 || address) + " • " + escapeHtml(info.version || "") + "</div>" +
-        (notes.length ? '<div class="yellow">' + escapeHtml(notes.join(", ")) + "</div>" : "") + "</td>" +
-        "<td>" + hashSuffix(info.hashRate) + "</td>" +
-        "<td>" + (info.sharesAccepted || 0) + ' <span class="muted">/</span> <span class="red">' + (info.sharesRejected || 0) + "</span></td>" +
-        "<td>" + diffSuffix(info.bestSessionDiff) + ' <span class="muted">/</span> ' + diffSuffix(info.bestDiff) + "</td>" +
-        "<td>" + Math.floor((info.uptimeSeconds || 0) / 3600) + "h</td>" +
-        "<td>" + (info.power || 0).toFixed(1) + " W</td>" +
-        "<td>" + (temps || "--") + " °C</td>" +
-        "<td>" + diffSuffix(info.poolDifficulty) + "</td>" +
-        "<td>" + escapeHtml(info.ASICModel || "") + "</td>" +
-        '<td class="buttons" style="margin:0">' +
-        '<button class="btn btn-secondary" onclick="swarmPost(\'' + escapeHtml(address) + "', '" + (info.miningPaused ? "resume" : "pause") + "')\">" + (info.miningPaused ? "Resume" : "Pause") + "</button>" +
-        '<button class="btn btn-secondary" onclick="if(confirm(\'Restart ' + escapeHtml(info.hostname || address) + "?'))swarmPost('" + escapeHtml(address) + "', 'restart')\">Restart</button>" +
-        '<button class="btn btn-secondary" onclick="swarmPost(\'' + escapeHtml(address) + "', 'identify')\">Identify</button>" +
-        '<button class="btn btn-secondary" onclick="swarmRemove(\'' + escapeHtml(address) + "')\">Remove</button></td></tr>"
-      );
-    });
+    .sort(swarmCompare);
+  shown.forEach(({ info }) => {
+    if (!info) return;
+    online++;
+    hashrate += info.hashRate || 0;
+    power += info.power || 0;
+    best = Math.max(best, info.bestDiff || 0);
+  });
+  document.querySelectorAll("#swarm th.sortable").forEach((th) => {
+    th.classList.toggle("asc", th.dataset.sort === swarmSort.sortField && swarmSort.sortDirection === "asc");
+    th.classList.toggle("desc", th.dataset.sort === swarmSort.sortField && swarmSort.sortDirection === "desc");
+  });
   document.getElementById("swarm-total-devices").textContent = online;
   document.getElementById("swarm-total-hashrate").textContent = hashSuffix(hashrate);
   document.getElementById("swarm-total-power").textContent = power.toFixed(1) + " W";
   document.getElementById("swarm-best").textContent = diffSuffix(best);
-  document.getElementById("swarm-rows").innerHTML = rows.join("") ||
-    '<tr><td colspan="10" class="muted">Scan your network for devices or add a device manually by using its address (IP or .local hostname).</td></tr>';
+  const empty = "Scan your network for devices or add a device manually by using its address (IP or .local hostname).";
+  document.getElementById("swarm-list").classList.toggle("hidden", swarmGrid);
+  document.getElementById("swarm-grid").classList.toggle("hidden", !swarmGrid);
+  document.getElementById("swarm-view-list").classList.toggle("active", !swarmGrid);
+  document.getElementById("swarm-view-grid").classList.toggle("active", swarmGrid);
+  if (swarmGrid) {
+    document.getElementById("swarm-grid").innerHTML =
+      shown.map(({ address, info }) => swarmCard(address, info)).join("") || '<div class="card muted">' + empty + "</div>";
+  } else {
+    document.getElementById("swarm-rows").innerHTML =
+      shown.map(({ address, info }) => swarmRow(address, info)).join("") || '<tr><td colspan="10" class="muted">' + empty + "</td></tr>";
+  }
+  const button = document.getElementById("swarm-refresh");
+  if (button) button.textContent = "Refresh " + swarmCountdown + "s";
+}
+
+// Releases on GitHub, looked up from the browser after a privacy warning.
+const GITHUB_WARNING_KEY = "ignoreGithubWarning";
+let githubPending = null;
+function githubAccess(action) {
+  let ignore = false;
+  try { ignore = localStorage.getItem(GITHUB_WARNING_KEY) === "true"; } catch (_) {}
+  if (ignore) { action(); return; }
+  githubPending = action;
+  document.getElementById("github-modal").classList.remove("hidden");
+}
+function githubContinue() {
+  if (document.getElementById("github-ignore").checked) {
+    try { localStorage.setItem(GITHUB_WARNING_KEY, "true"); } catch (_) {}
+  }
+  document.getElementById("github-modal").classList.add("hidden");
+  const action = githubPending;
+  githubPending = null;
+  if (action) action();
+}
+function githubCancel() {
+  githubPending = null;
+  document.getElementById("github-modal").classList.add("hidden");
+}
+function githubLink(url, text) {
+  return "<a href='" + escapeHtml(url) + "' target='_blank' rel='noopener'>" + escapeHtml(text) + "</a>";
+}
+async function checkRelease() {
+  const box = document.getElementById("github");
+  const out = document.getElementById("release");
+  out.textContent = "Checking...";
+  try {
+    const r = await fetch("https://api.github.com/repos/" + box.dataset.repo + "/releases");
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const releases = (await r.json()).filter((release) => !release.prerelease);
+    if (!releases.length) {
+      out.innerHTML = "<p class='muted'>No release published yet.</p>";
+      return;
+    }
+    const latest = releases[0];
+    const asset = (latest.assets || []).find((a) => a.name === box.dataset.asset);
+    out.innerHTML =
+      "<p>" + githubLink(latest.html_url, latest.name || latest.tag_name) + "</p>" +
+      (asset
+        ? "<p>" + githubLink(asset.browser_download_url, asset.name) + "</p>"
+        : "<p class='text-warn'>Firmware binary is not yet available for this release. Please check back shortly.</p>") +
+      "<details><summary>Release Notes</summary><pre class='notes'>" + escapeHtml(latest.body || "") + "</pre></details>";
+  } catch (e) {
+    out.textContent = "Could not look up the releases: " + e.message;
+  }
+}
+// The release of `version`, tagged with or without a leading "v"; null when there is none.
+async function releaseOf(repo, version) {
+  for (const tag of [version, "v" + version]) {
+    const r = await fetch("https://api.github.com/repos/" + repo + "/releases/tags/" + encodeURIComponent(tag));
+    if (r.ok) return r.json();
+    if (r.status !== 404) throw new Error("HTTP " + r.status);
+  }
+  return null;
+}
+async function verifyFirmware() {
+  const box = document.getElementById("github");
+  const out = document.getElementById("verify");
+  const button = document.getElementById("verify-button");
+  button.disabled = true;
+  out.textContent = "Computing checksum...";
+  try {
+    const r = await fetch("/api/system/firmware/checksum");
+    if (!r.ok) throw new Error(await r.text());
+    const device = await r.json();
+    const release = await releaseOf(box.dataset.repo, device.version);
+    const sums = "<div class='mono'><span class='muted'>Device (" + escapeHtml(device.partition) + "):</span> " + escapeHtml(device.sha256) + "</div>";
+    if (!release) {
+      out.innerHTML = "<p class='text-warn'>No official release found for " + escapeHtml(device.version) +
+        ". This is likely a development or custom build.</p>" + sums;
+      return;
+    }
+    const asset = (release.assets || []).find((a) => a.name === box.dataset.asset);
+    const digest = asset && asset.digest;
+    if (!digest || !digest.startsWith("sha256:")) {
+      out.innerHTML = "<p class='text-warn'>The " + escapeHtml(device.version) + " release does not provide a checksum for " +
+        escapeHtml(box.dataset.asset) + ".</p>" + sums;
+      return;
+    }
+    const official = digest.substring("sha256:".length).toLowerCase();
+    const match = official === device.sha256.toLowerCase();
+    out.innerHTML = (match
+      ? "<p class='text-ok'>&#10004; Matches the official " + githubLink(release.html_url, device.version) + " release</p>"
+      : "<p class='text-error'>&#10008; Does not match the official " + githubLink(release.html_url, device.version) + " release</p>") +
+      sums + "<div class='mono'><span class='muted'>Release:</span> " + escapeHtml(official) + "</div>";
+  } catch (e) {
+    out.textContent = "Verification failed: " + e.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+// Swarm sorting, family colours and the edit modal.
+let swarmLast = [];
+function swarmSortBy(th) {
+  const field = th.dataset.sort;
+  swarmSort = swarmSort.sortField === field
+    ? { sortField: field, sortDirection: swarmSort.sortDirection === "asc" ? "desc" : "asc" }
+    : { sortField: field, sortDirection: "asc" };
+  try { localStorage.setItem(SWARM_SORTING_KEY, JSON.stringify(swarmSort)); } catch (_) {}
+  swarmRender();
+}
+function isIpAddress(s) {
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(s);
+}
+// Devices in the chosen order: IP addresses by number before names, offline devices last.
+function swarmCompare(a, b) {
+  if (!a.info || !b.info) return (a.info ? 0 : 1) - (b.info ? 0 : 1);
+  const field = swarmSort.sortField;
+  let comparison = 0;
+  if (field === "address" || field === "hostname") {
+    const av = field === "address" ? a.address : (a.info.hostname || a.address);
+    const bv = field === "address" ? b.address : (b.info.hostname || b.address);
+    if (isIpAddress(av) && isIpAddress(bv)) {
+      const ao = av.split(".").map(Number), bo = bv.split(".").map(Number);
+      for (let i = 0; i < 4 && !comparison; i++) comparison = ao[i] - bo[i];
+    } else if (isIpAddress(av) !== isIpAddress(bv)) {
+      comparison = isIpAddress(av) ? -1 : 1;
+    } else {
+      comparison = av.localeCompare(bv, undefined, { numeric: true });
+    }
+  } else {
+    const av = a.info[field], bv = b.info[field];
+    comparison = typeof av === "string" || typeof bv === "string"
+      ? String(av || "").localeCompare(String(bv || ""), undefined, { numeric: true })
+      : (av || 0) - (bv || 0);
+  }
+  return swarmSort.sortDirection === "asc" ? comparison : -comparison;
+}
+function swarmDot(color) {
+  const safe = /^[a-zA-Z]+$|^#[0-9a-fA-F]{3,8}$/.test(color || "") ? color : "gray";
+  return '<span class="family-dot" style="background:' + safe + '"></span>';
+}
+let swarmEditing = null;
+async function swarmEdit(address) {
+  const entry = swarmLast.find((r) => r.address === address);
+  const info = entry && entry.info;
+  if (!info) return;
+  swarmEditing = address;
+  document.getElementById("swarm-edit-title").textContent = "Edit " + (info.hostname || address);
+  document.getElementById("se-frequency").value = info.frequency ?? "";
+  document.getElementById("se-voltage").value = info.coreVoltage ?? "";
+  document.getElementById("se-autofan").checked = !!info.autofanspeed;
+  document.getElementById("se-temptarget").value = info.temptarget ?? "";
+  document.getElementById("se-minfan").value = info.minFanSpeed ?? "";
+  document.getElementById("se-fanspeed").value = info.manualFanSpeed ?? "";
+  // a select set to the device's value, which gets an option of its own when the list lacks it
+  const choose = (id, value) => {
+    const select = document.getElementById(id);
+    if (value === undefined || value === null) return;
+    const text = String(value);
+    if (![...select.options].some((o) => o.value === text)) select.add(new Option(text, text));
+    select.value = text;
+  };
+  choose("se-display", info.display);
+  choose("se-rotation", info.rotation);
+  choose("se-timeout", info.displayTimeout);
+  choose("se-stats", info.statsFrequency);
+  document.getElementById("se-invert").checked = !!info.invertscreen;
+  document.getElementById("se-overheat").checked = !!info.overheat_mode;
+  document.getElementById("se-overheat-row").classList.toggle("hidden", !info.overheat_mode);
+  const options = (list, values) => {
+    document.getElementById(list).innerHTML = (values || []).map((v) => '<option value="' + Number(v) + '">').join("");
+  };
+  options("se-frequencies", []);
+  options("se-voltages", []);
+  document.getElementById("swarm-edit").classList.remove("hidden");
+  try {
+    const r = await fetch("http://" + address + "/api/system/asic", { cache: "no-store" });
+    if (r.ok) {
+      const asic = await r.json();
+      options("se-frequencies", asic.frequencyOptions);
+      options("se-voltages", asic.voltageOptions);
+    }
+  } catch (_) {}
+}
+function swarmEditClose() {
+  swarmEditing = null;
+  document.getElementById("swarm-edit").classList.add("hidden");
+}
+async function swarmEditSave(event) {
+  event.preventDefault();
+  const address = swarmEditing;
+  if (!address) return;
+  const number = (id) => Number(document.getElementById(id).value);
+  const body = {
+    frequency: number("se-frequency"),
+    coreVoltage: number("se-voltage"),
+    autofanspeed: document.getElementById("se-autofan").checked ? 1 : 0,
+    temptarget: number("se-temptarget"),
+    minFanSpeed: number("se-minfan"),
+    manualFanSpeed: number("se-fanspeed"),
+    display: document.getElementById("se-display").value,
+    rotation: number("se-rotation"),
+    displayTimeout: number("se-timeout"),
+    invertscreen: document.getElementById("se-invert").checked ? 1 : 0,
+    statsFrequency: number("se-stats"),
+  };
+  // overheat mode can only be cleared
+  if (!document.getElementById("se-overheat-row").classList.contains("hidden") && !document.getElementById("se-overheat").checked) {
+    body.overheat_mode = 0;
+  }
+  try {
+    const r = await fetch("http://" + address + "/api/system", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) throw new Error((await r.text()) || "HTTP " + r.status);
+    showToast("success", "Saved settings of " + address);
+    swarmEditClose();
+    setTimeout(swarmRefresh, 1000);
+  } catch (e) {
+    showToast("error", "Saving the settings of " + address + " failed: " + e.message);
+  }
+}
+
+// Sensitive data (addresses, network names), hidden until shown; the choice is kept.
+function toggleSensitiveData() {
+  const hidden = document.body.classList.toggle("sensitive-data-hidden");
+  try { localStorage.setItem("SENSITIVE_DATA_HIDDEN", hidden ? "true" : "false"); } catch (_) {}
+}
+
+// Confetti while the dashboard shows a found block.
+let confettiTimer = null;
+function confettiUpdate() {
+  const found = !!document.querySelector(".block-found");
+  if (found && !confettiTimer) {
+    const box = document.createElement("div");
+    box.className = "confetti-container";
+    document.body.appendChild(box);
+    const colors = ["#fce18a", "#ff726d", "#b48def", "#f4306d"];
+    const speeds = ["slow", "medium", "fast"];
+    confettiTimer = setInterval(() => {
+      const piece = document.createElement("div");
+      const size = (Math.floor(Math.random() * 3) + 7) + "px";
+      piece.className = "confetti confetti--" + speeds[Math.floor(Math.random() * speeds.length)];
+      piece.style.left = Math.floor(Math.random() * box.offsetWidth) + "px";
+      piece.style.width = size;
+      piece.style.height = size;
+      piece.style.backgroundColor = colors[Math.floor(Math.random() * colors.length)];
+      box.appendChild(piece);
+      setTimeout(() => piece.remove(), 3000);
+    }, 25);
+  } else if (!found && confettiTimer) {
+    clearInterval(confettiTimer);
+    confettiTimer = null;
+    document.querySelectorAll(".confetti-container").forEach((box) => box.remove());
+  }
+}
+document.addEventListener("DOMContentLoaded", confettiUpdate);
+document.addEventListener("htmx:afterSettle", confettiUpdate);
+
+// The dashboard chart: one unit group per axis, from the statistics history when it is enabled,
+// else from the live values polled meanwhile.
+const CHART_LABELS = {
+  hashrate: "Hashrate", hashrate_1m: "Hashrate 1m", hashrate_10m: "Hashrate 10m", hashrate_1h: "Hashrate 1h",
+  asicTemp: "ASIC Temp", asicTemp2: "ASIC Temp 2", errorPercentage: "Error %", vrTemp: "VR Temp",
+  asicVoltage: "ASIC Voltage", voltage: "Voltage", power: "Power", current: "Current", fanSpeed: "Fan Speed",
+  fanRpm: "Fan RPM", fan2Rpm: "Fan 2 RPM", wifiRssi: "Wi-Fi RSSI", freeHeap: "Free Heap",
+  responseTimeMin: "Response Time Min", responseTimeMax: "Response Time Max",
+};
+const CHART_UNITS = [
+  { name: "Hashrate (H/s)", value: "hashrate", labels: ["hashrate", "hashrate_1m", "hashrate_10m", "hashrate_1h"] },
+  { name: "Temperature (°C)", value: "temperature", labels: ["asicTemp", "asicTemp2", "vrTemp"] },
+  { name: "Voltage (V)", value: "voltage", labels: ["asicVoltage", "voltage"] },
+  { name: "Power (W)", value: "power", labels: ["power"] },
+  { name: "Current (A)", value: "current", labels: ["current"] },
+  { name: "Fan Speed (RPM)", value: "rpm", labels: ["fanRpm", "fan2Rpm"] },
+  { name: "Percentage (%)", value: "percentage", labels: ["fanSpeed", "errorPercentage"] },
+  { name: "Wi-Fi RSSI (dBm)", value: "rssi", labels: ["wifiRssi"] },
+  { name: "Free Heap (Bytes)", value: "heap", labels: ["freeHeap"] },
+  { name: "Response Time (ms)", value: "time", labels: ["responseTimeMin", "responseTimeMax"] },
+  { name: "None", value: "none", labels: [] },
+];
+// The live value of each series in the info document, and its divisor to the chart's unit.
+const CHART_INFO = {
+  hashrate: ["hashRate"], hashrate_1m: ["hashRate_1m"], hashrate_10m: ["hashRate_10m"], hashrate_1h: ["hashRate_1h"],
+  errorPercentage: ["errorPercentage"], asicTemp: ["temp"], asicTemp2: ["temp2"], vrTemp: ["vrTemp"],
+  asicVoltage: ["coreVoltageActual", 1000], voltage: ["voltage", 1000], power: ["power"], current: ["current", 1000],
+  fanSpeed: ["fanspeed"], fanRpm: ["fanrpm"], fan2Rpm: ["fan2rpm"], wifiRssi: ["wifiRSSI"], freeHeap: ["freeHeap"],
+  responseTimeMin: ["responseTime"], responseTimeMax: ["responseTime"],
+};
+const CHART_POINTS = 720;
+let chart = null;
+
+function chartStored(key, fallback) {
+  try { return JSON.parse(localStorage.getItem(key) || "null") || fallback; } catch (_) { return fallback; }
+}
+function chartStore(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) {}
+}
+function chartInit() {
+  const box = document.getElementById("chart");
+  if (!box) return;
+  const units = chartStored("HOME_CHART_DATA_SOURCES", {});
+  chart = {
+    box, live: [], stats: null,
+    y1: units.chartY1Unit || "hashrate", y2: units.chartY2Unit || "temperature",
+    hidden: chartStored("HOME_CHART_HIDDEN_SENSORS", {}),
+  };
+  for (const [id, axis] of [["chart-y1", "y1"], ["chart-y2", "y2"]]) {
+    const select = document.getElementById(id);
+    select.innerHTML = CHART_UNITS.map((u) => "<option value='" + u.value + "'>" + escapeHtml(u.name) + "</option>").join("");
+    select.value = chart[axis];
+    select.onchange = () => {
+      chart[axis] = select.value;
+      chartStore("HOME_CHART_DATA_SOURCES", { chartY1Unit: chart.y1, chartY2Unit: chart.y2 });
+      chartDraw();
+    };
+  }
+  const svg = document.getElementById("chart-svg");
+  svg.addEventListener("mousemove", chartHover);
+  svg.addEventListener("mouseleave", () => { document.getElementById("chart-tip").classList.add("hidden"); chartDraw(); });
+  chartPoll();
+  setInterval(chartPoll, 5000);
+  window.addEventListener("resize", chartDraw);
+}
+async function chartPoll() {
+  try {
+    const info = await (await fetch("/api/system/info", { cache: "no-store" })).json();
+    chart.info = info;
+    const point = { t: Date.now() };
+    for (const [label, [key, div]] of Object.entries(CHART_INFO)) {
+      const v = info[key];
+      point[label] = typeof v === "number" ? v / (div || 1) : null;
+    }
+    chart.live.push(point);
+    if (chart.live.length > CHART_POINTS) chart.live.shift();
+    if (info.statsFrequency > 0) {
+      const r = await fetch("/api/system/statistics", { cache: "no-store" });
+      const data = await r.json();
+      const now = Date.now();
+      chart.stats = (data.statistics || []).map((row) => {
+        const point = { t: now - (data.currentTimestamp - row[row.length - 1]) };
+        data.labels.forEach((label, i) => {
+          if (label === "timestamp") return;
+          const div = (CHART_INFO[label] || [])[1] || 1;
+          point[label] = row[i] === null ? null : row[i] / div;
+        });
+        return point;
+      });
+    } else {
+      chart.stats = null;
+    }
+  } catch (_) {}
+  chartDraw();
+}
+function chartLabels(unit) {
+  const group = CHART_UNITS.find((u) => u.value === unit) || CHART_UNITS[CHART_UNITS.length - 1];
+  const points = chart.stats || chart.live;
+  // series with at least one value only: a board without a second fan has no Fan 2 RPM
+  return group.labels.filter((label) => points.some((p) => p[label] !== null && p[label] !== undefined));
+}
+function chartFormat(label, v) {
+  if (v === null || v === undefined) return "--";
+  if (label.startsWith("hashrate")) return hashSuffix(v);
+  if (label === "freeHeap") return (v / 1024).toFixed(1) + " KiB";
+  const units = { asicTemp: " °C", asicTemp2: " °C", vrTemp: " °C", asicVoltage: " V", voltage: " V", power: " W",
+    current: " A", fanSpeed: " %", errorPercentage: " %", fanRpm: " rpm", fan2Rpm: " rpm", wifiRssi: " dBm",
+    responseTimeMin: " ms", responseTimeMax: " ms" };
+  const digits = { errorPercentage: 2, asicVoltage: 2, fanRpm: 0, fan2Rpm: 0, wifiRssi: 0 };
+  return v.toFixed(digits[label] ?? 1) + (units[label] || "");
+}
+function chartDraw(hoverIndex) {
+  if (!chart) return;
+  const svg = document.getElementById("chart-svg");
+  const points = chart.stats || chart.live;
+  const W = Math.max(chart.box.clientWidth - 40, 300), H = 300, L = 70, R = 70, T = 10, B = 25;
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+  const axes = [["y1", chartLabels(chart.y1)], ["y2", chartLabels(chart.y2)]];
+  const legend = [];
+  if (points.length < 2) {
+    svg.innerHTML = "<text class='axis-text' x='" + L + "' y='" + H / 2 + "'>Collecting data…</text>";
+    document.getElementById("chart-legend").innerHTML = "";
+    return;
+  }
+  const t0 = points[0].t, t1 = Math.max(points[points.length - 1].t, t0 + 1);
+  const x = (t) => L + (t - t0) / (t1 - t0) * (W - L - R);
+  let out = "";
+  for (let i = 0; i <= 4; i++) {
+    const gy = T + i / 4 * (H - T - B);
+    out += "<line class='grid-line' x1='" + L + "' x2='" + (W - R) + "' y1='" + gy + "' y2='" + gy + "'/>";
+  }
+  axes.forEach(([axis, labels], a) => {
+    const shown = labels.filter((l) => !chart.hidden[l]);
+    let lo = Infinity, hi = -Infinity;
+    for (const p of points) for (const l of shown) if (p[l] !== null && p[l] !== undefined) { lo = Math.min(lo, p[l]); hi = Math.max(hi, p[l]); }
+    if (axis === "y1" && chart.y1 === "hashrate" && chart.info) hi = Math.max(hi, chart.info.expectedHashrate || 0);
+    if (!isFinite(lo)) { lo = 0; hi = 1; }
+    lo = lo >= 0 ? 0 : lo * 1.1;
+    hi = hi <= lo ? lo + 1 : hi * 1.1;
+    const y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+    for (let i = 0; i <= 4; i++) {
+      const v = hi - i / 4 * (hi - lo), gy = T + i / 4 * (H - T - B) + 4;
+      const text = shown.length ? chartFormat(shown[0], v).replace(" ", " ") : "";
+      out += a === 0
+        ? "<text class='axis-text' x='" + (L - 6) + "' y='" + gy + "' text-anchor='end'>" + escapeHtml(text) + "</text>"
+        : "<text class='axis-text' x='" + (W - R + 6) + "' y='" + gy + "'>" + escapeHtml(text) + "</text>";
+    }
+    labels.forEach((label, n) => {
+      const cls = axis + " s" + n;
+      legend.push("<label class='legend-item " + cls + "'><input type='checkbox' " + (chart.hidden[label] ? "" : "checked") +
+        " onchange='chartToggle(\"" + label + "\")'>" + escapeHtml(CHART_LABELS[label]) + "</label>");
+      if (chart.hidden[label]) return;
+      let d = "";
+      for (const p of points) {
+        const v = p[label];
+        if (v === null || v === undefined) continue;
+        d += (d ? "L" : "M") + x(p.t).toFixed(1) + "," + y(v).toFixed(1);
+      }
+      if (!d) return;
+      if (a === 0 && n === 0) {
+        out += "<path class='y1-fill' d='" + d + "L" + x(t1).toFixed(1) + "," + (H - B) + "L" + x(t0).toFixed(1) + "," + (H - B) + "Z'/>";
+      }
+      out += "<path class='" + cls + "' d='" + d + "'/>";
+    });
+  });
+  const span = Math.round((t1 - t0) / 1000);
+  out += "<text class='axis-text' x='" + L + "' y='" + (H - 6) + "'>-" + chartAgo(span) + "</text>" +
+    "<text class='axis-text' x='" + (W - R) + "' y='" + (H - 6) + "' text-anchor='end'>now</text>";
+  if (hoverIndex !== undefined) {
+    const hx = x(points[hoverIndex].t);
+    out += "<line class='hover-line' x1='" + hx + "' x2='" + hx + "' y1='" + T + "' y2='" + (H - B) + "'/>";
+  }
+  svg.innerHTML = out;
+  document.getElementById("chart-legend").innerHTML = legend.join("");
+}
+function chartAgo(s) {
+  if (s < 120) return s + " s";
+  if (s < 7200) return Math.round(s / 60) + " min";
+  return Math.round(s / 3600) + " h";
+}
+function chartToggle(label) {
+  chart.hidden[label] = !chart.hidden[label];
+  chartStore("HOME_CHART_HIDDEN_SENSORS", chart.hidden);
+  chartDraw();
+}
+function chartHover(event) {
+  const points = chart.stats || chart.live;
+  if (points.length < 2) return;
+  const svg = document.getElementById("chart-svg");
+  const box = svg.getBoundingClientRect();
+  const W = svg.viewBox.baseVal.width, L = 70, R = 70;
+  const vx = (event.clientX - box.left) / box.width * W;
+  const t0 = points[0].t, t1 = Math.max(points[points.length - 1].t, t0 + 1);
+  const t = t0 + (vx - L) / (W - L - R) * (t1 - t0);
+  let index = 0;
+  points.forEach((p, i) => { if (Math.abs(p.t - t) < Math.abs(points[index].t - t)) index = i; });
+  const p = points[index];
+  const rows = [chartLabels(chart.y1), chartLabels(chart.y2)].flat().filter((l) => !chart.hidden[l])
+    .map((l) => "<div><span>" + escapeHtml(CHART_LABELS[l]) + "</span><b>" + escapeHtml(chartFormat(l, p[l])) + "</b></div>");
+  const tip = document.getElementById("chart-tip");
+  tip.innerHTML = "<div class='muted'>" + new Date(p.t).toLocaleTimeString() + "</div>" + rows.join("");
+  tip.classList.remove("hidden");
+  const left = event.clientX - chart.box.getBoundingClientRect().left;
+  tip.style.left = Math.min(left + 12, chart.box.clientWidth - tip.offsetWidth - 8) + "px";
+  chartDraw(index);
+}
+document.addEventListener("DOMContentLoaded", chartInit);
+
+// A pool of the Pool page, saved whole through the API (its certificate can exceed a form post).
+// a pool form's entry, as `PUT /api/system/pools/{id}` takes it
+function poolEntry(form) {
+  const data = new FormData(form);
+  const text = (name) => String(data.get(name) ?? "").trim();
+  const number = (name) => Number(text(name) || 0);
+  let url = text("stratumURL").replace(/^[a-z+]+:\/\//i, "");
+  let port = number("stratumPort");
+  const match = url.match(/^(.*):(\d+)$/);
+  if (match) { url = match[1]; port = Number(match[2]); }
+  return {
+    id: Number(form.dataset.pool),
+    stratumProtocol: text("stratumProtocol") || "SV1",
+    stratumURL: url,
+    stratumPort: port,
+    stratumUser: text("stratumUser"),
+    stratumPassword: String(data.get("stratumPassword") ?? "x"),
+    stratumSuggestedDifficulty: number("stratumSuggestedDifficulty"),
+    stratumExtranonceSubscribe: data.get("stratumExtranonceSubscribe") === "true",
+    stratumTLS: number("stratumTLS"),
+    stratumCert: String(data.get("stratumCert") ?? ""),
+    stratumV2ChannelType: text("stratumV2ChannelType") || "extended",
+    stratumV2AuthorityPubkey: text("stratumV2AuthorityPubkey"),
+    stratumV2RequireAuth: data.get("stratumV2RequireAuth") === "true",
+    datumPoolPubkey: text("datumPoolPubkey"),
+    datumNodeURL: text("datumNodeURL"),
+    datumNodePort: number("datumNodePort"),
+    datumNodeUser: String(data.get("datumNodeUser") ?? ""),
+    datumNodePassword: String(data.get("datumNodePassword") ?? ""),
+    datumCoinbaseTag: text("datumCoinbaseTag"),
+  };
+}
+// saves a pool form; its error, or null
+async function putPool(form) {
+  const entry = poolEntry(form);
+  try {
+    const r = await fetch("/api/system/pools/" + entry.id, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(entry),
+    });
+    if (r.ok) return null;
+    const body = await r.json().catch(() => ({}));
+    return "Pool " + (entry.id + 1) + ": " + (body.message || "Invalid pool settings");
+  } catch (e) {
+    return "Pool " + (entry.id + 1) + ": " + e.message;
+  }
+}
+async function savePool(event) {
+  event.preventDefault();
+  const error = await putPool(event.target);
+  showToast(error ? "error" : "success", error || "Saved pool settings");
+}
+// every pool form opened on the page, then the active pool selection
+async function savePools() {
+  const errors = [];
+  for (const form of document.querySelectorAll("form[data-pool]")) {
+    // the empty slot left as it was
+    if (!form.stratumURL || !form.stratumURL.value.trim()) continue;
+    const error = await putPool(form);
+    if (error) errors.push(error);
+  }
+  const selection = document.getElementById("pool-selection");
+  if (selection && !errors.length) {
+    try {
+      const r = await fetch("/pool", { method: "POST", body: new URLSearchParams(new FormData(selection)) });
+      if (!r.ok) errors.push("Active pool selection: HTTP " + r.status);
+    } catch (e) {
+      errors.push("Active pool selection: " + e.message);
+    }
+  }
+  showToast(errors.length ? "error" : "success", errors.length ? errors.join("; ") : "Saved pool settings");
+  if (!errors.length) setTimeout(() => location.reload(), 1000);
+}
+
+// The custom web interface, from the www partition: on or off at once.
+async function setCustomWww(on) {
+  try {
+    const r = await fetch("/api/system", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ useCustomWWW: on ? 1 : 0 }),
+    });
+    if (!r.ok) throw new Error((await r.text()) || "HTTP " + r.status);
+    showToast("success", on ? "Custom web UI enabled" : "Custom web UI disabled");
+    if (on) setTimeout(() => location.reload(), 1000);
+  } catch (e) {
+    showToast("error", "Saving failed: " + e.message);
+  }
 }

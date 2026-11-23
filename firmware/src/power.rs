@@ -7,7 +7,7 @@
 use core::cell::Cell;
 
 use embassy_embedded_hal::shared_bus::asynch::i2c::I2cDevice;
-use embassy_futures::select::select;
+use embassy_futures::select::{select3, Either3};
 use embassy_sync::{
     blocking_mutex::{
         raw::{CriticalSectionRawMutex, NoopRawMutex},
@@ -19,15 +19,17 @@ use embassy_time::{Duration, Instant, Timer};
 use esp_hal::{i2c::master::I2c, Async};
 use miner_core::thermal::{self, FanPid};
 
-use crate::{cooling::Cooling, settings, status, vcore::Vcore, wlog};
+use crate::{board, cooling::Cooling, selftest, settings, status, vcore::Vcore, wlog};
 
 /// A device on the shared I²C bus.
 pub type BusDevice = I2cDevice<'static, NoopRawMutex, I2c<'static, Async>>;
 
 /// Signaled each time the core voltage comes up, so the chips can be brought up.
 pub static POWER_READY: Signal<CriticalSectionRawMutex, ()> = Signal::new();
-/// Signaled when the chips must be brought up again, at a new frequency.
+/// Signaled when the chips must be brought up again.
 pub static RESTART_CHAIN: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// A new hash frequency (MHz), which the chips take while mining.
+pub static NEW_FREQUENCY: Signal<CriticalSectionRawMutex, f32> = Signal::new();
 
 /// Pause and resume, from the web interface.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -113,9 +115,22 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
     let mut periods: u32 = 0;
     let mut last = Instant::now();
     loop {
-        if let embassy_futures::select::Either::Second(command) =
-            select(Timer::after(PERIOD), COMMAND.wait()).await
-        {
+        let event = select3(Timer::after(PERIOD), COMMAND.wait(), selftest::CHECK.wait()).await;
+        if let Either3::Third(check) = event {
+            let passed = match check {
+                selftest::Check::Dac => vcore.test().await,
+                selftest::Check::Phases => {
+                    vcore
+                        .phases_carry(
+                            board::VCORE_PHASES,
+                            miner_core::self_test::MIN_PHASE_CURRENT_A,
+                        )
+                        .await
+                }
+            };
+            selftest::CHECKED.signal(passed);
+        }
+        if let Either3::Second(command) = event {
             match (command, &state) {
                 (Command::Pause, State::Mining) => {
                     power_off(&mut vcore).await;
@@ -137,11 +152,13 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
 
         let temps = cooling.asic_temp().await;
         let temp = temps.hottest;
-        if periods.is_multiple_of(READINGS_EVERY) {
+        // every period during the self-test, which checks the readings
+        if periods.is_multiple_of(READINGS_EVERY) || selftest::active() {
             reading = vcore.log(temp).await;
         }
         periods = periods.wrapping_add(1);
         let fan_rpm = cooling.fan_rpm().await;
+        let fan2_rpm = cooling.fan2_rpm().await;
         let vr_temp = reading.vr_temp_c;
 
         let (s_voltage, s_frequency, s_overheat_mode, auto_fan, manual, min_fan, target) =
@@ -177,16 +194,21 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
                     .await;
                     state = State::Cooling(Instant::now());
                 } else if s_voltage != voltage_mv {
-                    // a new core voltage: power the chips again at it
-                    power_off(&mut vcore).await;
+                    // a new core voltage: the regulator moves there, or else the chips are
+                    // powered again at it
                     voltage_mv = s_voltage;
-                    if !power_on(&mut vcore, voltage_mv).await {
-                        state = State::Paused;
+                    if vcore.set_voltage(f32::from(voltage_mv) / 1000.0).await {
+                        wlog!(Info, "power", "core voltage now {} mV", voltage_mv);
+                    } else {
+                        power_off(&mut vcore).await;
+                        if !power_on(&mut vcore, voltage_mv).await {
+                            state = State::Paused;
+                        }
                     }
                 } else if s_frequency != frequency {
                     frequency = s_frequency;
                     wlog!(Info, "power", "frequency now {} MHz", frequency);
-                    RESTART_CHAIN.signal(());
+                    NEW_FREQUENCY.signal(frequency);
                 }
             }
             State::Paused => {
@@ -231,6 +253,9 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
         }
 
         let fan = match state {
+            State::Mining if selftest::fan_percent().is_some() => {
+                selftest::fan_percent().unwrap_or(100.0)
+            }
             State::Cooling(_) => 100.0,
             State::Paused => PAUSED_FAN_PERCENT,
             State::Mining if auto_fan => pid.update(
@@ -241,18 +266,34 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
             ),
             State::Mining => f32::from(manual.min(100)),
         };
-        cooling.set_fan(fan as u8).await;
+        if !cooling.set_fan(fan as u8).await {
+            let mode = match state {
+                State::Cooling(_) => "Overheat",
+                State::Paused => "Paused",
+                State::Mining if auto_fan => "Auto",
+                State::Mining => "Manual",
+            };
+            let mut message = heapless::String::<64>::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut message,
+                format_args!("Fan Control Failed ({mode})"),
+            );
+            status::update(|s| s.hardware_fault = Some(message));
+        }
 
         status::update(|s| {
             s.asic_temp_c = temp;
             s.chip_temps_c = temps.chips;
             s.vr_temp_c = vr_temp;
             s.fan_rpm = fan_rpm;
+            s.fan2_rpm = fan2_rpm;
             s.fan_percent = fan;
             s.power_w = reading.power_w;
             s.vin_v = reading.vin_v;
             s.vcore_v = reading.vcore_v;
             s.current_a = reading.current_a;
+            // the regulator is off by intent outside mining
+            s.power_fault = if mining() { reading.fault } else { None };
             s.overheat = matches!(state, State::Cooling(_));
             s.mining_paused = matches!(state, State::Paused);
         });

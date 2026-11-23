@@ -6,6 +6,8 @@ mod http;
 mod pages;
 mod patch;
 mod routes;
+mod ws;
+pub mod www;
 
 use core::fmt::Write;
 
@@ -18,7 +20,7 @@ use picoserve::{AppBuilder, AppRouter, Router};
 pub use api::restart_task;
 
 /// Connections served at once on the station, and on the setup access point.
-pub const STATION_TASKS: usize = 3;
+pub const STATION_TASKS: usize = 4;
 pub const AP_TASKS: usize = 1;
 const PORT: u16 = 80;
 const TCP_BUFFER: usize = 1024;
@@ -27,6 +29,14 @@ const HTTP_BUFFER: usize = 2048;
 /// The station's IPv4 address, once it has one.
 pub fn station_ip() -> Option<Ipv4Cidr> {
     crate::status::with(|s| s.ipv4)
+}
+
+/// The station's IPv6 link-local address.
+pub fn station_ipv6() -> core::net::Ipv6Addr {
+    let mac = esp_hal::efuse::base_mac_address();
+    let mut bytes = [0u8; 6];
+    bytes.copy_from_slice(mac.as_bytes());
+    core::net::Ipv6Addr::from(miner_core::web::ipv6_link_local(bytes))
 }
 
 /// The MAC address, `AA:BB:CC:DD:EE:FF`.

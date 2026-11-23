@@ -391,7 +391,7 @@ fn an_extended_channel_mines_and_submits() {
         assert!(client.difficulty() < 1.0);
         assert_eq!(event(&mut client).await, Event::Work { clean: true });
         for i in 0..2u8 {
-            let job = client.roll_job().unwrap();
+            let job = client.roll_job(100).unwrap();
             assert_eq!(job.pool_job_id.as_str(), "42");
             assert_eq!(job.extranonce2.as_slice(), &[i, 0, 0, 0]);
             assert_eq!(
@@ -423,6 +423,8 @@ fn an_extended_channel_mines_and_submits() {
                 nonce: 0x1234_5678,
                 version: checked.version,
                 version_bits: checked.version_bits,
+
+                found_us: 0,
             };
             client.submit(&share).await.unwrap();
         }
@@ -465,9 +467,9 @@ fn a_standard_channel_gives_each_job_once() {
     .unwrap();
     embassy_futures::block_on(async {
         assert_eq!(event(&mut client).await, Event::Work { clean: true });
-        let job = client.roll_job().unwrap();
+        let job = client.roll_job(100).unwrap();
         assert_eq!((job.merkle_root, job.extranonce2.len()), (BRANCH, 0));
-        assert!(client.roll_job().is_none());
+        assert!(client.roll_job(100).is_none());
         let share = Share {
             job_id: job.pool_job_id.clone(),
             extranonce2: job.extranonce2.clone(),
@@ -475,6 +477,8 @@ fn a_standard_channel_gives_each_job_once() {
             nonce: 1,
             version: job.version,
             version_bits: None,
+
+            found_us: 0,
         };
         client.submit(&share).await.unwrap();
     });

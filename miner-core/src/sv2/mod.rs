@@ -507,10 +507,17 @@ impl<T: Read + ReadReady + Write> Client<T> {
     }
 
     /// The next job for the chips: on an extended channel each one has a new extranonce, on a
-    /// standard one the active job comes once. `None` without work.
-    pub fn roll_job(&mut self) -> Option<MiningJob> {
-        self.work
-            .roll(&self.extranonce_prefix, self.extranonce_size)
+    /// standard one the active job comes again each new second `now_s`, its ntime moved on.
+    /// `None` without work. A job rolls no version bits when the pool forbids it, for the job or
+    /// the connection.
+    pub fn roll_job(&mut self, now_s: u32) -> Option<MiningJob> {
+        let mut job = self
+            .work
+            .roll(&self.extranonce_prefix, self.extranonce_size, now_s)?;
+        if !self.version_rolling {
+            job.version_mask = 0;
+        }
+        Some(job)
     }
 
     /// Sends a share of a job from [`Self::roll_job`].

@@ -20,9 +20,40 @@ pub fn job_interval_ms(hashrate_ghs: f32, rolled_versions: f32) -> u32 {
     }
 }
 
+/// The chips' difficulty for a chain of `expected_ghs`: the power of two that has it report a
+/// nonce every 1.5 to 3 seconds, `2^(⌊log2(r / 1.5)⌋ + 1)` with `r` its hashrate in nonces of
+/// difficulty 1 per second; 1 when `r` is under 1.5.
+pub fn asic_difficulty(expected_ghs: f64) -> u32 {
+    let rate = expected_ghs * 1e9 / 4_294_967_296.0;
+    if rate.is_nan() || rate < 1.5 {
+        return 1;
+    }
+    let mut x = rate / 1.5;
+    let mut power = 1;
+    while x >= 2.0 && power < 31 {
+        x /= 2.0;
+        power += 1;
+    }
+    1 << power
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asic_difficulties() {
+        // a Gamma at 525 MHz, a Max at 425 MHz, a GammaHex at 690 MHz
+        assert_eq!(asic_difficulty(1071.0), 256);
+        assert_eq!(asic_difficulty(285.6), 64);
+        assert_eq!(asic_difficulty(6.0 * 1408.0), 2048);
+        // the edges: 1.5 and 3 nonces a second
+        assert_eq!(asic_difficulty(1.5 * 4.294_967_296 - 0.01), 1);
+        assert_eq!(asic_difficulty(1.5 * 4.294_967_296), 2);
+        assert_eq!(asic_difficulty(3.0 * 4.294_967_296), 4);
+        assert_eq!(asic_difficulty(0.0), 1);
+        assert_eq!(asic_difficulty(f64::NAN), 1);
+    }
 
     #[test]
     fn bm1397_with_4_midstates() {

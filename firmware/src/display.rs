@@ -15,7 +15,7 @@ use embassy_time::{with_timeout, Duration, Instant, Timer};
 use esp_hal::gpio::Input;
 use heapless::{String, Vec};
 use miner_core::{
-    carousel::{Carousel, Screen},
+    carousel::{Alerts, Carousel, Screen},
     units,
 };
 
@@ -30,6 +30,8 @@ mod images;
 mod lcd;
 #[cfg(feature = "display-oled")]
 mod oled;
+#[cfg(feature = "display-oled")]
+mod sh1107;
 
 #[cfg(feature = "display-st7789")]
 pub use lcd::{display_task, Lcd, ROW_BYTES};
@@ -62,6 +64,11 @@ trait Panel {
 
     /// Draws `view`.
     async fn draw(&mut self, view: &View<'_>);
+
+    /// Moves from screen `from` to screen `to`: at once, unless the panel animates it.
+    async fn slide(&mut self, _from: &View<'_>, to: &View<'_>) {
+        self.draw(to).await;
+    }
 
     /// Turns the display on or off.
     async fn set_on(&mut self, on: bool);
@@ -121,6 +128,19 @@ impl View<'_> {
                     line(false, format_args!("Setup Wi-Fi:"));
                     line(true, format_args!("{}", s.ap_ssid));
                 }
+            }
+            Screen::SelfTest => {
+                let view = s.self_test.clone().unwrap_or_default();
+                line(false, format_args!("BITAXE SELF-TEST"));
+                line(true, format_args!("{}", view.message));
+                line(false, format_args!("{}", view.result));
+                line(true, format_args!("{}", view.finished));
+            }
+            Screen::FirmwareUpdate => {
+                line(false, format_args!("Firmware update"));
+                line(false, format_args!("{}", s.firmware_update_file));
+                let state = s.firmware_update.as_deref().unwrap_or("");
+                line(false, format_args!("{state}"));
             }
             Screen::AsicStatus => {
                 line(false, format_args!("ASIC STATUS:"));
@@ -256,6 +276,8 @@ async fn run<P: Panel>(panel: &mut P, stack: Stack<'static>, mut button: Input<'
     let mut carousel = Carousel::new(P::LARGE);
     let mut screen = Screen::Connection;
     let mut screen_start = Instant::now();
+    // the screen last drawn, which a new one slides in over
+    let mut drawn: Option<Screen> = None;
     let mut last_update = Instant::now();
     let mut last_press = Instant::now();
     let mut counters = (0, 0, 0);
@@ -267,12 +289,20 @@ async fn run<P: Panel>(panel: &mut P, stack: Stack<'static>, mut button: Input<'
         let ip = ip_text(stack);
         let dt = (now - last_update).as_millis() as u32;
         last_update = now;
-        let next = carousel.update(
-            dt,
-            ip.is_some(),
-            status.overheat,
-            status.asic_status.is_some(),
-        );
+        let alerts = Alerts {
+            self_test: status.self_test.is_some(),
+            firmware_update: status.firmware_update.is_some()
+                && (status.firmware_update_until_ms == 0
+                    || now.as_millis() < status.firmware_update_until_ms),
+            asic_error: status.asic_status.is_some(),
+            overheat: status.overheat,
+            new_block: status.show_new_block,
+        };
+        if status.show_new_block {
+            // the display stays awake until the block is dismissed
+            last_press = now;
+        }
+        let next = carousel.update(dt, ip.is_some(), alerts);
         if next != screen {
             screen = next;
             screen_start = now;
@@ -288,7 +318,7 @@ async fn run<P: Panel>(panel: &mut P, stack: Stack<'static>, mut button: Input<'
             shown = (symbol, now);
             counters = latest;
         }
-        let notification = if status.mining_paused {
+        let notification = if status.mining_paused && status.self_test.is_none() {
             "▐▐"
         } else if (now - shown.1).as_millis() < NOTIFICATION_MS {
             shown.0
@@ -300,31 +330,52 @@ async fn run<P: Panel>(panel: &mut P, stack: Stack<'static>, mut button: Input<'
         let identify = status.identify_until_ms > now.as_millis();
         let timeout = settings::with(|s| s.display_timeout);
         let idle = now - last_press;
-        let before_carousel = matches!(screen, Screen::Connection | Screen::Overheat);
-        let want_on = match timeout {
-            t if t < 0 => true,
-            0 => before_carousel || idle < WAKE_TIME,
-            minutes => {
-                before_carousel || identify || idle < Duration::from_secs(minutes as u64 * 60)
-            }
-        };
+        let before_carousel = matches!(
+            screen,
+            Screen::Connection | Screen::Overheat | Screen::FirmwareUpdate | Screen::SelfTest
+        );
+        // the display type NONE: no display at all
+        let none = settings::with(|s| s.display == "NONE");
+        let want_on = !none
+            && match timeout {
+                t if t < 0 => true,
+                0 => before_carousel || idle < WAKE_TIME,
+                minutes => {
+                    before_carousel || identify || idle < Duration::from_secs(minutes as u64 * 60)
+                }
+            };
         if want_on != on {
             on = want_on;
             panel.set_on(on).await;
         }
 
         if on {
+            let rssi = ip.as_ref().and_then(|_| crate::net::wifi_rssi());
             let view = View {
                 screen,
                 screen_ms: (now - screen_start).as_millis() as u32,
                 status: &status,
-                rssi: ip.as_ref().and_then(|_| crate::net::wifi_rssi()),
-                ip,
+                rssi,
+                ip: ip.clone(),
                 uptime_s: now.as_secs(),
                 notification,
                 identify,
             };
-            panel.draw(&view).await;
+            match drawn {
+                Some(previous) if previous != screen && !identify => {
+                    let from = View {
+                        screen: previous,
+                        notification: "",
+                        ip,
+                        ..view
+                    };
+                    panel.slide(&from, &view).await;
+                }
+                _ => panel.draw(&view).await,
+            }
+            drawn = Some(screen);
+        } else {
+            drawn = None;
         }
 
         if let Either::Second(_) =
@@ -336,7 +387,11 @@ async fn run<P: Panel>(panel: &mut P, stack: Stack<'static>, mut button: Input<'
                 let held = with_timeout(LONG_PRESS - DEBOUNCE, button.wait_for_high()).await;
                 if held.is_err() {
                     info!("button: long press");
-                    crate::net::TOGGLE_AP.signal(());
+                    if crate::selftest::active() {
+                        crate::selftest::LONG_PRESS.signal(());
+                    } else {
+                        crate::net::TOGGLE_AP.signal(());
+                    }
                     button.wait_for_high().await;
                 } else if identify {
                     status::update(|s| s.identify_until_ms = 0);

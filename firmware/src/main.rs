@@ -8,9 +8,14 @@
 extern crate alloc;
 
 mod asic;
+#[cfg(not(any(feature = "pins-color", feature = "devkit")))]
+mod bap;
+#[cfg(feature = "ble")]
+mod ble;
 mod board;
 mod clock;
 mod cooling;
+mod cpu;
 #[cfg(any(feature = "display-oled", feature = "display-st7789"))]
 mod display;
 mod flash;
@@ -18,9 +23,11 @@ mod net;
 mod ota;
 mod pool;
 mod power;
+mod selftest;
 mod settings;
 mod stats;
 mod status;
+mod system;
 mod vcore;
 mod web;
 mod weblog;
@@ -72,6 +79,7 @@ async fn main(spawner: Spawner) -> ! {
         (_, 0) => None,
         (start, size) => {
             defmt::info!("PSRAM: {} KiB", size / 1024);
+            system::set_psram_size(size);
             // mapped for the firmware's whole life, and used by nothing else
             let memory = unsafe { core::slice::from_raw_parts_mut(start, size) };
             memory.fill(0);
@@ -84,13 +92,32 @@ async fn main(spawner: Spawner) -> ! {
     // of stack when it parses a message.
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
     esp_alloc::heap_allocator!(size: 40 * 1024);
+    // the statistics first, at the start of the PSRAM (else on the heap)
+    let psram = stats::init(psram);
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
     flash::init(peripherals.FLASH).await;
     settings::load().await;
+    web::www::init().await;
+    let (uptime, hi, lo) = settings::with(|s| (s.total_uptime, s.cum_hashes_hi, s.cum_hashes_lo));
+    system::init_totals(uptime, hi, lo);
     ota::confirm().await;
+    ota::check_firmware_change().await;
+
+    // The BOOT button (GPIO0, active low): held at boot, it starts the self-test; then it moves
+    // the status screens on.
+    let button = esp_hal::gpio::Input::new(
+        peripherals.GPIO0,
+        esp_hal::gpio::InputConfig::default().with_pull(esp_hal::gpio::Pull::Up),
+    );
+    Timer::after_millis(1).await;
+    let self_test = if cfg!(feature = "devkit") {
+        None
+    } else {
+        selftest::init(button.is_low())
+    };
     spawner.spawn(web::restart_task().unwrap());
     spawner.spawn(stats::stats_task().unwrap());
 
@@ -139,6 +166,11 @@ async fn main(spawner: Spawner) -> ! {
                     .await
                     .unwrap(),
                 Output::new(peripherals.GPIO10, Level::High, OutputConfig::default()),
+                // the DC jack's sense
+                esp_hal::gpio::Input::new(
+                    peripherals.GPIO12,
+                    esp_hal::gpio::InputConfig::default(),
+                ),
                 Adc::new(peripherals.ADC1, adc_config).into_async(),
                 vcore_pin,
             )
@@ -206,7 +238,13 @@ async fn main(spawner: Spawner) -> ! {
 
     let mut dhcp = embassy_net::DhcpConfig::default();
     dhcp.hostname = heapless::String::try_from(hostname.as_str()).ok();
-    let config = embassy_net::Config::dhcpv4(dhcp);
+    let mut config = embassy_net::Config::dhcpv4(dhcp);
+    // an IPv6 link-local address beside the IPv4 one
+    config.ipv6 = embassy_net::ConfigV6::Static(embassy_net::StaticConfigV6 {
+        address: embassy_net::Ipv6Cidr::new(web::station_ipv6(), 64),
+        gateway: None,
+        dns_servers: heapless::Vec::new(),
+    });
 
     let rng = Rng::new();
     let seed = (rng.random() as u64) << 32 | rng.random() as u64;
@@ -214,7 +252,8 @@ async fn main(spawner: Spawner) -> ! {
     let (stack, runner) = embassy_net::new(
         station_interface,
         config,
-        mk_static!(StackResources<8>, StackResources::<8>::new()),
+        // web tasks, pool, Bitcoin node (DATUM), primary pool check, DHCP, DNS, mDNS, SNTP
+        mk_static!(StackResources<11>, StackResources::<11>::new()),
         seed,
     );
     let ap_config = embassy_net::Config::ipv4_static(embassy_net::StaticConfigV4 {
@@ -245,13 +284,6 @@ async fn main(spawner: Spawner) -> ! {
     for id in 0..web::AP_TASKS {
         spawner.spawn(web::ap_task(id, ap_stack, app).unwrap());
     }
-
-    // The BOOT button (GPIO0, active low) moves the status screens on.
-    #[cfg(any(feature = "display-oled", feature = "display-st7789"))]
-    let button = esp_hal::gpio::Input::new(
-        peripherals.GPIO0,
-        esp_hal::gpio::InputConfig::default().with_pull(esp_hal::gpio::Pull::Up),
-    );
 
     // Status screens on the OLED, on the shared I2C bus
     #[cfg(feature = "display-oled")]
@@ -295,16 +327,41 @@ async fn main(spawner: Spawner) -> ! {
         spawner.spawn(display::display_task(lcd, stack, button).unwrap());
     }
 
-    // Pool session
-    spawner.spawn(
-        pool::pool_task(
-            stack,
-            mk_static!([u8; 1536], [0; 1536]),
-            mk_static!([u8; 1536], [0; 1536]),
-            psram,
+    // The Bitaxe Accessory Port: UART2, TX GPIO39, RX GPIO40 (boards with the original pins)
+    #[cfg(not(any(feature = "pins-color", feature = "devkit")))]
+    {
+        let bap_uart = Uart::new(
+            peripherals.UART2,
+            uart::Config::default().with_baudrate(115_200),
         )
-        .unwrap(),
-    );
+        .unwrap()
+        .with_tx(peripherals.GPIO39)
+        .with_rx(peripherals.GPIO40)
+        .into_async();
+        let (rx, tx) = bap_uart.split();
+        spawner.spawn(bap::bap_task(rx, tx).unwrap());
+    }
+
+    // The setup service over Bluetooth LE, in setup mode
+    #[cfg(feature = "ble")]
+    spawner.spawn(ble::ble_task(peripherals.BT).unwrap());
+
+    // The wall clock, from NTP when the settings ask for it
+    spawner.spawn(clock::ntp_task(stack).unwrap());
+
+    // Pool session, or the self-test's job
+    match self_test {
+        Some(mode) => spawner.spawn(selftest::self_test_task(mode).unwrap()),
+        None => spawner.spawn(
+            pool::pool_task(
+                stack,
+                mk_static!([u8; 1536], [0; 1536]),
+                mk_static!([u8; 1536], [0; 1536]),
+                psram,
+            )
+            .unwrap(),
+        ),
+    }
 
     loop {
         Timer::after(Duration::from_secs(60)).await;

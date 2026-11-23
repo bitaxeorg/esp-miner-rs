@@ -6,8 +6,7 @@ use core::fmt::Write;
 use embassy_time::Instant;
 use miner_core::{
     json::JsonWriter,
-    pool_config::{host_and_port, PoolConfig},
-    stats::Column,
+    pool_config::PoolConfig,
     units::{date_ago, diff_suffix, hash_suffix},
 };
 use picoserve::{
@@ -72,6 +71,16 @@ mod icon {
     pub const TRASH: &str = "<path d='M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3'/>";
     pub const SEARCH: &str = "<circle cx='11' cy='11' r='7'/><path d='M21 21l-5-5'/>";
     pub const X: &str = "<path d='M6 6l12 12M18 6L6 18'/>";
+    pub const EYE: &str =
+        "<path d='M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z'/><circle cx='12' cy='12' r='3'/>";
+    pub const EYE_OFF: &str = "<path d='M2 12s4-7 10-7c2 0 3.8.8 5.3 1.8M22 12s-4 7-10 7c-2 0-3.8-.8-5.3-1.8'/><path d='M3 3l18 18'/>";
+    pub const GRID: &str = "<rect x='3' y='3' width='8' height='8'/><rect x='13' y='3' width='8' height='8'/><rect x='3' y='13' width='8' height='8'/><rect x='13' y='13' width='8' height='8'/>";
+    pub const SAVE: &str = "<path d='M5 3h11l5 5v13H3V3z'/><path d='M7 3v6h8V3M7 21v-7h10v7'/>";
+    pub const REPLAY: &str = "<path d='M3 12a9 9 0 1 0 3-6.7L3 8'/><path d='M3 3v5h5'/>";
+    pub const MAXIMIZE: &str = "<path d='M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5'/>";
+    pub const LIST_CHECK: &str =
+        "<path d='M11 6h10M11 12h10M11 18h10'/><path d='M3 6l2 2 3-3M3 12l2 2 3-3M3 18l2 2 3-3'/>";
+    pub const EXTERNAL: &str = "<path d='M14 4h6v6M20 4l-9 9'/><path d='M18 14v6H4V6h6'/>";
 }
 
 fn svg(out: &mut String, paths: &str) {
@@ -103,6 +112,15 @@ fn theme_class(scheme: &str) -> &'static str {
 }
 
 /// A whole page: head, top bar, menu, then `content`.
+/// The version of the web assets, in their addresses: a new one is loaded at once.
+const ASSETS: &str = env!("WEB_ASSETS_VERSION");
+
+/// Hides the sensitive data (addresses, network names) unless the viewer chose to show them,
+/// before the page is drawn.
+const SENSITIVE_SCRIPT: &str = "try{if(localStorage.getItem('SENSITIVE_DATA_HIDDEN')!=='false')\
+     document.body.classList.add('sensitive-data-hidden')}catch(e){document.body.classList.add('sensitive-data-hidden')}\
+     try{if(localStorage.getItem('DASHBOARD_WIDE_VIEW')==='true')document.body.classList.add('wide-view')}catch(e){}";
+
 fn layout(page: Page, title: &str, content: impl FnOnce(&mut String)) -> Reply {
     let (hostname, scheme, color) = settings::with(|s| {
         (
@@ -117,10 +135,11 @@ fn layout(page: Page, title: &str, content: impl FnOnce(&mut String)) -> Reply {
         out,
         "<!doctype html><html lang='en' class='{}'><head><meta charset='utf-8'>\
          <meta name='viewport' content='width=device-width, initial-scale=1'>\
-         <title>{}</title><link rel='stylesheet' href='/style.css'>\
+         <title>{}</title><link rel='stylesheet' href='/style.css?v={ASSETS}'>\
          <style>:root{{--color-primary:{}}}</style>\
-         <script src='/htmx.min.js' defer></script><script src='/app.js' defer></script>\
-         </head><body{}><div class='layout-topbar'><a href='/' class='logo' aria-label='AxeOS'></a>",
+         <script src='/htmx.min.js?v={ASSETS}' defer></script><script src='/app.js?v={ASSETS}' defer></script>\
+         </head><body{}><script>{SENSITIVE_SCRIPT}</script>\
+         <div class='layout-topbar'><a href='/' class='logo' aria-label='AxeOS'></a>",
         theme_class(&scheme),
         Esc(title),
         Esc(&color),
@@ -139,6 +158,38 @@ fn layout(page: Page, title: &str, content: impl FnOnce(&mut String)) -> Reply {
         Esc(&hostname)
     );
     if !ap {
+        let _ = write!(
+            out,
+            "<button class='icon-button sensitive-toggle' onclick='toggleSensitiveData()' \
+             title='Show or hide sensitive data' aria-label='Sensitive data'>\
+             <svg class='icon eye-open' viewBox='0 0 24 24'>{}</svg>\
+             <svg class='icon eye-closed' viewBox='0 0 24 24'>{}</svg></button>",
+            icon::EYE,
+            icon::EYE_OFF
+        );
+        if page == Page::Home {
+            out.push_str(
+                "<div class='dashboard-edit'><span class='edit-only'>\
+                 <button class='icon-button' onclick='dashboardWidgets()' title='Widgets'>",
+            );
+            svg(&mut out, icon::LIST_CHECK);
+            out.push_str(
+                "</button><button class='icon-button' onclick='dashboardWide()' title='Wide View'>",
+            );
+            svg(&mut out, icon::MAXIMIZE);
+            out.push_str(
+                "</button><button class='icon-button' onclick='dashboardReset()' title='Reset Layout'>",
+            );
+            svg(&mut out, icon::REPLAY);
+            let _ = write!(
+                out,
+                "</button></span><button class='icon-button' onclick='dashboardEdit()' id='dashboard-edit' title='Edit Layout'>\
+                 <svg class='icon view-only' viewBox='0 0 24 24'>{}</svg>\
+                 <svg class='icon edit-only' viewBox='0 0 24 24'>{}</svg></button></div>",
+                icon::GRID,
+                icon::SAVE
+            );
+        }
         out.push_str(
             "<div class='topbar-right' hx-get='/fragment/top' hx-trigger='every 5s' hx-swap='innerHTML'>",
         );
@@ -236,8 +287,17 @@ fn bar_with_marker(out: &mut String, fraction: f32, marker: f32, label: &str) {
 pub async fn home() -> Reply {
     layout(Page::Home, "AxeOS", |out| {
         out.push_str(
-            "<div hx-get='/fragment/home' hx-trigger='load, every 2s' hx-swap='innerHTML'></div>\
-             <div class='card chart' hx-get='/fragment/chart' hx-trigger='load, every 10s' hx-swap='innerHTML'></div>",
+            "<div class='dashboard' id='dashboard'>\
+             <div class='contents' id='home-live' hx-get='/fragment/home' \
+             hx-trigger='load, every 2s [!window.dashboardEditing]' hx-swap='innerHTML'></div>\
+             <div class='card chart' id='chart' data-widget='chart'><div class='card-title'>Chart</div>\
+             <div class='chart-units'><label>Left axis <select id='chart-y1' class='input-text'></select></label>\
+             <label>Right axis <select id='chart-y2' class='input-text'></select></label></div>\
+             <svg id='chart-svg' viewBox='0 0 1000 300' preserveAspectRatio='none'></svg>\
+             <div id='chart-legend' class='chart-legend'></div><div id='chart-tip' class='chart-tip hidden'></div></div></div>\
+             <div id='widgets-panel' class='modal hidden'><div class='card'><h3>Widgets</h3>\
+             <div id='widgets-list'></div><div class='buttons'>\
+             <button class='btn' type='button' onclick='dashboardWidgetsClose()'>Close</button></div></div></div>",
         );
     })
 }
@@ -317,11 +377,10 @@ pub async fn home_live() -> Reply {
         out.push_str("</button></div>");
     }
 
-    // hashrate, efficiency, shares, best difficulty
-    out.push_str("<div class='grid grid-4'>");
+    // hashrate, efficiency, shares, best difficulty: the dashboard's widgets
     let _ = write!(
         out,
-        "<div class='card'><div class='card-title'>Hashrate</div><div class='big'>{}</div>\
+        "<div class='card' data-widget='hashrate'><div class='card-title'>Hashrate</div><div class='big'>{}</div>\
          <table class='rows'><tr><td title='Invalid nonces among those returned'>Error</td><td>{:.2} %</td></tr>",
         hash_suffix(s.hashrate_ghs.into()),
         s.error_percentage
@@ -349,7 +408,7 @@ pub async fn home_live() -> Reply {
     };
     let _ = write!(
         out,
-        "<div class='card'><div class='card-title'>Efficiency</div><div class='big'>{} <small class='muted'>J/Th</small></div>\
+        "<div class='card' data-widget='efficiency'><div class='card-title'>Efficiency</div><div class='big'>{} <small class='muted'>J/Th</small></div>\
          <table class='rows'><tr><td>Expected</td><td>{} J/Th</td></tr><tr><td>Average</td><td>{} J/Th</td></tr></table></div>",
         fmt_eff(efficiency(&s, s.hashrate_ghs)),
         fmt_eff(efficiency(&s, s.expected_hashrate_ghs)),
@@ -358,7 +417,7 @@ pub async fn home_live() -> Reply {
     let pending = s.submitted.saturating_sub(s.accepted + s.rejected);
     let _ = write!(
         out,
-        "<div class='card'><div class='card-title'>Shares</div><div class='big'>{}</div>",
+        "<div class='card' data-widget='shares'><div class='card-title'>Shares</div><div class='big'>{}</div>",
         s.accepted
     );
     if pending > 0 {
@@ -371,9 +430,9 @@ pub async fn home_live() -> Reply {
     );
     let _ = write!(
         out,
-        "<div class='card'><div class='card-title'>Best Difficulty</div>\
+        "<div class='card' data-widget='best'><div class='card-title'>Best Difficulty</div>\
          <div class='big' title='{}'>{} <small class='muted'>all-time best</small></div>\
-         <div title='{}'>{} <span class='muted'>session best</span></div></div></div>",
+         <div title='{}'>{} <span class='muted'>session best</span></div></div>",
         best_ever as u64,
         diff_suffix(best_ever),
         s.best_difficulty as u64,
@@ -381,8 +440,8 @@ pub async fn home_live() -> Reply {
     );
 
     // power, heat, fan
-    out.push_str("<div class='grid grid-3'><div class='card'><div class='card-title'>Power</div>");
-    let nominal = f32::from(board::NOMINAL_VOLTAGE_V);
+    out.push_str("<div class='card' data-widget='power'><div class='card-title'>Power</div>");
+    let nominal = f32::from(board::nominal_voltage_v());
     let vin = s.vin_v.unwrap_or(0.0);
     let _ = write!(out, "<div class='meter'><div class='meter-head'><span>Power</span><span>{power:.1} W</span></div>");
     bar(&mut out, power / f32::from(board::MAX_POWER_W));
@@ -411,7 +470,9 @@ pub async fn home_live() -> Reply {
         "</div><div class='meter'><div class='meter-head'><span>Measured ASIC Voltage</span><span>{vcore:.2} V</span></div>"
     );
     bar(&mut out, vcore / 1.8);
-    out.push_str("</div></div><div class='card'><div class='card-title'>Heat</div>");
+    out.push_str(
+        "</div></div><div class='card' data-widget='heat'><div class='card-title'>Heat</div>",
+    );
     let max_temp = 75f32.max(temp1).max(temp2).max(f32::from(set.temp_target));
     let label1 = if temp2 > 0.0 {
         "ASIC Temperature 1"
@@ -475,7 +536,7 @@ pub async fn home_live() -> Reply {
     }
     let _ = write!(
         out,
-        "</div><div class='card'><div class='card-title'>Fan Speed</div>\
+        "</div><div class='card' data-widget='fan'><div class='card-title'>Fan Speed</div>\
          <div class='meter' title='{} RPM'><div class='meter-head'><span>Fan Speed</span><span>{:.1} %</span></div>",
         s.fan_rpm.unwrap_or(0),
         s.fan_percent
@@ -483,20 +544,29 @@ pub async fn home_live() -> Reply {
     bar(&mut out, s.fan_percent / 100.0);
     let _ = write!(
         out,
-        "</div><table class='rows'><tr><td>RPM</td><td>{}</td></tr></table></div></div>",
+        "</div><table class='rows'><tr><td>RPM</td><td>{}</td></tr></table></div>",
         s.fan_rpm.unwrap_or(0)
     );
 
     // pool, block header, misc
-    out.push_str("<div class='grid grid-3'>");
     if !s.pool_user.is_empty() {
+        out.push_str("<div class='card' data-widget='pool'><div class='card-title'>Pool");
+        if let Some(link) = miner_core::web::pool_quick_link(&s.pool_url, &s.pool_user) {
+            let _ = write!(
+                out,
+                "<a href='{}' target='_blank' rel='noopener noreferrer' title='Open pool dashboard'>",
+                Esc(&link)
+            );
+            svg(&mut out, icon::EXTERNAL);
+            out.push_str("</a>");
+        }
         let _ = write!(
             out,
-            "<div class='card'><div class='card-title'>Pool</div>\
+            "</div>\
              <form hx-post='/pool/fallback' hx-trigger='change' hx-swap='none'><select name='useFallbackStratum'>\
              <option value='0'{}>Primary</option><option value='1'{}>Fallback</option></select></form>\
              <table class='rows'><tr><td>URL</td><td title='{}'>{}:{}</td></tr>\
-             <tr><td>User</td><td class='mono'>{}</td></tr>",
+             <tr><td>User</td><td class='mono'><span sensitive-data>{}</span></td></tr>",
             if set.use_fallback_stratum { "" } else { " selected" },
             if set.use_fallback_stratum { " selected" } else { "" },
             if s.pool_connected { "Connected" } else { "Not Connected" },
@@ -522,7 +592,7 @@ pub async fn home_live() -> Reply {
         out.push_str("<tr><td>Mode</td><td>SV1</td></tr></table></div>");
     }
     out.push_str(
-        "<div class='card'><div class='card-title'>Block Header</div><table class='rows'>",
+        "<div class='card' data-widget='header'><div class='card-title'>Block Header</div><table class='rows'>",
     );
     match &s.coinbase {
         Some(c) => {
@@ -538,32 +608,37 @@ pub async fn home_live() -> Reply {
     );
     let _ = write!(
         out,
-        "<tr><td>Scriptsig</td><td class='mono'>{}</td></tr></table></div>",
+        "<tr><td>Scriptsig</td><td class='mono'>{}</td></tr>",
         Esc(s.coinbase.as_ref().map_or("--", |c| c.scriptsig.as_str()))
     );
+    if let Some(c) = s.coinbase.as_ref().filter(|c| !c.outputs.is_empty()) {
+        coinbase_outputs(&mut out, c);
+    }
+    out.push_str("</table></div>");
     let uptime = Instant::now().as_secs();
     let _ = write!(
         out,
-        "<div class='card'><div class='card-title'>Misc</div><table class='rows'>\
+        "<div class='card' data-widget='misc'><div class='card-title'>Misc</div><table class='rows'>\
          <tr><td>Uptime</td><td>{}</td></tr><tr><td>Total Uptime</td><td>{}</td></tr>",
         date_ago(uptime, 2, false),
-        date_ago(uptime, 2, false)
+        date_ago(crate::system::total_uptime(), 2, false)
     );
-    if s.total_hashes > 0.0 {
-        let log2 = log2(s.total_hashes);
+    let total_hashes = crate::system::total_hashes(s.total_hashes);
+    if total_hashes > 0.0 {
+        let log2 = log2(total_hashes);
         let _ = write!(
             out,
-            "<tr><td>Hashes</td><td title='{:.0} total hashes'>2<sup>{log2:.6}</sup></td></tr>",
-            s.total_hashes
+            "<tr><td>Hashes</td><td title='{total_hashes:.0} total hashes'>2<sup>{log2:.6}</sup></td></tr>"
         );
     }
-    out.push_str("</table></div></div>");
+    out.push_str("</table></div>");
     hashrate_registers(&mut out, &s);
     Reply::html(out)
 }
 
-/// The Hashrate Registers card: each chip's hashrate in total and per hash domain, from its hash
-/// counters. A domain's bar spans twice its nominal rate, with a marker at the nominal rate.
+/// The Hashrate Registers card: a cell per hash domain of each chip, its hashrate from the hash
+/// counters, as AxeOS's. The browser keeps each domain's last samples and draws them over a line
+/// at the domain's nominal rate (the card's `data-at` tells a new sample from a redraw).
 fn hashrate_registers(out: &mut String, s: &Status) {
     let domains = s
         .chip_hashrates
@@ -574,37 +649,45 @@ fn hashrate_registers(out: &mut String, s: &Status) {
     if domains == 0 {
         return;
     }
-    let nominal = s.expected_hashrate_ghs / s.chip_hashrates.len() as f32 / domains as f32;
-    out.push_str(
-        "<div class='card'><div class='card-title'>Hashrate Registers</div>\
-         <table class='data'><tr><th>ASIC</th><th>Total</th>",
+    let chips = s.chip_hashrates.len();
+    let nominal = s.expected_hashrate_ghs / chips as f32 / domains as f32;
+    let _ = write!(
+        out,
+        "<div class='card' data-widget='registers'><div class='card-title'>Hashrate Registers</div>\
+         <div class='sparklines' data-at='{}' data-nominal='{nominal:.3}'>",
+        s.chip_hashrates_at_ms
     );
-    for d in 0..domains {
-        let _ = write!(out, "<th>Domain {d}</th>");
-    }
-    out.push_str("</tr>");
     for (i, chip) in s.chip_hashrates.iter().enumerate() {
-        let _ = write!(
-            out,
-            "<tr><td>{i}</td><td>{}</td>",
-            hash_suffix(chip.total.into())
-        );
-        for &domain in &chip.domains {
+        out.push_str("<div class='sparkline-row'>");
+        for (d, &domain) in chip.domains.iter().enumerate() {
             let pct = if nominal > 0.0 {
-                (domain / nominal * 50.0).clamp(0.0, 100.0)
+                domain / nominal * 100.0
             } else {
                 0.0
             };
+            let mut title = Text::<96>::new();
+            if chips > 1 {
+                let _ = write!(title, "ASIC {} • ", i + 1);
+            }
+            let _ = write!(
+                title,
+                "Domain {}&#10;{} ({pct:.0}% target)",
+                d + 1,
+                hash_suffix(domain.into())
+            );
+            if chip.error_count > 0 {
+                let _ = write!(title, "&#10;Errors: {}", chip.error_count);
+            }
             let _ = write!(
                 out,
-                "<td>{}<div class='bar'><span style='width:{pct:.0}%'></span>\
-                 <div class='marker' style='left:50%'></div></div></td>",
+                "<div class='sparkline-cell' data-asic='{i}' data-domain='{d}' data-value='{domain:.3}' title='{title}'>\
+                 <span class='sparkline-value'>{}</span><svg class='sparkline-svg' preserveAspectRatio='none'></svg></div>",
                 hash_suffix(domain.into())
             );
         }
-        out.push_str("</tr>");
+        out.push_str("</div>");
     }
-    out.push_str("</table></div>");
+    out.push_str("</div></div>");
 }
 
 fn log2(x: f64) -> f64 {
@@ -622,116 +705,6 @@ fn log2(x: f64) -> f64 {
 }
 
 /// The hashrate and temperature chart, from the statistics.
-pub async fn chart() -> Reply {
-    const W: f32 = 1000.0;
-    const H: f32 = 300.0;
-    const LEFT: f32 = 60.0;
-    const RIGHT: f32 = 50.0;
-    const TOP: f32 = 10.0;
-    const BOTTOM: f32 = 25.0;
-    let mut hashrate: heapless::Vec<(u32, f32), { stats::STATS_LIMIT }> = heapless::Vec::new();
-    let mut temps: heapless::Vec<(u32, f32), { stats::STATS_LIMIT }> = heapless::Vec::new();
-    stats::with_ring(|ring| {
-        for (t, v) in ring.series(Column::Hashrate) {
-            if let Some(v) = v {
-                let _ = hashrate.push((t, v));
-            }
-        }
-        for (t, v) in ring.series(Column::AsicTemp) {
-            if let Some(v) = v {
-                let _ = temps.push((t, v));
-            }
-        }
-    });
-    let mut out = String::with_capacity(12_000);
-    out.push_str("<div class='card-title'>Chart</div>");
-    if hashrate.len() < 2 {
-        out.push_str("<div class='muted'>Collecting data…</div>");
-        return Reply::html(out);
-    }
-    let t0 = hashrate[0].0;
-    let t1 = hashrate[hashrate.len() - 1].0.max(t0 + 1);
-    let expected = status::with(|s| s.expected_hashrate_ghs);
-    let max_h = hashrate
-        .iter()
-        .map(|p| p.1)
-        .fold(expected, f32::max)
-        .max(1.0)
-        * 1.1;
-    let max_t = temps.iter().map(|p| p.1).fold(75.0, f32::max);
-    let x = |t: u32| LEFT + (t - t0) as f32 / (t1 - t0) as f32 * (W - LEFT - RIGHT);
-    let y = |v: f32, max: f32| TOP + (1.0 - v / max) * (H - TOP - BOTTOM);
-    let _ = write!(
-        out,
-        "<svg viewBox='0 0 {W} {H}' preserveAspectRatio='none'>"
-    );
-    for i in 0..=4 {
-        let gy = TOP + i as f32 / 4.0 * (H - TOP - BOTTOM);
-        let _ = write!(
-            out,
-            "<line class='grid-line' x1='{LEFT}' x2='{}' y1='{gy:.1}' y2='{gy:.1}'/>\
-             <text class='axis-text' x='{}' y='{:.1}' text-anchor='end'>{}</text>\
-             <text class='axis-text' x='{}' y='{:.1}'>{:.0}°C</text>",
-            W - RIGHT,
-            LEFT - 6.0,
-            gy + 4.0,
-            hash_suffix(f64::from(max_h * (1.0 - i as f32 / 4.0))),
-            W - RIGHT + 6.0,
-            gy + 4.0,
-            max_t * (1.0 - i as f32 / 4.0)
-        );
-    }
-    let span_s = (t1 - t0) / 1000;
-    let _ = write!(
-        out,
-        "<text class='axis-text' x='{LEFT}' y='{}'>-{}</text><text class='axis-text' x='{}' y='{}' text-anchor='end'>now</text>",
-        H - 6.0,
-        date_ago(u64::from(span_s), 1, true),
-        W - RIGHT,
-        H - 6.0
-    );
-    // hashrate, filled, then temperature
-    out.push_str("<path class='y1-fill' d='");
-    let _ = write!(out, "M{:.1},{:.1}", x(hashrate[0].0), H - BOTTOM);
-    for (t, v) in &hashrate {
-        let _ = write!(out, "L{:.1},{:.1}", x(*t), y(*v, max_h));
-    }
-    let _ = write!(
-        out,
-        "L{:.1},{:.1}Z'/><path class='y1' d='",
-        x(hashrate[hashrate.len() - 1].0),
-        H - BOTTOM
-    );
-    for (i, (t, v)) in hashrate.iter().enumerate() {
-        let _ = write!(
-            out,
-            "{}{:.1},{:.1}",
-            if i == 0 { 'M' } else { 'L' },
-            x(*t),
-            y(*v, max_h)
-        );
-    }
-    out.push_str("'/>");
-    if temps.len() > 1 {
-        out.push_str("<path class='y2' d='");
-        for (i, (t, v)) in temps.iter().enumerate() {
-            let tx = if *t < t0 { t0 } else { *t };
-            let _ = write!(
-                out,
-                "{}{:.1},{:.1}",
-                if i == 0 { 'M' } else { 'L' },
-                x(tx),
-                y(*v, max_t)
-            );
-        }
-        out.push_str("'/>");
-    }
-    out.push_str(
-        "</svg><div class='legend'><span>Hashrate</span><span class='y2'>ASIC Temp</span></div>",
-    );
-    Reply::html(out)
-}
-
 pub async fn scoreboard() -> Reply {
     layout(Page::Scoreboard, "AxeOS Scoreboard", |out| {
         out.push_str(
@@ -797,12 +770,62 @@ pub async fn swarm() -> Reply {
              <input class='input-text' id='swarm-address' placeholder='Add Device by Address'>\
              <button class='btn' onclick='swarmAdd()'>Add</button>\
              <button class='btn btn-secondary' onclick='swarmScan(this)'>Auto Scan</button>\
-             <button class='btn btn-secondary' onclick='swarmRefresh()'>Refresh</button>\
-             <input class='input-text' id='swarm-filter' placeholder='Filter' oninput='swarmRefresh()'></div></div>\
-             <div class='card' style='overflow-x:auto'><table class='data'><tr><th>Device</th><th>Hashrate</th><th>Shares</th>\
-             <th>Best Diff</th><th>Uptime</th><th>Power</th><th>Temp</th><th>Pool Diff</th><th>ASIC</th><th></th></tr>\
-             <tbody id='swarm-rows'></tbody></table></div></div>",
+             <button class='btn btn-secondary' id='swarm-refresh' onclick='swarmRefresh()'>Refresh</button>\
+             <input type='range' id='swarm-refresh-slider' min='5' max='30' value='30' oninput='swarmSetRefresh(this)' title='Refresh Interval'>\
+             <span id='swarm-refresh-time' class='muted'>30 s</span>\
+             <input class='input-text' id='swarm-filter' placeholder='Filter' oninput='swarmRender()'>\
+             <span class='view-toggle'><button class='btn btn-secondary' id='swarm-view-list' onclick='swarmView(false)' title='List View'>☰</button>\
+             <button class='btn btn-secondary' id='swarm-view-grid' onclick='swarmView(true)' title='Grid View'>▦</button></span></div></div>\
+             <div id='swarm-grid' class='swarm-grid hidden'></div>\
+             <div class='card' id='swarm-list' style='overflow-x:auto'><table class='data'><tr>\
+             <th class='sortable' data-sort='hostname' onclick='swarmSortBy(this)'>Device</th>\
+             <th class='sortable' data-sort='hashRate' onclick='swarmSortBy(this)'>Hashrate</th>\
+             <th class='sortable' data-sort='sharesAccepted' onclick='swarmSortBy(this)'>Shares</th>\
+             <th class='sortable' data-sort='bestDiff' onclick='swarmSortBy(this)'>Best Diff</th>\
+             <th class='sortable' data-sort='uptimeSeconds' onclick='swarmSortBy(this)'>Uptime</th>\
+             <th class='sortable' data-sort='power' onclick='swarmSortBy(this)'>Power</th>\
+             <th class='sortable' data-sort='temp' onclick='swarmSortBy(this)'>Temp</th>\
+             <th class='sortable' data-sort='poolDifficulty' onclick='swarmSortBy(this)'>Pool Diff</th>\
+             <th class='sortable' data-sort='ASICModel' onclick='swarmSortBy(this)'>ASIC</th><th></th></tr>\
+             <tbody id='swarm-rows'></tbody></table></div></div>\
+             <div id='swarm-edit' class='modal hidden'><div class='card'><h3 id='swarm-edit-title'>Edit</h3>\
+             <form id='swarm-edit-form' onsubmit='swarmEditSave(event)'>\
+             <div class='field'><label class='label' for='se-frequency'>Frequency (MHz)</label>\
+             <input class='input-text' type='number' step='any' id='se-frequency' name='frequency' list='se-frequencies'><datalist id='se-frequencies'></datalist></div>\
+             <div class='field'><label class='label' for='se-voltage'>Core Voltage (mV)</label>\
+             <input class='input-text' type='number' id='se-voltage' name='coreVoltage' list='se-voltages'><datalist id='se-voltages'></datalist></div>\
+             <label class='checkbox'><input type='checkbox' id='se-autofan' name='autofanspeed'>Automatic Fan Control</label>\
+             <div class='field'><label class='label' for='se-temptarget'>Target Temperature (°C)</label>\
+             <input class='input-text' type='number' id='se-temptarget' name='temptarget' min='35' max='66'></div>\
+             <div class='field'><label class='label' for='se-minfan'>Minimum Fan Speed (%)</label>\
+             <input class='input-text' type='number' id='se-minfan' name='minFanSpeed' min='0' max='100'></div>\
+             <div class='field'><label class='label' for='se-fanspeed'>Manual Fan Speed (%)</label>\
+             <input class='input-text' type='number' id='se-fanspeed' name='manualFanSpeed' min='0' max='100'></div>\
+             <div class='field'><label class='label' for='se-display'>Display</label><select id='se-display'>",
             Esc(ip.as_deref().unwrap_or(""))
+        );
+        for d in DISPLAYS {
+            let _ = write!(out, "<option>{}</option>", Esc(d));
+        }
+        out.push_str(
+            "</select></div><div class='field'><label class='label' for='se-rotation'>Rotation</label><select id='se-rotation'>",
+        );
+        for r in [0u16, 90, 180, 270] {
+            let _ = write!(out, "<option value='{r}'>{r}°</option>");
+        }
+        out.push_str(
+            "</select></div><div class='field'><label class='label' for='se-timeout'>Sleep</label><select id='se-timeout'>",
+        );
+        display_timeout_options(out, i32::MIN);
+        out.push_str(
+            "</select></div><label class='checkbox'><input type='checkbox' id='se-invert'>Invert Display Colors</label>\
+             <div class='field'><label class='label' for='se-stats'>Data Logging</label><select id='se-stats'>",
+        );
+        stats_frequency_options(out, u16::MAX);
+        out.push_str(
+            "</select></div><label class='checkbox hidden' id='se-overheat-row'><input type='checkbox' id='se-overheat'>Overheat Mode</label>\
+             <div class='buttons'><button class='btn' type='submit'>Save</button>\
+             <button class='btn btn-secondary' type='button' onclick='swarmEditClose()'>Cancel</button></div></form></div></div>",
         );
     })
 }
@@ -878,14 +901,15 @@ pub async fn system_live() -> Reply {
         env!("BOARD_VERSION"),
         asic_type,
         date_ago(uptime, 7, false),
-        date_ago(uptime, 7, false)
+        date_ago(crate::system::total_uptime(), 7, false)
     );
-    if s.total_hashes > 0.0 {
+    let total_hashes = crate::system::total_hashes(s.total_hashes);
+    if total_hashes > 0.0 {
         let _ = write!(
             out,
             "<tr><td>Total Log2 Work</td><td>{:.6}</td></tr><tr><td>Total Hashes</td><td>{:.0}</td></tr>",
-            log2(s.total_hashes),
-            s.total_hashes
+            log2(total_hashes),
+            total_hashes
         );
     }
     let ip = super::station_ip();
@@ -902,20 +926,24 @@ pub async fn system_live() -> Reply {
     };
     let _ = write!(
         out,
-        "<tr class='gap'><td>Reset Reason</td><td>unknown</td></tr>\
-         <tr><td>Wi-Fi SSID</td><td>{}</td></tr>\
+        "<tr class='gap'><td>Reset Reason</td><td>{}</td></tr>\
+         <tr><td>Wi-Fi SSID</td><td><span sensitive-data>{}</span></td></tr>\
          <tr><td>Wi-Fi Status</td><td>{}</td></tr>\
          <tr><td>Wi-Fi RSSI</td><td>{} dBm <span class='{colour}'>{signal}</span></td></tr>\
          <tr><td>Wi-Fi IPv4</td><td>{}</td></tr>\
-         <tr class='gap'><td>MAC Address</td><td>{}</td></tr>\
+         <tr><td>Wi-Fi IPv6</td><td><span sensitive-data>{}</span></td></tr>\
+         <tr class='gap'><td>MAC Address</td><td><span sensitive-data>{}</span></td></tr>\
          <tr><td>Free Heap Memory</td><td>{:.1} kB</td></tr>\
          <tr class='gap'><td>• Internal</td><td>{:.1} kB</td></tr>\
          <tr><td>Firmware Version</td><td>{}</td></tr>\
          <tr><td>Running Partition</td><td>{}</td></tr></table>",
+        crate::system::reset_reason(),
         Esc(&set.ssid),
         Esc(&s.wifi_status),
         rssi.unwrap_or(0),
         ip_text,
+        ip.map(|_| super::station_ipv6())
+            .map_or(String::new(), |a| alloc::format!("{a}")),
         super::mac_address(),
         stats::free_heap() as f32 / 1000.0,
         stats::free_heap() as f32 / 1000.0,
@@ -926,6 +954,68 @@ pub async fn system_live() -> Reply {
             .map_or("factory", |p| p.label.as_str())
     );
     Reply::html(out)
+}
+
+/// The value and outputs of the coinbase: the miner's first, starred.
+fn coinbase_outputs(out: &mut String, c: &miner_core::coinbase::CoinbaseInfo) {
+    let btc = |sats: u64| sats as f64 / 100_000_000.0;
+    let _ = write!(
+        out,
+        "<tr><td title='Total value of the transaction outputs'>Value</td><td>{:.8} BTC</td></tr><tr><td>Outputs</td><td>",
+        btc(c.total_value)
+    );
+    let user = c.outputs.iter().filter(|o| o.is_user);
+    let others = c.outputs.iter().filter(|o| !o.is_user);
+    for output in user.chain(others) {
+        if output.value == 0 {
+            let _ = write!(
+                out,
+                "<div class='output'><span class='mono small'>{}</span></div>",
+                Esc(&output.address)
+            );
+            continue;
+        }
+        out.push_str("<div class='output'>");
+        if output.is_user {
+            let _ = write!(
+                out,
+                "<span title='Your payout address'><b sensitive-data>{}</b> ★</span>",
+                Esc(&short_address(&output.address))
+            );
+        } else {
+            let _ = write!(
+                out,
+                "<span title='{0}'>{1}</span>",
+                Esc(&output.address),
+                Esc(&short_address(&output.address))
+            );
+        }
+        let _ = write!(out, "<span>{:.8} BTC</span></div>", btc(output.value));
+    }
+    if c.others_count > 0 {
+        let _ = write!(
+            out,
+            "<div class='output muted'><span title='Further payout outputs, not listed individually'>+ {} other recipient{}</span><span>{:.8} BTC</span></div>",
+            c.others_count,
+            if c.others_count == 1 { "" } else { "s" },
+            btc(c.others_value)
+        );
+    }
+    out.push_str("</td></tr>");
+}
+
+/// An address cut to its first 10 and last 8 characters.
+fn short_address(address: &str) -> Text<32> {
+    let mut text = Text::new();
+    let count = address.chars().count();
+    if count <= 22 {
+        let _ = text.push_str(address);
+    } else {
+        let head: Text<16> = address.chars().take(10).collect();
+        let tail: Text<16> = address.chars().skip(count - 8).collect();
+        let _ = write!(text, "{head}…{tail}");
+    }
+    text
 }
 
 pub async fn system_identify() -> Reply {
@@ -959,6 +1049,49 @@ async fn save(
         Err(()) => Reply::html(String::new())
             .with_status(StatusCode::BAD_REQUEST)
             .toast("error", "Invalid settings"),
+    }
+}
+
+/// The display sleep choices (minutes; 0 always off, -1 always on), as `<option>`s.
+fn display_timeout_options(out: &mut String, current: i32) {
+    for m in [0i32, 1, 2, 5, 15, 30, 60, 120, 240, 480, -1] {
+        let label: Text<32> = match m {
+            0 => "Always Off".try_into().unwrap_or_default(),
+            -1 => "Always On".try_into().unwrap_or_default(),
+            m => {
+                let mut t = Text::new();
+                let _ = write!(t, "Timeout: {}", date_ago(m as u64 * 60, 1, false));
+                t
+            }
+        };
+        let _ = write!(
+            out,
+            "<option value='{m}'{}>{label}</option>",
+            selected(current == m)
+        );
+    }
+}
+
+/// The statistics sampling choices (seconds; 0 disabled), as `<option>`s.
+fn stats_frequency_options(out: &mut String, current: u16) {
+    for f in [0u16, 1, 2, 5, 10, 30, 60, 120, 360, 840, 1680, 3600] {
+        let label: Text<64> = if f == 0 {
+            "Disabled".try_into().unwrap_or_default()
+        } else {
+            let mut t = Text::new();
+            let _ = write!(
+                t,
+                "Every {} for {}",
+                date_ago(u64::from(f), 1, false),
+                date_ago(u64::from(f) * stats::STATS_LIMIT as u64, 1, false)
+            );
+            t
+        };
+        let _ = write!(
+            out,
+            "<option value='{f}'{}>{label}</option>",
+            selected(current == f)
+        );
     }
 }
 
@@ -1183,47 +1316,14 @@ pub async fn settings_page() -> Reply {
         out.push_str(
             "</select></div><div class='field'><label>Sleep</label><select name='displayTimeout'>",
         );
-        for m in [0i32, 1, 2, 5, 15, 30, 60, 120, 240, 480, -1] {
-            let label: Text<32> = match m {
-                0 => "Always Off".try_into().unwrap_or_default(),
-                -1 => "Always On".try_into().unwrap_or_default(),
-                m => {
-                    let mut t = Text::new();
-                    let _ = write!(t, "Timeout: {}", date_ago(m as u64 * 60, 1, false));
-                    t
-                }
-            };
-            let _ = write!(
-                out,
-                "<option value='{m}'{}>{label}</option>",
-                selected(set.display_timeout == m)
-            );
-        }
+        display_timeout_options(out, set.display_timeout);
         let _ = write!(
             out,
             "</select></div><label class='checkbox'><input type='checkbox' name='invertscreen' value='true'{}>Invert Display Colors</label>\
              <h3>Statistics</h3><div class='field'><label>Data Logging</label><select name='statsFrequency'>",
             checked(set.invert_screen)
         );
-        for f in [0u16, 1, 2, 5, 10, 30, 60, 120, 360, 840, 1680, 3600] {
-            let label: Text<64> = if f == 0 {
-                "Disabled".try_into().unwrap_or_default()
-            } else {
-                let mut t = Text::new();
-                let _ = write!(
-                    t,
-                    "Every {} for {}",
-                    date_ago(u64::from(f), 1, false),
-                    date_ago(u64::from(f) * stats::STATS_LIMIT as u64, 1, false)
-                );
-                t
-            };
-            let _ = write!(
-                out,
-                "<option value='{f}'{}>{label}</option>",
-                selected(set.stats_frequency == f)
-            );
-        }
+        stats_frequency_options(out, set.stats_frequency);
         out.push_str(
             "</select></div></div></div><div class='buttons'><button class='btn' type='submit'>Save</button>\
              <button class='btn btn-secondary' type='button' hx-post='/api/system/restart' hx-swap='none' \
@@ -1313,7 +1413,7 @@ pub async fn pool() -> Reply {
             out.push_str("<div class='message warn'>Warning: You are using the default factory Bitcoin address. Please change the User field to your own Bitcoin address to receive mining rewards.</div>");
         }
         out.push_str(
-            "<div class='card'><h2>Active Pool Selection</h2><form hx-post='/pool' hx-swap='none'><div class='grid grid-2'>",
+            "<div class='card'><h2>Active Pool Selection</h2><form id='pool-selection' hx-post='/pool' hx-swap='none'><div class='grid grid-2'>",
         );
         for (label, name, current) in [
             ("Primary Pool", "primaryPoolIndex", set.primary_pool_index),
@@ -1400,48 +1500,95 @@ pub async fn pool() -> Reply {
                 }
                 None => out.push_str("<span class='muted'>(not configured) — Add Pool</span>"),
             }
-            out.push_str("</summary>");
-            let (url, port, user, diff, xn) = p.as_ref().map_or(("", 3333, "", 0, false), |p| {
-                (
-                    p.host(),
-                    p.effective_port(),
-                    p.user.as_str(),
-                    p.suggested_difficulty,
-                    p.extranonce_subscribe,
-                )
-            });
-            let (sv2, standard, key, require_auth) =
-                p.as_ref().map_or((false, false, "", false), |p| {
-                    (
-                        p.is_sv2(),
-                        p.sv2_channel_type == "standard",
-                        p.sv2_authority_key.as_str(),
-                        p.sv2_require_auth,
-                    )
-                });
-            let datum = p.as_ref().is_some_and(|p| p.is_datum());
-            let (datum_key, node_url, node_port, node_user, node_password, datum_tag) =
-                p.as_ref().map_or(("", "", 0, "", false, ""), |p| {
-                    (
-                        p.datum_pool_key.as_str(),
-                        p.datum_node_url.as_str(),
-                        p.datum_node_port,
-                        p.datum_node_user.as_str(),
-                        !p.datum_node_password.is_empty(),
-                        p.datum_coinbase_tag.as_str(),
-                    )
-                });
             let _ = write!(
                 out,
-                "<form hx-post='/pool/{i}' hx-swap='none'><div class='grid grid-2'>\
+                "</summary><div class='pool-form' hx-get='/fragment/pool/{i}' hx-trigger='toggle once from:closest details' \
+                 hx-swap='innerHTML'><span class='muted'>Loading…</span></div></details>"
+            );
+        }
+        // AxeOS saves the whole page at once
+        out.push_str(
+            "<div class='buttons'><button class='btn' type='button' onclick='savePools()'>Save All</button></div></div>",
+        );
+    })
+}
+
+/// `GET /fragment/pool/{i}`: the form of pool slot `i`, loaded when its entry is opened.
+pub async fn pool_form(i: usize) -> Reply {
+    let (json, primary, fallback) = settings::with(|s| {
+        (
+            s.pools.get(i).cloned().unwrap_or_default(),
+            usize::from(s.primary_pool_index) == i,
+            usize::from(s.secondary_pool_index) == i,
+        )
+    });
+    let p = PoolConfig::parse(&json);
+    let mut out = String::with_capacity(4096);
+    {
+        let out = &mut out;
+        let (url, port, user, diff, xn) = p.as_ref().map_or(("", 3333, "", 0, false), |p| {
+            (
+                p.host(),
+                p.effective_port(),
+                p.user.as_str(),
+                p.suggested_difficulty,
+                p.extranonce_subscribe,
+            )
+        });
+        let (sv2, standard, key, require_auth) =
+            p.as_ref().map_or((false, false, "", false), |p| {
+                (
+                    p.is_sv2(),
+                    p.sv2_channel_type == "standard",
+                    p.sv2_authority_key.as_str(),
+                    p.sv2_require_auth,
+                )
+            });
+        let datum = p.as_ref().is_some_and(|p| p.is_datum());
+        let (datum_key, node_url, node_port, node_user, node_password, datum_tag) =
+            p.as_ref().map_or(("", "", 0, "", false, ""), |p| {
+                (
+                    p.datum_pool_key.as_str(),
+                    p.datum_node_url.as_str(),
+                    p.datum_node_port,
+                    p.datum_node_user.as_str(),
+                    !p.datum_node_password.is_empty(),
+                    p.datum_coinbase_tag.as_str(),
+                )
+            });
+        let mut tls = String::new();
+        if cfg!(feature = "tls") {
+            let mode = p.as_ref().map_or(0, |p| p.tls);
+            tls.push_str("<div class='field'><label>Connection Security</label>");
+            for (value, label) in [
+                (0, "No TLS"),
+                (1, "TLS (System certificate)"),
+                (2, "TLS (Custom CA certificate)"),
+            ] {
+                let _ = write!(
+                        tls,
+                        "<label class='radio'><input type='radio' name='stratumTLS' value='{value}'{}>{label}</label>",
+                        checked(mode == value)
+                    );
+            }
+            let _ = write!(
+                    tls,
+                    "</div><div class='field'><label>CA Certificate (Custom CA certificate)</label>\
+                     <textarea class='input-text mono' name='stratumCert' rows='4' placeholder='-----BEGIN CERTIFICATE-----'>{}</textarea></div>",
+                    Esc(&crate::pool::stored_certificate(i))
+                );
+        }
+        let _ = write!(
+                out,
+                "<form data-pool='{i}' onsubmit='savePool(event)'><div class='grid grid-2'>\
                  <div class='field'><label>Protocol</label><select name='stratumProtocol'>\
                  <option value='SV1'{}>Stratum V1</option><option value='SV2'{}>Stratum V2</option><option value='DATUM'{}>DATUM</option></select></div>\
                  <div class='field'><label>Stratum Host</label><input class='input-text' name='stratumURL' required value='{}'></div>\
                  <div class='field'><label>Stratum Port</label><input class='input-text' type='number' name='stratumPort' min='1' max='65535' required value='{port}'></div>\
-                 <div class='field'><label>User</label><input class='input-text' name='stratumUser' required value='{}'></div>\
+                 <div class='field'><label>User</label><input class='input-text' name='stratumUser' required sensitive-data value='{}'></div>\
                  <div class='field'><label>Password</label><input class='input-text' type='password' name='stratumPassword' value='{}'></div>\
                  <div class='field'><label>Suggested Difficulty</label><input class='input-text' type='number' name='stratumSuggestedDifficulty' min='0' value='{diff}'></div>\
-                 </div><label class='checkbox'><input type='checkbox' name='stratumExtranonceSubscribe' value='true'{}>Enable Extranonce Subscribe</label>\
+                 </div><label class='checkbox'><input type='checkbox' name='stratumExtranonceSubscribe' value='true'{}>Enable Extranonce Subscribe</label>{tls}\
                  <h4>Stratum V2</h4><div class='grid grid-2'>\
                  <div class='field'><label>Channel Type</label><select name='stratumV2ChannelType'>\
                  <option value='extended'{}>Extended</option><option value='standard'{}>Standard</option></select></div>\
@@ -1476,21 +1623,20 @@ pub async fn pool() -> Reply {
                 Esc(node_user),
                 if node_password { HIDDEN_PASSWORD } else { "" },
             );
-            if p.is_some() {
-                let _ = write!(
+        if p.is_some() {
+            let _ = write!(
                     out,
                     "<button class='btn btn-secondary' type='button' title='Delete Pool'{} hx-post='/pool/{i}/delete' \
                      hx-swap='none' hx-confirm='Delete Pool {}?'>",
                     if primary || fallback { " disabled" } else { "" },
                     i + 1
                 );
-                svg(out, icon::TRASH);
-                out.push_str("Delete</button>");
-            }
-            out.push_str("</div></form></details>");
+            svg(out, icon::TRASH);
+            out.push_str("Delete</button>");
         }
-        out.push_str("</div>");
-    })
+        out.push_str("</div></form>");
+    }
+    Reply::html(out)
 }
 
 #[derive(Deserialize)]
@@ -1538,100 +1684,6 @@ pub async fn use_fallback(Form(f): Form<FallbackForm>) -> Reply {
     .await
 }
 
-#[derive(Deserialize)]
-pub struct PoolForm {
-    #[serde(rename = "stratumURL")]
-    url: Text<255>,
-    #[serde(rename = "stratumPort")]
-    port: u16,
-    #[serde(rename = "stratumUser")]
-    user: Text<255>,
-    #[serde(rename = "stratumPassword")]
-    password: Option<Text<255>>,
-    #[serde(rename = "stratumSuggestedDifficulty")]
-    difficulty: Option<u64>,
-    #[serde(rename = "stratumExtranonceSubscribe")]
-    extranonce: Option<bool>,
-    #[serde(rename = "stratumProtocol")]
-    protocol: Option<Text<5>>,
-    #[serde(rename = "stratumV2ChannelType")]
-    channel: Option<Text<16>>,
-    #[serde(rename = "stratumV2AuthorityPubkey")]
-    pubkey: Option<Text<128>>,
-    #[serde(rename = "stratumV2RequireAuth")]
-    require_auth: Option<bool>,
-    #[serde(rename = "datumPoolPubkey")]
-    datum_key: Option<Text<128>>,
-    #[serde(rename = "datumNodeURL")]
-    node_url: Option<Text<64>>,
-    #[serde(rename = "datumNodePort")]
-    node_port: Option<Text<5>>,
-    #[serde(rename = "datumNodeUser")]
-    node_user: Option<Text<64>>,
-    #[serde(rename = "datumNodePassword")]
-    node_password: Option<Text<64>>,
-    #[serde(rename = "datumCoinbaseTag")]
-    datum_tag: Option<Text<64>>,
-}
-
-pub async fn save_pool(index: usize, Form(f): Form<PoolForm>) -> Reply {
-    // a host typed with its scheme or port
-    let (host, url_port) = host_and_port(&f.url);
-    let port = url_port.unwrap_or(f.port);
-    let mut pools = String::new();
-    {
-        let mut j = JsonWriter::new(&mut pools);
-        j.begin_array()
-            .begin_object()
-            .field_num("id", index)
-            .field_str("stratumURL", host)
-            .field_num("stratumPort", port)
-            .field_str("stratumUser", &f.user)
-            .field_str("stratumPassword", f.password.as_deref().unwrap_or("x"))
-            .field_num("stratumSuggestedDifficulty", f.difficulty.unwrap_or(0))
-            .field_bool("stratumExtranonceSubscribe", f.extranonce.unwrap_or(false))
-            .field_str("stratumProtocol", f.protocol.as_deref().unwrap_or("SV1"))
-            .field_str(
-                "stratumV2ChannelType",
-                f.channel.as_deref().unwrap_or("extended"),
-            )
-            .field_str(
-                "stratumV2AuthorityPubkey",
-                f.pubkey.as_deref().unwrap_or("").trim(),
-            )
-            .field_bool("stratumV2RequireAuth", f.require_auth.unwrap_or(false))
-            .field_str(
-                "datumPoolPubkey",
-                f.datum_key.as_deref().unwrap_or("").trim(),
-            )
-            .field_str("datumNodeURL", f.node_url.as_deref().unwrap_or("").trim())
-            .field_num(
-                "datumNodePort",
-                f.node_port
-                    .as_deref()
-                    .and_then(|p| p.trim().parse::<u16>().ok())
-                    .unwrap_or(0),
-            )
-            .field_str("datumNodeUser", f.node_user.as_deref().unwrap_or(""))
-            .field_str(
-                "datumNodePassword",
-                f.node_password.as_deref().unwrap_or(""),
-            )
-            .field_str("datumCoinbaseTag", f.datum_tag.as_deref().unwrap_or(""))
-            .end_object()
-            .end_array();
-        let _ = j.finish();
-    }
-    save(
-        |j| {
-            j.key("pools").raw(&pools);
-        },
-        "Saved pool settings",
-        false,
-    )
-    .await
-}
-
 pub async fn delete_pool(index: usize) -> Reply {
     match api::clear_pool(index).await {
         Ok(()) => Reply::html(String::new())
@@ -1644,27 +1696,57 @@ pub async fn delete_pool(index: usize) -> Reply {
 }
 
 /// Accent colours of the theme page: name and value.
-const SWATCHES: [(&str, &str); 20] = [
+const SWATCHES: [(&str, &str); 50] = [
     ("Bright Red", "#F80421"),
-    ("Orange", "#F97316"),
-    ("Amber", "#F59E0B"),
-    ("Yellow", "#EAB308"),
-    ("Lime", "#84CC16"),
-    ("Green", "#22C55E"),
-    ("Emerald", "#10B981"),
-    ("Teal", "#14B8A6"),
-    ("Cyan", "#06B6D4"),
-    ("Sky", "#0EA5E9"),
-    ("Blue", "#3B82F6"),
-    ("Indigo", "#6366F1"),
-    ("Violet", "#8B5CF6"),
-    ("Purple", "#A855F7"),
-    ("Fuchsia", "#D946EF"),
-    ("Pink", "#EC4899"),
-    ("Rose", "#F43F5E"),
+    ("Coral Red", "#FF5252"),
+    ("Tomato Red", "#FF6347"),
+    ("Burnt Orange", "#E64A19"),
+    ("Vivid Orange", "#FF7A00"),
     ("Bitcoin Orange", "#F7931A"),
-    ("Slate", "#64748B"),
-    ("Stone", "#78716C"),
+    ("Golden Amber", "#FFB300"),
+    ("Metallic Gold", "#E6B800"),
+    ("Lemon Yellow", "#FFDD00"),
+    ("Chartreuse", "#C0D000"),
+    ("Emerald Green", "#4CAF50"),
+    ("Lime Green", "#8BC34A"),
+    ("Mint Green", "#4DB6AC"),
+    ("Spring Green", "#66FF99"),
+    ("Olive", "#808000"),
+    ("Forest Teal", "#00796B"),
+    ("Bright Cyan", "#00BCD4"),
+    ("Turquoise", "#40E0D0"),
+    ("Aqua", "#00FFFF"),
+    ("Dodger Blue", "#2196F3"),
+    ("Light Blue", "#81D4FA"),
+    ("Deep Blue", "#1976D2"),
+    ("Royal Blue", "#2A5CDB"),
+    ("Indigo", "#3F51B5"),
+    ("Navy Blue", "#1A3C7E"),
+    ("Steel Blue", "#4682B4"),
+    ("Heliotrope", "#B340FA"),
+    ("Hot Pink", "#E91E63"),
+    ("Rose Pink", "#FF4081"),
+    ("Magenta Purple", "#9C27B0"),
+    ("Deep Violet", "#512DA8"),
+    ("Lavender", "#9575CD"),
+    ("Plum", "#9B2A6E"),
+    ("Earth Brown", "#795548"),
+    ("Warm Taupe", "#8D6E63"),
+    ("Chocolate", "#5D4037"),
+    ("Slate Grey", "#607D8B"),
+    ("Blue Grey", "#455A64"),
+    ("Cool Grey", "#78909C"),
+    ("Peach", "#FFAB91"),
+    ("Apricot", "#FFD8B1"),
+    ("Sand", "#E0C9A8"),
+    ("Terracotta", "#E07A5F"),
+    ("Rust", "#B74C2E"),
+    ("Crimson", "#B71C1C"),
+    ("Berry", "#8E24AA"),
+    ("Periwinkle", "#8C9EFF"),
+    ("Electric Purple", "#BB86FC"),
+    ("Neon Green", "#39FF14"),
+    ("Acid Lime", "#CCFF00"),
 ];
 
 pub async fn design() -> Reply {
@@ -1718,18 +1800,45 @@ pub async fn save_design(Form(f): Form<ThemeForm>) -> Reply {
     Reply::html(String::new()).header("HX-Refresh", format_args!("true"))
 }
 
+/// The GitHub repository whose releases the Update page looks up.
+const RELEASES_REPO: &str = "bitaxeorg/esp-miner-rs";
+
 pub async fn update() -> Reply {
     let partitions = ota::partitions().await;
     layout(Page::Update, "AxeOS Update", |out| {
         let _ = write!(
             out,
-            "<div class='card'><h2>Update</h2><p>Current Version: {}</p></div>\
+            "<div class='card'><h2>Update</h2><p>Current Version: {}</p>\
+             <div id='github' data-repo='{RELEASES_REPO}' data-asset='esp-miner-rs-bitaxe-{}.bin'>\
+             <h3>Latest Release: <button class='btn btn-small' onclick='githubAccess(checkRelease)'>Check</button></h3>\
+             <div id='release'></div>\
+             <h3>Firmware Integrity: <button id='verify-button' class='btn btn-small' onclick='githubAccess(verifyFirmware)'>Verify</button></h3>\
+             <p class='help'>Compares the SHA-256 of the running firmware with the official esp-miner-rs-bitaxe-{1}.bin of the same release.</p>\
+             <div id='verify'></div></div></div>\
+             <div id='github-modal' class='modal hidden'><div class='card'><h3>Privacy Warning</h3>\
+             <p>Please note, this will connect to <strong>github.com</strong> to look up official releases.</p>\
+             <label class='checkbox'><input type='checkbox' id='github-ignore'>Don't show again</label>\
+             <div class='buttons'><button class='btn' onclick='githubContinue()'>Continue</button>\
+             <button class='btn btn-secondary' onclick='githubCancel()'>Cancel</button></div></div></div>\
              <div class='card'><h3>Update Firmware</h3>\
-             <label class='btn'>Browse<input type='file' accept='.bin' class='hidden' onchange='uploadFirmware(this)'></label>\
+             <label class='btn'>Browse<input type='file' accept='.bin' class='hidden' onchange='uploadFirmware(this, false)'></label>\
              <span class='muted'> (esp-miner-rs firmware image, .bin)</span></div>\
+             <div class='card'><h3>Custom Frontend</h3>\
+             <label class='checkbox'><input type='checkbox' onchange='setCustomWww(this.checked)'{}>Enable custom web UI</label>\
+             <p class='help'>The pages come from the files of the www partition (a SPIFFS image, www.bin) instead of the firmware; \
+             the API stays, and /recovery stays the firmware's. A firmware update turns it off.{}</p>\
+             <label class='btn'>Browse<input type='file' accept='.bin' class='hidden' onchange='uploadFirmware(this, true)'></label>\
+             <span class='muted'> (www.bin)</span></div>\
              <div class='card'><h3>Installed Firmware</h3><table class='data'><tr><th>Partition</th><th>Version</th>\
              <th>Build time</th><th>Space</th><th>Actions</th></tr>",
-            api::VERSION
+            api::VERSION,
+            env!("BOARD_VERSION"),
+            checked(settings::with(|s| s.use_custom_www)),
+            if super::www::has_files() {
+                ""
+            } else {
+                " The www partition holds no web interface yet."
+            },
         );
         for p in &partitions {
             let _ = write!(out, "<tr><td>{}", Esc(&p.label));

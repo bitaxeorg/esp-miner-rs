@@ -1,5 +1,5 @@
-//! Status screens on the ST7789 colour LCD (320 × 170, RGB565) on the 8-bit i80 bus of the LCD_CAM
-//! peripheral.
+//! Status screens on the ST7789 colour LCD (320 × 170, or 170 × 320 turned 90° or 270°, RGB565)
+//! on the 8-bit i80 bus of the LCD_CAM peripheral.
 //!
 //! There is no frame buffer: the screen is drawn in bands of [`ROW_HEIGHT`] rows, each into the
 //! DMA buffer, then sent to its rows of the panel with one transfer.
@@ -33,14 +33,18 @@ use super::{
 };
 use crate::board;
 
-const WIDTH: usize = 320;
-/// Rows of the panel, centred in the 240 rows of the controller memory.
-const HEIGHT: usize = 170;
-const ROW_OFFSET: usize = 35;
+/// The panel's long and short sides; the short one is centred in the 240 of the controller
+/// memory.
+const LONG: usize = 320;
+const SHORT: usize = 170;
+const SHORT_OFFSET: usize = 35;
+/// The statistics screen's background, landscape.
+const BACKGROUND_WIDTH: usize = 320;
+const BACKGROUND_HEIGHT: usize = 170;
 /// Rows drawn and sent at once.
 const ROW_HEIGHT: usize = 10;
 /// Bytes of a band of rows: the size of the DMA buffer.
-pub const ROW_BYTES: usize = WIDTH * ROW_HEIGHT * 2;
+pub const ROW_BYTES: usize = LONG * ROW_HEIGHT * 2;
 /// Space around the column screens, and between their lines.
 const PADDING: i32 = 8;
 const LINE_PAD: i32 = 1;
@@ -179,6 +183,11 @@ pub struct Lcd {
     /// RD (held high: the panel is only written) and the panel power, kept on.
     _read: Output<'static>,
     _power: Output<'static>,
+    /// The screen as turned, and where it sits in the controller memory.
+    width: usize,
+    height: usize,
+    column_offset: usize,
+    row_offset: usize,
 }
 
 impl Lcd {
@@ -198,6 +207,10 @@ impl Lcd {
             backlight,
             _read: read,
             _power: power,
+            width: LONG,
+            height: SHORT,
+            column_offset: 0,
+            row_offset: SHORT_OFFSET,
         }
     }
 
@@ -218,9 +231,23 @@ impl Lcd {
         self.command(if invert { INVOFF } else { INVON }, &[])
             .await?;
         let flipped = board::ST7789_FLIP ^ (rotation == 180 || rotation == 270);
-        let mirror = if flipped { MADCTL_MX } else { MADCTL_MY };
-        self.command(MADCTL, &[MADCTL_MV | mirror]).await?;
-        for y in (0..HEIGHT).step_by(ROW_HEIGHT) {
+        let madctl = if rotation == 90 || rotation == 270 {
+            // portrait, its columns the short side: 90° turns the image a quarter turn
+            // counter-clockwise
+            (self.width, self.height) = (SHORT, LONG);
+            (self.column_offset, self.row_offset) = (SHORT_OFFSET, 0);
+            if flipped {
+                0
+            } else {
+                MADCTL_MX | MADCTL_MY
+            }
+        } else if flipped {
+            MADCTL_MV | MADCTL_MX
+        } else {
+            MADCTL_MV | MADCTL_MY
+        };
+        self.command(MADCTL, &[madctl]).await?;
+        for y in (0..self.height).step_by(ROW_HEIGHT) {
             self.draw_band(y, |band| band.fill(0)).await?;
         }
         self.command(DISPON, &[]).await?;
@@ -242,16 +269,17 @@ impl Lcd {
         y: usize,
         render: impl FnOnce(&mut [u8]),
     ) -> Result<(), DmaError> {
-        let [x0_hi, x0_lo] = 0u16.to_be_bytes();
-        let [x1_hi, x1_lo] = (WIDTH as u16 - 1).to_be_bytes();
+        let [x0_hi, x0_lo] = (self.column_offset as u16).to_be_bytes();
+        let [x1_hi, x1_lo] = ((self.column_offset + self.width - 1) as u16).to_be_bytes();
         self.command(CASET, &[x0_hi, x0_lo, x1_hi, x1_lo]).await?;
-        let [y0_hi, y0_lo] = ((ROW_OFFSET + y) as u16).to_be_bytes();
-        let [y1_hi, y1_lo] = ((ROW_OFFSET + y + ROW_HEIGHT - 1) as u16).to_be_bytes();
+        let [y0_hi, y0_lo] = ((self.row_offset + y) as u16).to_be_bytes();
+        let [y1_hi, y1_lo] = ((self.row_offset + y + ROW_HEIGHT - 1) as u16).to_be_bytes();
         self.command(RASET, &[y0_hi, y0_lo, y1_hi, y1_lo]).await?;
 
+        let bytes = self.width * ROW_HEIGHT * 2;
         let (i8080, mut buf) = self.bus.take().expect("LCD bus in use");
-        buf.set_length(ROW_BYTES);
-        render(&mut buf.as_mut_slice()[..ROW_BYTES]);
+        buf.set_length(bytes);
+        render(&mut buf.as_mut_slice()[..bytes]);
         self.transfer(i8080, buf, RAMWR).await
     }
 
@@ -276,7 +304,8 @@ impl Lcd {
     }
 
     /// The texts of `view`, and whether they sit on the background.
-    fn items(view: &View<'_>) -> (Vec<Item, 16>, bool) {
+    fn items(&self, view: &View<'_>) -> (Vec<Item, 16>, bool) {
+        let (screen_width, screen_height) = (self.width as i32, self.height as i32);
         let mut items = Vec::new();
         if view.identify {
             // the identify image alone, drawn by `draw`
@@ -328,7 +357,7 @@ impl Lcd {
                 let _ = items.push(item);
             }
         } else {
-            let mut width = WIDTH as i32 - 2 * PADDING;
+            let mut width = screen_width - 2 * PADDING;
             if view.qr().is_some() {
                 width -= QR_SIZE + QR_GAP;
             }
@@ -339,7 +368,7 @@ impl Lcd {
                 line_height,
                 LINE_PAD,
                 PADDING,
-                HEIGHT as i32 - 2 * PADDING,
+                screen_height - 2 * PADDING,
             );
             for (i, (line, scroll)) in lines.into_iter().enumerate() {
                 let _ = items.push(Item {
@@ -358,7 +387,7 @@ impl Lcd {
         let width = UNSCII_16.text_width(&notification);
         let _ = items.push(Item {
             text: notification,
-            x: WIDTH as i32 - width,
+            x: screen_width - width,
             y: 0,
             width,
             height: i32::from(UNSCII_16.line_height),
@@ -374,27 +403,40 @@ impl Panel for Lcd {
     const LARGE: bool = true;
 
     async fn draw(&mut self, view: &View<'_>) {
-        let (items, background) = Self::items(view);
+        let (items, background) = self.items(view);
+        let (width, height) = (self.width, self.height);
         let qr = view.qr();
-        let qr_x = WIDTH as i32 - PADDING - QR_SIZE;
-        let qr_y = (HEIGHT as i32 - QR_SIZE) / 2;
-        for y0 in (0..HEIGHT).step_by(ROW_HEIGHT) {
+        let qr_x = width as i32 - PADDING - QR_SIZE;
+        let qr_y = (height as i32 - QR_SIZE) / 2;
+        // the background centred, cut on a turned screen; the labels keep their places
+        let bg_x = (width as i32 - BACKGROUND_WIDTH as i32) / 2;
+        let bg_y = (height as i32 - BACKGROUND_HEIGHT as i32) / 2;
+        for y0 in (0..height).step_by(ROW_HEIGHT) {
             let result = self
                 .draw_band(y0, |band| {
-                    let rows = ROW_HEIGHT.min(HEIGHT - y0);
+                    let rows = ROW_HEIGHT.min(height - y0);
+                    band.fill(0);
                     if background {
-                        let from = y0 * WIDTH * 2;
-                        band[..rows * WIDTH * 2]
-                            .copy_from_slice(&BACKGROUND[from..from + rows * WIDTH * 2]);
-                        band[rows * WIDTH * 2..].fill(0);
-                    } else {
-                        band.fill(0);
+                        for row in 0..rows {
+                            let by = (y0 + row) as i32 - bg_y;
+                            if !(0..BACKGROUND_HEIGHT as i32).contains(&by) {
+                                continue;
+                            }
+                            // the screen's columns the background covers
+                            let x0 = bg_x.max(0) as usize;
+                            let x1 = (bg_x + BACKGROUND_WIDTH as i32).min(width as i32) as usize;
+                            let from =
+                                (by as usize * BACKGROUND_WIDTH + (x0 as i32 - bg_x) as usize) * 2;
+                            let to = (row * width + x0) * 2;
+                            let n = (x1 - x0) * 2;
+                            band[to..to + n].copy_from_slice(&BACKGROUND[from..from + n]);
+                        }
                     }
                     let band_top = y0 as i32;
                     let mut plot = |x: i32, y: i32| {
                         let row = y - band_top;
-                        if (0..WIDTH as i32).contains(&x) && (0..rows as i32).contains(&row) {
-                            let i = (row as usize * WIDTH + x as usize) * 2;
+                        if (0..width as i32).contains(&x) && (0..rows as i32).contains(&row) {
+                            let i = (row as usize * width + x as usize) * 2;
                             band[i..i + 2].copy_from_slice(&WHITE);
                         }
                     };
@@ -406,8 +448,8 @@ impl Panel for Lcd {
                     if view.identify {
                         let image = &images::IDENTIFY;
                         image.draw(
-                            (WIDTH as i32 - image.width) / 2,
-                            (HEIGHT as i32 - image.height) / 2,
+                            (width as i32 - image.width) / 2,
+                            (height as i32 - image.height) / 2,
                             &mut plot,
                         );
                     }

@@ -194,6 +194,8 @@ fn main() {
             nonce: 0,
             version: mining.version,
             version_bits: None,
+
+            found_us: 0,
         };
         let s = work.submission(&share).unwrap();
         let block = work.block(&s).unwrap();

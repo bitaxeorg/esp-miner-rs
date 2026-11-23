@@ -14,6 +14,19 @@ use crate::board;
 pub struct ChipHashrate {
     pub total: f32,
     pub domains: Vec<f32, MAX_HASH_DOMAINS>,
+    /// The chip's nonce error counter.
+    pub error_count: u32,
+}
+
+/// What the self-test screen shows.
+#[derive(Clone, Default)]
+pub struct SelfTest {
+    /// The step running, or why the test failed.
+    pub message: String<48>,
+    /// "SELF-TEST PASS!" or "SELF-TEST FAIL!" once finished.
+    pub result: &'static str,
+    /// What to do next, once finished.
+    pub finished: String<96>,
 }
 
 #[derive(Clone)]
@@ -48,6 +61,26 @@ pub struct Status {
     /// Regulator temperature (°C).
     pub vr_temp_c: Option<f32>,
     pub fan_rpm: Option<u16>,
+    pub fan2_rpm: Option<u16>,
+    /// A fault of the core regulator, while mining.
+    pub power_fault: Option<&'static str>,
+    /// A hardware failure, such as the fan controller not taking its setting.
+    pub hardware_fault: Option<String<64>>,
+    /// The pool's message (DATUM: its message of the day).
+    pub pool_banner: String<128>,
+    /// Shares the pool's last answer covered.
+    pub share_batch: u32,
+    /// The self-test, while it runs and once finished.
+    pub self_test: Option<SelfTest>,
+    /// When `chip_hashrates` was last measured (ms since boot).
+    pub chip_hashrates_at_ms: u64,
+    /// The state of a firmware update ("Working (42%)"), while one is written and a little after
+    /// it failed.
+    pub firmware_update: Option<String<20>>,
+    /// When a failed update's state stops showing (ms since boot; 0 while it runs).
+    pub firmware_update_until_ms: u64,
+    /// The file an update writes: the firmware, or the custom web interface.
+    pub firmware_update_file: &'static str,
     /// Fan duty (%).
     pub fan_percent: f32,
     /// Power (W) as the board measures it.
@@ -64,6 +97,8 @@ pub struct Status {
     pub submitted: u64,
     pub accepted: u64,
     pub rejected: u64,
+    /// Why the pool rejected shares this session, and how many times each.
+    pub rejected_reasons: heapless::Vec<(String<48>, u32), REJECTED_REASONS>,
     pub work_received: u64,
     /// Whether a pool session is authorized.
     pub pool_connected: bool,
@@ -74,6 +109,8 @@ pub struct Status {
     pub response_time_ms: Option<f32>,
     pub response_time_min_ms: Option<f32>,
     pub response_time_max_ms: Option<f32>,
+    /// From the last submitted share's nonce to its submission.
+    pub process_time_ms: Option<f32>,
     /// Network difficulty of the current work, 0 until known.
     pub network_difficulty: f64,
     /// Block height and scriptsig of the current work, when its coinbase could be read.
@@ -118,6 +155,16 @@ impl Status {
             chip_temps_c: [f32::NAN; 2],
             vr_temp_c: None,
             fan_rpm: None,
+            fan2_rpm: None,
+            power_fault: None,
+            hardware_fault: None,
+            pool_banner: String::new(),
+            share_batch: 1,
+            self_test: None,
+            chip_hashrates_at_ms: 0,
+            firmware_update: None,
+            firmware_update_until_ms: 0,
+            firmware_update_file: "",
             fan_percent: 0.0,
             power_w: None,
             vin_v: None,
@@ -128,12 +175,14 @@ impl Status {
             submitted: 0,
             accepted: 0,
             rejected: 0,
+            rejected_reasons: heapless::Vec::new(),
             work_received: 0,
             pool_connected: false,
             pool_difficulty: 0.0,
             response_time_ms: None,
             response_time_min_ms: None,
             response_time_max_ms: None,
+            process_time_ms: None,
             network_difficulty: 0.0,
             coinbase: None,
             pool_url: String::new(),
@@ -168,6 +217,33 @@ pub fn with<R>(f: impl FnOnce(&Status) -> R) -> R {
 /// Changes the status with `f`.
 pub fn update(f: impl FnOnce(&mut Status)) {
     STATUS.lock(|status| f(&mut status.borrow_mut()));
+}
+
+/// Distinct rejection reasons kept; others count with the last one.
+pub const REJECTED_REASONS: usize = 8;
+
+/// Counts a share the pool rejected, and why.
+pub fn record_rejection(reason: &str) {
+    update(|s| s.rejected += 1);
+    note_rejection(reason);
+}
+
+/// Counts a rejection's reason, the rejection itself counted elsewhere.
+pub fn note_rejection(reason: &str) {
+    update(|s| {
+        let reasons = &mut s.rejected_reasons;
+        if let Some(entry) = reasons.iter_mut().find(|(r, _)| r.as_str() == reason) {
+            entry.1 += 1;
+            return;
+        }
+        let mut text = String::new();
+        set_str(&mut text, reason);
+        if reasons.push((text, 1)).is_err() {
+            if let Some(last) = reasons.last_mut() {
+                last.1 += 1;
+            }
+        }
+    });
 }
 
 /// Sets a status string, cut to its capacity.
