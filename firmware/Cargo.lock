@@ -2554,7 +2554,8 @@ dependencies = [
 [[package]]
 name = "ina260"
 version = "0.4.0"
-source = "git+https://github.com/Georges760/ina260.git?rev=30dd697cf20ab7fc1f6e55d22823adf18afc86b0#30dd697cf20ab7fc1f6e55d22823adf18afc86b0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0c8edc24c16cb293d1d45b438c5f1c877d9976a66d030b09d0b1654eb1075e2"
 dependencies = [
  "defmt 1.2.0",
  "embedded-hal-async",

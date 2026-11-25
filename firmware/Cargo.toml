@@ -107,9 +107,7 @@ esp-storage = { version = "0.10.0", features = ["defmt", "embedded-storage", "es
 esp-wifi-sys-esp32s3 = "0.3.0"
 fugit = "0.6.0"
 heapless = { version = "0.9.3", default-features = false, features = ["defmt", "serde"] }
-ina260 = { version = "0.4.0", features = [
-    "defmt",
-], git = "https://github.com/Georges760/ina260.git", rev = "30dd697cf20ab7fc1f6e55d22823adf18afc86b0", optional = true }
+ina260 = { version = "0.4.0", features = ["defmt"], optional = true }
 miner-core = { path = "../miner-core", features = ["defmt"] }
 picoserve = { version = "0.21.0", features = ["defmt", "embassy", "ws"] }
 pmbus-adapter = { version = "0.1.0", optional = true }
