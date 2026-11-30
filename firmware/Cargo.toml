@@ -1,6 +1,6 @@
 [package]
 name = "esp-miner-rs"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["Georges Palauqui <g.palauqui@gptechinno.com>"]
 edition = "2021"
 description = "Rust based firmware for the Bitaxe boards"
