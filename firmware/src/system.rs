@@ -14,6 +14,11 @@ use esp_hal::rtc_cntl::SocResetReason;
 pub fn reset_reason() -> &'static str {
     match esp_hal::system::reset_reason() {
         Some(SocResetReason::ChipPowerOn) => "Reset due to power-on event",
+        Some(SocResetReason::CoreSw | SocResetReason::CpuSw)
+            if RESTARTED_AFTER_PANIC.load(Ordering::Relaxed) =>
+        {
+            "Software reset due to exception/panic"
+        }
         Some(SocResetReason::CoreSw | SocResetReason::CpuSw) => "Software reset via esp_restart",
         Some(SocResetReason::CoreDeepSleep) => "Reset after exiting deep sleep mode",
         Some(SocResetReason::CoreMwdt0) => "Reset due to task watchdog",
@@ -35,6 +40,36 @@ pub fn reset_reason() -> &'static str {
         }
         None => "Reset reason can not be determined",
     }
+}
+
+/// Left in RTC memory by [`restart_after_panic`], which a restart keeps.
+const PANIC_MARK: u32 = 0x5041_4e43;
+
+#[esp_hal::ram(unstable(rtc_fast, persistent))]
+static mut RESTART_MARK: u32 = 0;
+
+/// This start follows a panic.
+static RESTARTED_AFTER_PANIC: AtomicBool = AtomicBool::new(false);
+
+/// Restarts the chip after a panic, once its backtrace is logged, leaving a mark for the next
+/// start to report.
+pub fn restart_after_panic() -> ! {
+    // SAFETY: written here and read once at boot, never concurrently (nothing runs after this)
+    unsafe { core::ptr::addr_of_mut!(RESTART_MARK).write_volatile(PANIC_MARK) };
+    esp_hal::system::software_reset()
+}
+
+/// Takes the mark of [`restart_after_panic`], once at boot. Returns whether this start follows a
+/// panic.
+pub fn take_panic_mark() -> bool {
+    // SAFETY: see `restart_after_panic`
+    let marked = unsafe {
+        let marked = core::ptr::addr_of!(RESTART_MARK).read_volatile() == PANIC_MARK;
+        core::ptr::addr_of_mut!(RESTART_MARK).write_volatile(0);
+        marked
+    };
+    RESTARTED_AFTER_PANIC.store(marked, Ordering::Relaxed);
+    marked
 }
 
 static PSRAM_SIZE: AtomicUsize = AtomicUsize::new(0);

@@ -103,6 +103,9 @@ async fn main(spawner: Spawner) -> ! {
     web::www::init().await;
     let (uptime, hi, lo) = settings::with(|s| (s.total_uptime, s.cum_hashes_hi, s.cum_hashes_lo));
     system::init_totals(uptime, hi, lo);
+    if system::take_panic_mark() {
+        crate::wlog!(Error, "system", "restarted after a panic");
+    }
     ota::confirm().await;
     ota::check_firmware_change().await;
 
@@ -371,4 +374,11 @@ async fn main(spawner: Spawner) -> ! {
 #[embassy_executor::task(pool_size = 2)]
 async fn net_task(mut runner: Runner<'static, Interface>) {
     runner.run().await
+}
+
+/// Where the panic handler ends, once it has logged the backtrace: the miner restarts rather than
+/// staying halted.
+#[no_mangle]
+fn custom_halt() -> ! {
+    system::restart_after_panic()
 }
