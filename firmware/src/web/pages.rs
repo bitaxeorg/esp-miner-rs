@@ -1287,7 +1287,7 @@ pub async fn settings_page() -> Reply {
         }
         let _ = write!(
             out,
-            "<label class='checkbox'><input type='checkbox' name='autofanspeed' value='true' id='autofan'{}\
+            "<label class='checkbox'><input type='checkbox' name='autofanspeed' value='true' id='autofan'{} \
              onchange=\"document.getElementById('fan-auto').classList.toggle('hidden',!this.checked);document.getElementById('fan-manual').classList.toggle('hidden',this.checked)\">\
              Automatic Fan Control</label>\
              <div id='fan-auto'{}><div class='field'><label>Target Temperature: <output>{}</output> °C</label>\
