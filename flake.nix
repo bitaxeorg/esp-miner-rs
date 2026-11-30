@@ -54,6 +54,14 @@
 
             PROBE_RS_PROTOCOL = "jtag";
             PROBE_RS_CHIP = "esp32s3";
+
+            # The app descriptor's build date and time come from SOURCE_DATE_EPOCH, which Nix
+            # sets to 1980-01-01: the time of the checked-out commit instead, still reproducible.
+            shellHook = ''
+              if epoch=$(git log -1 --format=%ct 2>/dev/null); then
+                export SOURCE_DATE_EPOCH="$epoch"
+              fi
+            '';
           };
         }
       );
