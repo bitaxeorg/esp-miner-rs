@@ -86,9 +86,31 @@ pub fn emc2101_fan_step(percent: u8) -> u8 {
     (percent.min(100) as u16 * 63 / 100) as u8
 }
 
+/// The EMC2101 external readings that report a diode fault rather than a temperature, in its
+/// 11-bit format of 1/8 °C: open (`0x3F8`, 127.0 °C) and shorted (`0x3FF`, 127.875 °C).
+const EMC2101_DIODE_OPEN: i32 = 0x3F8;
+const EMC2101_DIODE_SHORT: i32 = 0x3FF;
+
+/// Whether an EMC2101 external reading (°C, before any offset) is a diode fault code. A chip that
+/// routes its temperature diode only once configured reads so until then.
+pub fn emc2101_diode_fault(temp_c: f32) -> bool {
+    let eighths = (temp_c * 8.0) as i32;
+    eighths == EMC2101_DIODE_OPEN || eighths == EMC2101_DIODE_SHORT
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emc2101_diode_faults() {
+        assert!(emc2101_diode_fault(127.0));
+        assert!(emc2101_diode_fault(127.875));
+        assert!(!emc2101_diode_fault(126.875));
+        assert!(!emc2101_diode_fault(127.5));
+        assert!(!emc2101_diode_fault(55.25));
+        assert!(!emc2101_diode_fault(-1.0));
+    }
 
     #[test]
     fn fan_curve() {

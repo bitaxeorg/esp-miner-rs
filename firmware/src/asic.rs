@@ -4,7 +4,7 @@ use core::{
     cell::Cell,
     convert::Infallible,
     fmt::Write,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use bm13xx_asic::{
@@ -252,7 +252,9 @@ pub async fn asic_task(mut uart: AsicUart, mut reset: Output<'static>) {
         POWER_READY.wait().await;
         while power::mining() {
             RESTART_CHAIN.reset();
-            if let Err(e) = run_chain(&mut uart, &mut reset).await {
+            let result = run_chain(&mut uart, &mut reset).await;
+            CHIPS_RUNNING.store(false, Ordering::Relaxed);
+            if let Err(e) = result {
                 wlog!(Error, "asic", "chain error: {:?}", e);
                 let message = status_text(format_args!("Chain error: {e:?}"));
                 status::update(|s| s.asic_status = Some(message));
@@ -273,6 +275,7 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
     let mut frequency = settings::with(|s| s.frequency);
     // Start from reset chips at their default baudrate, also after a chain error.
     // `enumerate` releases the reset.
+    CHIPS_RUNNING.store(false, Ordering::Relaxed);
     reset.set_low();
     uart.set_baudrate(DEFAULT_BAUDRATE);
     Timer::after(RESET_DURATION).await;
@@ -314,6 +317,7 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
         s.asic_count = asics;
         s.frequency_mhz = frequency;
     });
+    CHIPS_RUNNING.store(true, Ordering::Relaxed);
 
     let mut book = JobBook::<JOB_IDS>::new();
     let mut ramp: Option<Ramp> = None;
@@ -588,6 +592,15 @@ fn status_text(args: core::fmt::Arguments) -> String<128> {
         }
     }
     text
+}
+
+/// Whether the chips are mining: set once the bring-up is done, cleared whenever the chain is reset.
+/// A chip's temperature diode reads only once its bring-up has configured it.
+static CHIPS_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the chips are mining, their bring-up done.
+pub fn chips_running() -> bool {
+    CHIPS_RUNNING.load(Ordering::Relaxed)
 }
 
 /// The chips' difficulty (ticket mask), chosen at each bring-up from the expected hashrate.

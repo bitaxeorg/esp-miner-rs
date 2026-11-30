@@ -168,6 +168,10 @@ mod emc2101_fan {
                 self.sensor.temp_external_precise().await
             };
             let temp = match temp {
+                // a chip's diode reads as faulty until the chip connects it
+                Ok(t) if !board::asic_temp_internal() && thermal::emc2101_diode_fault(t) => {
+                    f32::NAN
+                }
                 Ok(t) => t + board::temp_offset_c(board::ASIC_TEMP_OFFSET_C),
                 Err(e) => {
                     error!("reading the ASIC temperature failed: {}", e);

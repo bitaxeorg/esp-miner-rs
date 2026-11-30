@@ -19,7 +19,7 @@ use embassy_time::{Duration, Instant, Timer};
 use esp_hal::{i2c::master::I2c, Async};
 use miner_core::thermal::{self, FanPid};
 
-use crate::{board, cooling::Cooling, selftest, settings, status, vcore::Vcore, wlog};
+use crate::{asic, board, cooling::Cooling, selftest, settings, status, vcore::Vcore, wlog};
 
 /// A device on the shared I²C bus.
 pub type BusDevice = I2cDevice<'static, NoopRawMutex, I2c<'static, Async>>;
@@ -67,6 +67,8 @@ const MIN_VOLTAGE_MV: u16 = 1000;
 const MIN_FREQUENCY_MHZ: f32 = 400.0;
 /// Fan duty while paused.
 const PAUSED_FAN_PERCENT: f32 = 30.0;
+/// Periods without a chip temperature, the chips mining, after which the core power is cut.
+const TEMP_UNREADABLE_PERIODS: u32 = 10;
 
 enum State {
     Mining,
@@ -113,6 +115,7 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
     };
     let mut reading = Default::default();
     let mut periods: u32 = 0;
+    let mut unreadable: u32 = 0;
     let mut last = Instant::now();
     loop {
         let event = select3(Timer::after(PERIOD), COMMAND.wait(), selftest::CHECK.wait()).await;
@@ -177,6 +180,11 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
         match state {
             State::Mining => {
                 let hot = temp > thermal::OVERHEAT_C || vr_temp.is_some_and(|t| t > VR_OVERHEAT_C);
+                unreadable = if temp.is_nan() && asic::chips_running() {
+                    unreadable + 1
+                } else {
+                    0
+                };
                 if hot {
                     power_off(&mut vcore).await;
                     wlog!(
@@ -193,6 +201,19 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
                     })
                     .await;
                     state = State::Cooling(Instant::now());
+                } else if unreadable >= TEMP_UNREADABLE_PERIODS {
+                    power_off(&mut vcore).await;
+                    wlog!(
+                        Error,
+                        "power",
+                        "no chip temperature for {} s while mining: core power cut",
+                        unreadable
+                    );
+                    let mut message = heapless::String::<64>::new();
+                    let _ = message.push_str("ASIC Temperature Unreadable");
+                    status::update(|s| s.hardware_fault = Some(message));
+                    unreadable = 0;
+                    state = State::Paused;
                 } else if s_voltage != voltage_mv {
                     // a new core voltage: the regulator moves there, or else the chips are
                     // powered again at it
