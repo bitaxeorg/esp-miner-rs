@@ -2,7 +2,7 @@
 //! written to the next OTA partition, and the choice of the partition to boot.
 
 use bitcoin_hashes::{sha256, HashEngine};
-use embedded_storage::nor_flash::NorFlash;
+use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
 use esp_bootloader_esp_idf::{
     ota::OtaImageState,
     ota_updater::OtaUpdater,
@@ -56,9 +56,9 @@ fn c_string<const N: usize>(bytes: &[u8]) -> String<N> {
 }
 
 /// Size of the image at `offset`: header, segments, checksum padding and the appended hash.
-fn image_size(storage: &mut FlashStorage<'static>, offset: u32, limit: u32) -> Option<u32> {
+fn image_size<F: ReadNorFlash>(storage: &mut F, offset: u32, limit: u32) -> Option<u32> {
     let mut header = [0u8; 24];
-    embedded_storage::nor_flash::ReadNorFlash::read(storage, offset, &mut header).ok()?;
+    storage.read(offset, &mut header).ok()?;
     if header[0] != IMAGE_MAGIC {
         return None;
     }
@@ -67,8 +67,7 @@ fn image_size(storage: &mut FlashStorage<'static>, offset: u32, limit: u32) -> O
     let mut position = 24u32;
     for _ in 0..segments {
         let mut segment = [0u8; 8];
-        embedded_storage::nor_flash::ReadNorFlash::read(storage, offset + position, &mut segment)
-            .ok()?;
+        storage.read(offset + position, &mut segment).ok()?;
         let len = u32::from_le_bytes([segment[4], segment[5], segment[6], segment[7]]);
         position = position.checked_add(8 + len)?;
         if position > limit {
@@ -424,7 +423,48 @@ async fn write_image<R: Read>(
     if written == 0 {
         return Err("Protocol Error");
     }
+    // a connection closed early ends the body before its announced length
+    if total > 0 && written != total {
+        return Err("Incomplete image");
+    }
+    verify_image(&mut nor, capacity as u32, written, &mut sector)?;
     Ok(written)
+}
+
+/// Checks the image just written at the start of `flash`, read back: its segments within the
+/// `written` bytes, and the SHA-256 appended to it.
+fn verify_image<F: ReadNorFlash>(
+    flash: &mut F,
+    limit: u32,
+    written: usize,
+    buf: &mut [u8],
+) -> Result<(), &'static str> {
+    let size = image_size(flash, 0, limit)
+        .filter(|&size| size as usize <= written)
+        .ok_or("Incomplete image")?;
+    let mut header = [0u8; 24];
+    flash.read(0, &mut header).map_err(|_| "Read Error")?;
+    if header[23] != 1 {
+        // no hash appended
+        return Ok(());
+    }
+    let hashed = size - 32;
+    let mut engine = sha256::HashEngine::default();
+    let mut done = 0u32;
+    while done < hashed {
+        let n = (hashed - done).min(buf.len() as u32) as usize;
+        flash.read(done, &mut buf[..n]).map_err(|_| "Read Error")?;
+        engine.input(&buf[..n]);
+        done += n as u32;
+    }
+    let mut appended = [0u8; 32];
+    flash
+        .read(hashed, &mut appended)
+        .map_err(|_| "Read Error")?;
+    if sha256::Hash::from_engine(engine).to_byte_array() != appended {
+        return Err("Image checksum mismatch");
+    }
+    Ok(())
 }
 
 /// Makes the app partition `label` the one to boot.
