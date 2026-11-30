@@ -93,6 +93,7 @@ mod tests {
             ntime: 0x6465_8bd8,
             nbits: 0x1705_dd01,
             version_mask: 0x1fff_e000,
+            difficulty: 0.0,
         };
         // the state 52eadf91 68739f8a 5d490d3d 1574ddd6 cb21cae1 e3591741 5f7d5de0 4d3185f2,
         // last word first

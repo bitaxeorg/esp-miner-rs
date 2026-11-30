@@ -11,7 +11,7 @@ pub const EXTRANONCE_LEN_MAX: usize = 32;
 /// A job ready to be sent to the chips.
 ///
 /// Hashes are kept in internal byte order (as serialized in a block header).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct MiningJob {
     /// Pool job id, echoed back in `mining.submit` (Stratum V2: the job id in decimal).
@@ -26,6 +26,10 @@ pub struct MiningJob {
     pub nbits: u32,
     /// The version bits the chips may roll for this job (0: none).
     pub version_mask: u32,
+    /// The share difficulty the pool set for this job (0: none). A pool may keep checking a job
+    /// against the difficulty it was sent with, or apply a new difficulty at once: a share
+    /// reaches both this and the pool's current difficulty (see [`MiningJob::share_difficulty`]).
+    pub difficulty: f64,
 }
 
 /// BIP 320's general-purpose version bits, the ones rolled when a pool lets the miner roll.
@@ -46,6 +50,7 @@ impl MiningJob {
         ntime: u32,
         nbits: u32,
         version_mask: u32,
+        difficulty: f64,
     ) -> Self {
         Self {
             pool_job_id,
@@ -56,7 +61,15 @@ impl MiningJob {
             ntime,
             nbits,
             version_mask,
+            difficulty,
         }
+    }
+
+    /// The difficulty a nonce of this job needs to be a share, the pool's difficulty being
+    /// `current` now: the higher of the two, so that the pool takes the share whether it checks
+    /// it against the job's difficulty or against the current one.
+    pub fn share_difficulty(&self, current: f64) -> f64 {
+        self.difficulty.max(current)
     }
 
     /// Previous block hash in display order, as `bm13xx_chain::Chain::send_job` expects it.
@@ -137,7 +150,20 @@ pub(crate) mod tests {
             1_231_006_505,
             0x1d00_ffff,
             0,
+            0.0,
         )
+    }
+
+    #[test]
+    fn a_share_reaches_the_job_difficulty_and_the_current_one() {
+        let job = MiningJob {
+            difficulty: 2048.0,
+            ..genesis_job()
+        };
+        // lowered since the job came: the job's difficulty still holds
+        assert_eq!(job.share_difficulty(1024.0), 2048.0);
+        // raised since: the new one holds already
+        assert_eq!(job.share_difficulty(4096.0), 4096.0);
     }
 
     #[test]
@@ -154,6 +180,7 @@ pub(crate) mod tests {
             0,
             0,
             BIP320_MASK,
+            0.0,
         );
         assert_eq!(job.prev_blockhash, reversed(prev_display));
         assert_eq!(job.prev_blockhash_display(), prev_display);

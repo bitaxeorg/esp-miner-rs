@@ -558,6 +558,8 @@ impl<'a> Work<'a> {
             ntime: job.ntime,
             nbits: job.nbits,
             version_mask: crate::job::BIP320_MASK,
+            // the share target its coinbase was built with
+            difficulty: (1u64 << self.target_byte.min(63)) as f64,
         };
         self.counter = self.counter.wrapping_add(1);
         Some(mining)

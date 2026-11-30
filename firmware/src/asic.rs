@@ -638,7 +638,7 @@ fn handle_response(book: &JobBook<JOB_IDS>, resp: ResponseType) -> Option<Result
             .map(|i| midstate::version_of(job.version, mask, i))
     });
     let checked = check_nonce(job, nonce, version_bits, mask);
-    let pool_difficulty = POOL_DIFFICULTY.lock(Cell::get);
+    let pool_difficulty = job.share_difficulty(POOL_DIFFICULTY.lock(Cell::get));
     if checked.difficulty < asic_difficulty_now() as f64 {
         // the chips only report nonces above their ticket mask
         warn!(

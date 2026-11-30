@@ -666,6 +666,9 @@ async fn run<
 
     // when each share awaiting the pool's answer was submitted
     let mut submitted = Deque::<Instant, 16>::new();
+    // the pool's difficulty when its current work came: a new difficulty applies to the work
+    // that follows it
+    let mut work_difficulty = POOL_DIFFICULTY.lock(Cell::get);
     loop {
         if RECONNECT.signaled() {
             RECONNECT.reset();
@@ -681,6 +684,7 @@ async fn run<
                     authorized,
                     credentials,
                     &mut submitted,
+                    &mut work_difficulty,
                     pool.payout_user(),
                 )
                 .await?;
@@ -724,6 +728,7 @@ async fn run<
                             job.header.ntime,
                             job.header.nbits,
                             VERSION_MASK.lock(Cell::get),
+                            work_difficulty,
                         ));
                     }
                     // no work received yet
@@ -751,6 +756,7 @@ async fn handle_message<
     authorized: &mut bool,
     credentials: &(String<64>, String<64>),
     submitted: &mut Deque<Instant, 16>,
+    work_difficulty: &mut f64,
     payout_user: Option<&str>,
 ) -> Result<(), SessionError> {
     match msg {
@@ -821,6 +827,7 @@ async fn handle_message<
             status::update(|s| s.pool_difficulty = diff);
         }
         Message::Work { clean_jobs } => {
+            *work_difficulty = POOL_DIFFICULTY.lock(Cell::get);
             if clean_jobs {
                 // the new work is already in the client: the jobs rolled next use it
                 JOBS.clear();

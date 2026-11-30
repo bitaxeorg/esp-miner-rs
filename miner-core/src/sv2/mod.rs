@@ -373,6 +373,7 @@ impl<T: Read + ReadReady + Write> Client<T> {
         self.channel_id = channel_id;
         self.group_channel_id = group_channel_id;
         self.target = u256(target);
+        self.work.set_difficulty(self.difficulty());
         self.extranonce_prefix = Vec::from_slice(extranonce_prefix).unwrap_or_default();
         self.extranonce_size = extranonce_size;
     }
@@ -487,6 +488,7 @@ impl<T: Read + ReadReady + Write> Client<T> {
             }
             Mining::SetTarget(m) if self.ours(m.channel_id) => {
                 self.target = u256(&m.target);
+                self.work.set_difficulty(self.difficulty());
                 Some(Event::Difficulty(self.difficulty()))
             }
             Mining::SetExtranoncePrefix(m) if self.ours(m.channel_id) => {

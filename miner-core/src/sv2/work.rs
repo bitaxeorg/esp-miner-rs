@@ -4,6 +4,9 @@
 //! A job with an `ntime_start` is for the current block and becomes active at once. A job without
 //! one is for a block to come: it waits for the `SetNewPrevHash` that names it, which also makes
 //! every other waiting job stale.
+//!
+//! A `SetTarget` applies to the jobs that become active after it: a job keeps the channel's
+//! difficulty of the moment it became active.
 
 use alloc::vec::Vec as AllocVec;
 use core::fmt::Write as _;
@@ -55,8 +58,10 @@ pub struct PrevHash {
 pub struct Work {
     future: AllocVec<Job>,
     prev: Option<PrevHash>,
-    /// The active job and its ntime.
-    active: Option<(Job, u32)>,
+    /// The active job, its ntime, and the channel's difficulty when it became active.
+    active: Option<(Job, u32, f64)>,
+    /// The channel's difficulty.
+    difficulty: f64,
     /// A standard job, which only its ntime can roll: when it was first handed out and the
     /// ntime offset handed out last (seconds).
     sent: Option<(u32, u32)>,
@@ -70,7 +75,7 @@ impl Work {
     pub fn new_job(&mut self, job: Job, ntime_start: Option<u32>) -> bool {
         match ntime_start {
             Some(ntime) => {
-                self.activate(job, ntime);
+                self.activate(job, ntime, self.difficulty);
                 self.prev.is_some()
             }
             None => {
@@ -89,18 +94,23 @@ impl Work {
         self.prev = Some(prev);
         if let Some(i) = self.future.iter().position(|j| j.id == prev.job_id) {
             let job = self.future.remove(i);
-            self.activate(job, prev.ntime);
-        } else if let Some((job, _)) = self.active.take() {
+            self.activate(job, prev.ntime, self.difficulty);
+        } else if let Some((job, _, difficulty)) = self.active.take() {
             if job.id == prev.job_id {
-                self.activate(job, prev.ntime);
+                self.activate(job, prev.ntime, difficulty);
             }
         }
         self.future.clear();
         self.active.is_some()
     }
 
-    fn activate(&mut self, job: Job, ntime: u32) {
-        self.active = Some((job, ntime));
+    /// A new channel difficulty, for the jobs that become active from now on.
+    pub fn set_difficulty(&mut self, difficulty: f64) {
+        self.difficulty = difficulty;
+    }
+
+    fn activate(&mut self, job: Job, ntime: u32, difficulty: f64) {
+        self.active = Some((job, ntime, difficulty));
         self.sent = None;
         self.extranonce = 0;
     }
@@ -127,7 +137,7 @@ impl Work {
         now_s: u32,
     ) -> Option<MiningJob> {
         let prev = self.prev?;
-        let (job, ntime) = self.active.as_ref()?;
+        let (job, ntime, difficulty) = self.active.as_ref()?;
         let mut ntime = *ntime;
         let size = extranonce_size.min(EXTRANONCE_LEN_MAX);
         let (merkle_root, extranonce2) = match &job.merkle {
@@ -180,6 +190,7 @@ impl Work {
             } else {
                 0
             },
+            difficulty: *difficulty,
         })
     }
 }
@@ -296,6 +307,29 @@ mod tests {
         // a new block for another job leaves no work
         assert!(!work.new_prev_hash(prev(9)));
         assert!(work.roll(&[], 0, 100).is_none());
+    }
+
+    #[test]
+    fn a_job_keeps_the_difficulty_it_became_active_with() {
+        let mut work = Work::default();
+        work.set_difficulty(8192.0);
+        work.new_job(extended(1), None);
+        work.new_prev_hash(prev(1));
+        // a future job waiting while the target changes
+        work.new_job(extended(2), None);
+        work.set_difficulty(2048.0);
+        assert_eq!(work.roll(&[], 4, 100).unwrap().difficulty, 8192.0);
+        // the same job on a new block keeps it
+        work.new_prev_hash(prev(1));
+        assert_eq!(work.roll(&[], 4, 100).unwrap().difficulty, 8192.0);
+        // a job for the current block takes the channel's difficulty now
+        assert!(work.new_job(extended(3), Some(1_700_000_100)));
+        assert_eq!(work.roll(&[], 4, 100).unwrap().difficulty, 2048.0);
+        // a future job takes the one of its activation
+        work.new_job(extended(4), None);
+        work.set_difficulty(1024.0);
+        work.new_prev_hash(prev(4));
+        assert_eq!(work.roll(&[], 4, 100).unwrap().difficulty, 1024.0);
     }
 
     #[test]

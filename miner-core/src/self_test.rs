@@ -94,6 +94,8 @@ pub fn job(counter: u64) -> MiningJob {
         NTIME,
         NBITS,
         crate::job::BIP320_MASK,
+        // the self-test makes no shares
+        0.0,
     )
 }
 
