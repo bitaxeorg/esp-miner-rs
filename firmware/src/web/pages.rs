@@ -589,7 +589,17 @@ pub async fn home_live() -> Reply {
         } else {
             out.push_str("<tr><td>Difficulty</td><td>--</td></tr>");
         }
-        out.push_str("<tr><td>Mode</td><td>SV1</td></tr></table></div>");
+        let active = if s.using_fallback {
+            set.secondary_pool_index
+        } else {
+            set.primary_pool_index
+        };
+        let mode = set
+            .pools
+            .get(usize::from(active))
+            .and_then(|p| PoolConfig::parse(p))
+            .map_or("--", |p| p.mode());
+        let _ = write!(out, "<tr><td>Mode</td><td>{mode}</td></tr></table></div>");
     }
     out.push_str(
         "<div class='card' data-widget='header'><div class='card-title'>Block Header</div><table class='rows'>",

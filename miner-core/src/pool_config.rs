@@ -103,6 +103,19 @@ impl PoolConfig {
         self.protocol.eq_ignore_ascii_case(PROTOCOL_DATUM)
     }
 
+    /// The protocol as the dashboard names it, with the channel type of Stratum V2.
+    pub fn mode(&self) -> &'static str {
+        if self.is_datum() {
+            PROTOCOL_DATUM
+        } else if !self.is_sv2() {
+            PROTOCOL_V1
+        } else if self.sv2_channel_type.eq_ignore_ascii_case("standard") {
+            "SV2 Standard Channel"
+        } else {
+            "SV2 Extended Channel"
+        }
+    }
+
     /// The DATUM pool's public key.
     pub fn datum_pool_key(&self) -> &str {
         match self.datum_pool_key.trim() {
@@ -172,6 +185,7 @@ mod tests {
         assert_eq!(pool.protocol, PROTOCOL_V1);
         assert!(!pool.is_sv2());
         assert_eq!(pool.sv2_channel_type, "extended");
+        assert_eq!(pool.mode(), "SV1");
     }
 
     #[test]
@@ -186,6 +200,12 @@ mod tests {
         assert_eq!((pool.host(), pool.effective_port()), ("pool.example", 3336));
         assert_eq!(pool.sv2_channel_type, "standard");
         assert!(crate::sv2::authority_key(&pool.sv2_authority_key).is_some());
+        assert_eq!(pool.mode(), "SV2 Standard Channel");
+        let extended = PoolConfig {
+            sv2_channel_type: String::new(),
+            ..pool
+        };
+        assert_eq!(extended.mode(), "SV2 Extended Channel");
     }
 
     #[test]
@@ -197,6 +217,7 @@ mod tests {
         )
         .unwrap();
         assert!(pool.is_datum() && !pool.is_sv2());
+        assert_eq!(pool.mode(), "DATUM");
         assert_eq!(pool.datum_pool_key(), DATUM_DEFAULT_POOL_KEY);
         assert_eq!(pool.datum_node(), ("192.168.1.20", DATUM_DEFAULT_NODE_PORT));
         assert_eq!(pool.datum_tag(), DATUM_DEFAULT_TAG);
