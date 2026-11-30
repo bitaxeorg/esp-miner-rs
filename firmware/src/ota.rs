@@ -1,6 +1,8 @@
 //! Firmware images: the app partitions and what they hold, the running image's checksum, updates
 //! written to the next OTA partition, and the choice of the partition to boot.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use bitcoin_hashes::{sha256, HashEngine};
 use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
 use esp_bootloader_esp_idf::{
@@ -263,6 +265,7 @@ pub async fn update_www<R: Read>(body: &mut R, total: usize) -> Result<(), &'sta
 }
 
 async fn write_www<R: Read>(body: &mut R, total: usize) -> Result<(), &'static str> {
+    let _updating = Updating::start()?;
     let region = flash::www_partition().ok_or("WWW partition not found")?;
     if total > region.size as usize {
         return Err("File provided is too large for device");
@@ -343,17 +346,46 @@ fn update_state(state: &str, failed: bool) {
 /// How long the display shows that an update failed (ms).
 const FAILED_UPDATE_SHOWN_MS: u64 = 10_000;
 
+/// One update at a time: the flash lock is taken for each sector, not for the whole upload.
+static UPDATING: AtomicBool = AtomicBool::new(false);
+
+/// Clears [`UPDATING`] when the update ends, however it ends.
+struct Updating;
+
+impl Updating {
+    fn start() -> Result<Self, &'static str> {
+        if UPDATING.swap(true, Ordering::Acquire) {
+            return Err("Another update is in progress");
+        }
+        Ok(Updating)
+    }
+}
+
+impl Drop for Updating {
+    fn drop(&mut self) {
+        UPDATING.store(false, Ordering::Release);
+    }
+}
+
 async fn write_update<R: Read>(body: &mut R, total: usize) -> Result<(), &'static str> {
+    let _updating = Updating::start()?;
+    let (slot, offset, capacity) = next_partition().await?;
+    wlog!(
+        Info,
+        "ota",
+        "writing the update to {:?}",
+        defmt::Debug2Format(&slot)
+    );
+    let written = write_image(body, total, offset, capacity).await?;
     let mut guard = flash::lock().await;
     let storage = guard.as_mut().ok_or("Flash unavailable")?;
-    // on the heap: the buffers live across the reads of the body, and only during an update
-    let mut table = alloc::vec![0u8; PARTITION_TABLE_MAX_LEN];
-    let table: &mut [u8; PARTITION_TABLE_MAX_LEN] = table
-        .as_mut_slice()
-        .try_into()
-        .map_err(|_| "Protocol Error")?;
-    let mut updater = OtaUpdater::new(storage, table).map_err(|_| "No OTA partition")?;
-    let written = write_image(&mut updater, body, total).await?;
+    let mut table = [0u8; PARTITION_TABLE_MAX_LEN];
+    let mut updater = OtaUpdater::new(storage, &mut table).map_err(|_| "No OTA partition")?;
+    // still the partition written, the running one not having changed meanwhile
+    match updater.next_partition() {
+        Ok((_, next)) if next == slot => {}
+        _ => return Err("Validation / Activation Error"),
+    }
     updater
         .activate_next_partition()
         .map_err(|_| "Validation / Activation Error")?;
@@ -362,21 +394,30 @@ async fn write_update<R: Read>(body: &mut R, total: usize) -> Result<(), &'stati
     Ok(())
 }
 
-/// Writes the image of `body` to the next OTA partition, a sector at a time. Returns its size.
+/// The OTA partition an update goes to: its subtype, offset and size.
+async fn next_partition() -> Result<(AppPartitionSubType, u32, u32), &'static str> {
+    let mut guard = flash::lock().await;
+    let storage = guard.as_mut().ok_or("Flash unavailable")?;
+    let mut table = [0u8; PARTITION_TABLE_MAX_LEN];
+    let slot = OtaUpdater::new(storage, &mut table)
+        .and_then(|mut updater| updater.next_partition().map(|(_, slot)| slot))
+        .map_err(|_| "No OTA partition")?;
+    let mut table = [0u8; PARTITION_TABLE_MAX_LEN];
+    let entry = read_partition_table(storage, &mut table)
+        .ok()
+        .and_then(|t| t.find_partition(PartitionType::App(slot)).ok().flatten())
+        .ok_or("No OTA partition")?;
+    Ok((slot, entry.offset(), entry.len()))
+}
+
+/// Writes the image of `body` to the partition at `offset`, a sector at a time under the flash
+/// lock, then checks it. Returns its size.
 async fn write_image<R: Read>(
-    updater: &mut OtaUpdater<'_, 'static>,
     body: &mut R,
     total: usize,
+    offset: u32,
+    capacity: u32,
 ) -> Result<usize, &'static str> {
-    let (mut region, slot) = updater.next_partition().map_err(|_| "No OTA partition")?;
-    let capacity = region.partition_size();
-    let mut nor = region.as_nor_flash().map_err(|_| "Protocol Error")?;
-    wlog!(
-        Info,
-        "ota",
-        "writing the update to {:?}",
-        defmt::Debug2Format(&slot)
-    );
     let mut sector = alloc::vec![0xFFu8; SECTOR];
     let mut written = 0usize;
     let mut first = true;
@@ -401,14 +442,19 @@ async fn write_image<R: Read>(
             }
             first = false;
         }
-        if written + filled > capacity {
+        if written + filled > capacity as usize {
             return Err("File provided is too large for device");
         }
         sector[filled..].fill(0xFF);
-        let offset = written as u32;
-        nor.erase(offset, offset + SECTOR as u32)
-            .map_err(|_| "Write Error")?;
-        nor.write(offset, &sector).map_err(|_| "Write Error")?;
+        {
+            let mut guard = flash::lock().await;
+            let storage = guard.as_mut().ok_or("Flash unavailable")?;
+            let at = offset + written as u32;
+            storage
+                .erase(at, at + SECTOR as u32)
+                .map_err(|_| "Write Error")?;
+            NorFlash::write(storage, at, &sector).map_err(|_| "Write Error")?;
+        }
         written += filled;
         if let Some(percent) = (written * 100).checked_div(total) {
             let percent = percent.min(100);
@@ -427,23 +473,26 @@ async fn write_image<R: Read>(
     if total > 0 && written != total {
         return Err("Incomplete image");
     }
-    verify_image(&mut nor, capacity as u32, written, &mut sector)?;
+    let mut guard = flash::lock().await;
+    let storage = guard.as_mut().ok_or("Flash unavailable")?;
+    verify_image(storage, offset, capacity, written, &mut sector)?;
     Ok(written)
 }
 
-/// Checks the image just written at the start of `flash`, read back: its segments within the
+/// Checks the image just written at `offset` of `flash`, read back: its segments within the
 /// `written` bytes, and the SHA-256 appended to it.
 fn verify_image<F: ReadNorFlash>(
     flash: &mut F,
+    offset: u32,
     limit: u32,
     written: usize,
     buf: &mut [u8],
 ) -> Result<(), &'static str> {
-    let size = image_size(flash, 0, limit)
+    let size = image_size(flash, offset, limit)
         .filter(|&size| size as usize <= written)
         .ok_or("Incomplete image")?;
     let mut header = [0u8; 24];
-    flash.read(0, &mut header).map_err(|_| "Read Error")?;
+    flash.read(offset, &mut header).map_err(|_| "Read Error")?;
     if header[23] != 1 {
         // no hash appended
         return Ok(());
@@ -453,13 +502,15 @@ fn verify_image<F: ReadNorFlash>(
     let mut done = 0u32;
     while done < hashed {
         let n = (hashed - done).min(buf.len() as u32) as usize;
-        flash.read(done, &mut buf[..n]).map_err(|_| "Read Error")?;
+        flash
+            .read(offset + done, &mut buf[..n])
+            .map_err(|_| "Read Error")?;
         engine.input(&buf[..n]);
         done += n as u32;
     }
     let mut appended = [0u8; 32];
     flash
-        .read(hashed, &mut appended)
+        .read(offset + hashed, &mut appended)
         .map_err(|_| "Read Error")?;
     if sha256::Hash::from_engine(engine).to_byte_array() != appended {
         return Err("Image checksum mismatch");
@@ -469,6 +520,9 @@ fn verify_image<F: ReadNorFlash>(
 
 /// Makes the app partition `label` the one to boot.
 pub async fn set_boot(label: &str) -> Result<(), &'static str> {
+    if UPDATING.load(Ordering::Acquire) {
+        return Err("Another update is in progress");
+    }
     let mut guard = flash::lock().await;
     let storage = guard.as_mut().ok_or("Flash unavailable")?;
     let mut buffer = [0; PARTITION_TABLE_MAX_LEN];
