@@ -7,6 +7,7 @@
 const BOARD_FEATURES: usize = cfg!(feature = "bitaxe-102") as usize
     + cfg!(feature = "bitaxe-201") as usize
     + cfg!(feature = "bitaxe-202") as usize
+    + cfg!(feature = "bitaxe-204") as usize
     + cfg!(feature = "bitaxe-205") as usize
     + cfg!(feature = "bitaxe-207") as usize
     + cfg!(feature = "bitaxe-302") as usize
@@ -29,11 +30,12 @@ const BOARD_FEATURES: usize = cfg!(feature = "bitaxe-102") as usize
 const _: () = assert!(
     BOARD_FEATURES == 1,
     "You must activate exactly one board feature: a board number (bitaxe-102, bitaxe-201, \
-     bitaxe-202, bitaxe-205, bitaxe-207, bitaxe-302, bitaxe-303, bitaxe-400, bitaxe-401, \
-     bitaxe-402, bitaxe-403, bitaxe-600, bitaxe-601, bitaxe-602, bitaxe-603, bitaxe-650, \
-     bitaxe-701, bitaxe-702, bitaxe-801, bitaxe-1201, bitaxe-1300) or a family name (bitaxe-max, \
-     bitaxe-ultra, bitaxe-hex, bitaxe-supra, bitaxe-gamma, bitaxe-gamma-duo, bitaxe-supra-hex, \
-     bitaxe-gamma-turbo, bitaxe-naja-duo, bitaxe-gamma-hex), or devkit (an ESP32-S3 module alone)"
+     bitaxe-202, bitaxe-204, bitaxe-205, bitaxe-207, bitaxe-302, bitaxe-303, bitaxe-400, \
+     bitaxe-401, bitaxe-402, bitaxe-403, bitaxe-600, bitaxe-601, bitaxe-602, bitaxe-603, \
+     bitaxe-650, bitaxe-701, bitaxe-702, bitaxe-801, bitaxe-1201, bitaxe-1300) or a family \
+     name (bitaxe-max, bitaxe-ultra, bitaxe-hex, bitaxe-supra, bitaxe-gamma, bitaxe-gamma-duo, \
+     bitaxe-supra-hex, bitaxe-gamma-turbo, bitaxe-naja-duo, bitaxe-gamma-hex), or devkit (an \
+     ESP32-S3 module alone)"
 );
 
 /// ASIC driver.
@@ -188,6 +190,7 @@ pub const VCORE_RB_OHM: f32 = 3320.0;
 pub const DS4432_RFS0_OHM: u32 = 80_000;
 #[cfg(any(
     feature = "bitaxe-202",
+    feature = "bitaxe-204",
     feature = "bitaxe-205",
     feature = "bitaxe-400",
     feature = "bitaxe-401"
@@ -394,6 +397,7 @@ pub const VOLTAGE_OPTIONS: &[u16] = &[1000, 1060, 1100, 1150, 1200, 1250];
     feature = "bitaxe-102",
     feature = "bitaxe-201",
     feature = "bitaxe-202",
+    feature = "bitaxe-204",
     feature = "bitaxe-205",
     feature = "bitaxe-207",
     feature = "bitaxe-400",
@@ -426,6 +430,7 @@ pub const ASIC_COUNT: u8 = 6;
     feature = "bitaxe-102",
     feature = "bitaxe-201",
     feature = "bitaxe-202",
+    feature = "bitaxe-204",
     feature = "bitaxe-205",
     feature = "bitaxe-207"
 ))]
@@ -478,6 +483,7 @@ pub const SWARM_COLOR: &str = "red";
 #[cfg(any(
     feature = "bitaxe-201",
     feature = "bitaxe-202",
+    feature = "bitaxe-204",
     feature = "bitaxe-205",
     feature = "bitaxe-207"
 ))]
@@ -514,6 +520,7 @@ pub const SWARM_COLOR: &str = "gray";
     feature = "bitaxe-102",
     feature = "bitaxe-201",
     feature = "bitaxe-202",
+    feature = "bitaxe-204",
     feature = "bitaxe-205",
     feature = "bitaxe-207",
     feature = "bitaxe-400",
@@ -674,9 +681,14 @@ pub fn tps546() -> (crate::vcore::Tps546Config, f32) {
     (config, frequency)
 }
 
+/// The ASIC power enable's defaults when the NVS has no `asic_enable` or `plug_sense`: the 204
+/// feeds its 5 V rail from the USB port too, so it powers the chips only with the DC jack sensed.
+const ASIC_ENABLE: bool = !cfg!(feature = "bitaxe-204");
+const PLUG_SENSE: bool = cfg!(feature = "bitaxe-204");
+
 /// Whether the ASIC power enable may turn on: the NVS's `asic_enable`, or the DC jack sensed when
-/// its `plug_sense` asks for it; on by default.
+/// its `plug_sense` asks for it; on by default except on the 204 (see `ASIC_ENABLE`).
 pub fn asic_power_allowed(jack_plugged: impl FnOnce() -> bool) -> bool {
     let (enable, sense) = crate::settings::with(|s| (s.board.asic_enable, s.board.plug_sense));
-    enable.unwrap_or(true) || (sense == Some(true) && jack_plugged())
+    enable.unwrap_or(ASIC_ENABLE) || (sense.unwrap_or(PLUG_SENSE) && jack_plugged())
 }

@@ -144,6 +144,7 @@ miniz_oxide = "0.8.9"
 bitaxe-102 = ["asic-bm1397", "ble", "datum", "display-oled", "fan-emc2101", "tls", "vcore-dac"]
 bitaxe-201 = ["asic-bm1366", "ble", "asic-temp-internal", "datum", "display-oled", "fan-emc2101", "tls", "vcore-dac"]
 bitaxe-202 = ["asic-bm1366", "ble", "asic-temp-internal", "datum", "display-oled", "fan-emc2101", "tls", "vcore-dac"]
+bitaxe-204 = ["asic-bm1366", "ble", "asic-temp-internal", "datum", "display-oled", "fan-emc2101", "tls", "vcore-dac"]
 bitaxe-205 = ["asic-bm1366", "ble", "asic-temp-internal", "datum", "display-oled", "fan-emc2101", "tls", "vcore-dac"]
 bitaxe-302 = ["asic-bm1366", "ble", "datum", "display-oled", "fan-emc2302", "tls", "vcore-tps546"]
 bitaxe-303 = ["asic-bm1366", "ble", "datum", "display-oled", "fan-emc2302", "tls", "vcore-tps546"]

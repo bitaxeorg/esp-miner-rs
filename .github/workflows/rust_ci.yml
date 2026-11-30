@@ -25,7 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         # Every board number; the family names are aliases of some of them.
-        board: [102, 201, 202, 205, 207, 302, 303, 400, 401, 402, 403, 600, 601, 602, 603, 650, 701, 702, 801, 1201, 1300]
+        board: [102, 201, 202, 204, 205, 207, 302, 303, 400, 401, 402, 403, 600, 601, 602, 603, 650, 701, 702, 801, 1201, 1300]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7

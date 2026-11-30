@@ -8,7 +8,7 @@ built on [esp-hal] and [embassy].
 | Board | Board numbers | Name feature | ASIC | Core regulator | Fan and ASIC temperature |
 |---|---|---|---|---|---|
 | [BitaxeMax] | `102` (v2.2) | `bitaxe-max` | 1 × BM1397 | TPS40305 + DS4432 DAC, INA260 | EMC2101 |
-| [BitaxeUltra] | `201`, `202`, `205` | | 1 × BM1366 | TPS40305 + DS4432 DAC, INA260 | EMC2101 (internal sensor) |
+| [BitaxeUltra] | `201`, `202`, `204`, `205` | | 1 × BM1366 | TPS40305 + DS4432 DAC, INA260 | EMC2101 (internal sensor) |
 | [BitaxeUltra] | `207` | `bitaxe-ultra` | 1 × BM1366 | TPS546 | EMC2101 |
 | [BitaxeHex] | `302`, `303` | `bitaxe-hex` (303) | 6 × BM1366 in 3 domains | TPS546, 12 V | EMC2302 (2 fans), 2 × TMP1075 |
 | [BitaxeSupra] | `400`, `401` | | 1 × BM1368 | TPS40305 + DS4432 DAC, INA260 | EMC2101 (internal sensor) |
