@@ -141,3 +141,34 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Test
         run: cargo test
+
+  # A pushed tag vX.Y.Z, X.Y.Z being the version in firmware/Cargo.toml, makes a draft release with
+  # the app image of every board, named as the update page of the web interface looks for it;
+  # GitHub's digest of each image is what its firmware check compares. Published by hand.
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [firmware-build, firmware-checks, host-checks]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Check the tag against the firmware version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' firmware/Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "the tag $GITHUB_REF_NAME is not v$version, the version in firmware/Cargo.toml"
+            exit 1
+          fi
+      - name: Download the images
+        uses: actions/download-artifact@v8
+        with:
+          pattern: esp-miner-rs-bitaxe-*
+          path: artifacts
+      - name: Create the draft release
+        run: >-
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag
+          --title "esp-miner-rs ${GITHUB_REF_NAME#v}" --generate-notes
+          artifacts/*/esp-miner-rs-bitaxe-*.bin
