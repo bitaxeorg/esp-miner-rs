@@ -39,7 +39,6 @@ use embassy_net::{Runner, StackResources};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, mutex::Mutex};
 use embassy_time::{Duration, Timer};
 use esp_alloc as _;
-use esp_backtrace as _;
 use esp_hal::{
     clock::CpuClock,
     gpio::{Level, Output, OutputConfig},
@@ -103,8 +102,19 @@ async fn main(spawner: Spawner) -> ! {
     web::www::init().await;
     let (uptime, hi, lo) = settings::with(|s| (s.total_uptime, s.cum_hashes_hi, s.cum_hashes_lo));
     system::init_totals(uptime, hi, lo);
-    if system::take_panic_mark() {
-        crate::wlog!(Error, "system", "restarted after a panic");
+    if let Some(panic) = system::take_panic() {
+        crate::wlog!(
+            Error,
+            "system",
+            "restarted after a panic: {}",
+            panic.message
+        );
+        let mut pcs = heapless::String::<120>::new();
+        for pc in &panic.pcs {
+            let _ = core::fmt::Write::write_fmt(&mut pcs, format_args!(" {pc:08x}"));
+        }
+        crate::wlog!(Error, "system", "panic at {}", panic.location);
+        crate::wlog!(Error, "system", "backtrace{}", pcs);
     }
     ota::confirm().await;
     ota::check_firmware_change().await;
@@ -376,9 +386,8 @@ async fn net_task(mut runner: Runner<'static, Interface>) {
     runner.run().await
 }
 
-/// Where the panic handler ends, once it has logged the backtrace: the miner restarts rather than
-/// staying halted.
-#[no_mangle]
-fn custom_halt() -> ! {
-    system::restart_after_panic()
+/// A miner restarts after a panic rather than staying halted; the next start reports it.
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    system::restart_after_panic(info)
 }

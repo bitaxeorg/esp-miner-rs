@@ -42,34 +42,133 @@ pub fn reset_reason() -> &'static str {
     }
 }
 
-/// Left in RTC memory by [`restart_after_panic`], which a restart keeps.
+/// The longest panic message and location kept, and the backtrace frames kept.
+const PANIC_TEXT_LEN: usize = 160;
+const PANIC_FRAMES: usize = 12;
+
+/// What a panic leaves in RTC memory, which a restart keeps, for the next start to report.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct PanicRecord {
+    mark: u32,
+    message_len: u32,
+    message: [u8; PANIC_TEXT_LEN],
+    location_len: u32,
+    location: [u8; PANIC_TEXT_LEN],
+    frames: u32,
+    pcs: [u32; PANIC_FRAMES],
+}
+
+// SAFETY: only integers, valid for any bits; the mark tells a written record from noise.
+unsafe impl esp_hal::Persistable for PanicRecord {}
+
 const PANIC_MARK: u32 = 0x5041_4e43;
 
 #[esp_hal::ram(unstable(rtc_fast, persistent))]
-static mut RESTART_MARK: u32 = 0;
+static mut PANIC_RECORD: PanicRecord = PanicRecord {
+    mark: 0,
+    message_len: 0,
+    message: [0; PANIC_TEXT_LEN],
+    location_len: 0,
+    location: [0; PANIC_TEXT_LEN],
+    frames: 0,
+    pcs: [0; PANIC_FRAMES],
+};
 
 /// This start follows a panic.
 static RESTARTED_AFTER_PANIC: AtomicBool = AtomicBool::new(false);
 
-/// Restarts the chip after a panic, once its backtrace is logged, leaving a mark for the next
-/// start to report.
-pub fn restart_after_panic() -> ! {
+/// A panic, as the next start reports it.
+pub struct Panic {
+    pub message: heapless::String<PANIC_TEXT_LEN>,
+    pub location: heapless::String<PANIC_TEXT_LEN>,
+    pub pcs: heapless::Vec<u32, PANIC_FRAMES>,
+}
+
+/// Writes into a fixed buffer, dropping what does not fit: a panic must not allocate.
+struct Truncating<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl core::fmt::Write for Truncating<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for c in s.chars() {
+            let mut utf8 = [0; 4];
+            let bytes = c.encode_utf8(&mut utf8).as_bytes();
+            if self.len + bytes.len() > self.buf.len() {
+                break;
+            }
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+        }
+        Ok(())
+    }
+}
+
+fn truncated(buf: &mut [u8], args: core::fmt::Arguments) -> u32 {
+    let mut out = Truncating { buf, len: 0 };
+    let _ = core::fmt::write(&mut out, args);
+    out.len as u32
+}
+
+/// Logs a panic, keeps its message, location and backtrace for the next start, and restarts
+/// the chip.
+pub fn restart_after_panic(info: &core::panic::PanicInfo) -> ! {
+    let backtrace = esp_backtrace::Backtrace::capture();
+    defmt::error!("panic: {}", defmt::Display2Format(info));
+    let mut record = PanicRecord {
+        mark: PANIC_MARK,
+        message_len: 0,
+        message: [0; PANIC_TEXT_LEN],
+        location_len: 0,
+        location: [0; PANIC_TEXT_LEN],
+        frames: 0,
+        pcs: [0; PANIC_FRAMES],
+    };
+    record.message_len = truncated(&mut record.message, format_args!("{}", info.message()));
+    if let Some(l) = info.location() {
+        record.location_len = truncated(
+            &mut record.location,
+            format_args!("{}:{}", l.file(), l.line()),
+        );
+    }
+    for (slot, frame) in record.pcs.iter_mut().zip(backtrace.frames()) {
+        *slot = frame.program_counter() as u32;
+        defmt::error!("{=u32:#010x}", *slot);
+        record.frames += 1;
+    }
     // SAFETY: written here and read once at boot, never concurrently (nothing runs after this)
-    unsafe { core::ptr::addr_of_mut!(RESTART_MARK).write_volatile(PANIC_MARK) };
+    unsafe { core::ptr::addr_of_mut!(PANIC_RECORD).write_volatile(record) };
     esp_hal::system::software_reset()
 }
 
-/// Takes the mark of [`restart_after_panic`], once at boot. Returns whether this start follows a
-/// panic.
-pub fn take_panic_mark() -> bool {
+/// Takes what [`restart_after_panic`] kept, once at boot: the panic this start follows, if any.
+pub fn take_panic() -> Option<Panic> {
     // SAFETY: see `restart_after_panic`
-    let marked = unsafe {
-        let marked = core::ptr::addr_of!(RESTART_MARK).read_volatile() == PANIC_MARK;
-        core::ptr::addr_of_mut!(RESTART_MARK).write_volatile(0);
-        marked
+    let record = unsafe {
+        let record = core::ptr::addr_of!(PANIC_RECORD).read_volatile();
+        core::ptr::addr_of_mut!(PANIC_RECORD.mark).write_volatile(0);
+        record
     };
-    RESTARTED_AFTER_PANIC.store(marked, Ordering::Relaxed);
-    marked
+    if record.mark != PANIC_MARK {
+        return None;
+    }
+    RESTARTED_AFTER_PANIC.store(true, Ordering::Relaxed);
+    let text = |bytes: &[u8], len: u32| {
+        let bytes = &bytes[..(len as usize).min(bytes.len())];
+        let mut s = heapless::String::new();
+        let _ = s.push_str(core::str::from_utf8(bytes).unwrap_or("?"));
+        s
+    };
+    Some(Panic {
+        message: text(&record.message, record.message_len),
+        location: text(&record.location, record.location_len),
+        pcs: record.pcs[..(record.frames as usize).min(PANIC_FRAMES)]
+            .iter()
+            .copied()
+            .collect(),
+    })
 }
 
 static PSRAM_SIZE: AtomicUsize = AtomicUsize::new(0);
