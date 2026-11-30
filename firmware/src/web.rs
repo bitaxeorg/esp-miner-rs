@@ -62,7 +62,9 @@ impl AppBuilder for App {
 static CONFIG: picoserve::Config = picoserve::Config::new(picoserve::Timeouts {
     start_read_request: picoserve::time::Duration::from_secs(5),
     persistent_start_read_request: picoserve::time::Duration::from_secs(5),
-    read_request: picoserve::time::Duration::from_secs(10),
+    // the whole request, body included: a firmware upload takes about a minute over Wi-Fi (a
+    // stalled connection is still dropped after the socket's inactivity timeout)
+    read_request: picoserve::time::Duration::from_secs(300),
     write: picoserve::time::Duration::from_secs(10),
 })
 .keep_connection_alive();
