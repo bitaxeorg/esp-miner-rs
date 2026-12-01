@@ -23,8 +23,10 @@ built on [esp-hal] and [embassy].
 ### Status
 
 This is a proof of concept:
-- The firmware has not run on hardware since the ASIC, power and pool tasks were written: treat
-  every board as untested.
+- The firmware mines on the boards it has run on so far: a Supra 401, a Gamma 600 and an Ultra
+  204, since 2026-11-30, at the hashrate their chips should give, on Stratum V2, and they update
+  through the web interface. The other boards are built from their schematics and have not run
+  on hardware yet: treat them as untested.
 - The BitaxeMax can't mine yet: the BM1397 needs midstates, which [bm13xx-rs] doesn't compute yet.
 - The web interface follows AxeOS: dashboard, scoreboard, swarm, logs, system, pool, network,
   theme, settings and update pages, rendered on the device with [htmx], and the AxeOS JSON API
