@@ -93,6 +93,7 @@ async fn main(spawner: Spawner) -> ! {
     esp_alloc::heap_allocator!(size: 40 * 1024);
     // the statistics first, at the start of the PSRAM (else on the heap)
     let psram = stats::init(psram);
+    let psram = system::add_psram_heap(psram);
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);

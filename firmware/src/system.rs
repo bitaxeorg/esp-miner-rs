@@ -174,6 +174,41 @@ pub fn take_panic() -> Option<Panic> {
 static PSRAM_SIZE: AtomicUsize = AtomicUsize::new(0);
 static PSRAM_IN_USE: AtomicBool = AtomicBool::new(false);
 
+/// The PSRAM the heap takes after its internal RAM: the Bluetooth controller of the setup service
+/// leaves the internal RAM a few KiB, which a page of the web interface or a change of the
+/// settings outgrows.
+const PSRAM_HEAP: usize = 256 * 1024;
+/// The PSRAM the heap took: [`PSRAM_HEAP`], or 0 without PSRAM.
+static PSRAM_HEAP_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// Gives the heap the start of `psram`, tried after the internal RAM; returns the rest.
+pub fn add_psram_heap(psram: Option<&'static mut [u8]>) -> Option<&'static mut [u8]> {
+    let memory = psram?;
+    if memory.len() < 2 * PSRAM_HEAP {
+        return Some(memory);
+    }
+    let (heap, rest) = memory.split_at_mut(PSRAM_HEAP);
+    // SAFETY: borrowed for the program's life and given to the heap alone; the internal regions
+    // were added before, so allocations without capabilities try them first
+    unsafe {
+        esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
+            heap.as_mut_ptr(),
+            heap.len(),
+            esp_alloc::MemoryCapability::External.into(),
+        ))
+    };
+    PSRAM_HEAP_SIZE.store(PSRAM_HEAP, Ordering::Relaxed);
+    Some(rest)
+}
+
+fn internal() -> Capabilities {
+    esp_alloc::MemoryCapability::Internal.into()
+}
+
+fn external() -> Capabilities {
+    esp_alloc::MemoryCapability::External.into()
+}
+
 /// The PSRAM found at boot, in bytes (0 without).
 pub fn set_psram_size(size: usize) {
     PSRAM_SIZE.store(size, Ordering::Relaxed);
@@ -188,17 +223,20 @@ pub fn set_psram_in_use(in_use: bool) {
     PSRAM_IN_USE.store(in_use, Ordering::Relaxed);
 }
 
-/// PSRAM not in use, in bytes.
+/// PSRAM not in use, in bytes: the free part of the heap's, and the rest unless a DATUM session
+/// holds it.
 pub fn free_psram() -> usize {
+    let heap_free = esp_alloc::HEAP.free_caps(external());
     if PSRAM_IN_USE.load(Ordering::Relaxed) {
-        0
+        heap_free
     } else {
-        psram_size()
+        psram_size() - (PSRAM_HEAP_SIZE.load(Ordering::Relaxed) - heap_free)
     }
 }
 
-/// The most heap in use since the start, the allocations of [`largest_free_block`] left out.
-static PEAK_USED: AtomicUsize = AtomicUsize::new(0);
+/// The least internal heap free since the start, the allocations of [`largest_free_block`] left
+/// out.
+static MIN_FREE: AtomicUsize = AtomicUsize::new(usize::MAX);
 static PROBING: AtomicBool = AtomicBool::new(false);
 
 type Capabilities = esp_alloc::export::enumset::EnumSet<esp_alloc::MemoryCapability>;
@@ -207,7 +245,7 @@ type Capabilities = esp_alloc::export::enumset::EnumSet<esp_alloc::MemoryCapabil
 #[unsafe(no_mangle)]
 fn _esp_alloc_alloc(heap: &esp_alloc::EspHeap, _caps: Capabilities, ptr: usize, _size: usize) {
     if ptr != 0 && !PROBING.load(Ordering::Relaxed) {
-        PEAK_USED.fetch_max(heap.used(), Ordering::Relaxed);
+        MIN_FREE.fetch_min(heap.free_caps(internal()), Ordering::Relaxed);
     }
 }
 
@@ -215,19 +253,19 @@ fn _esp_alloc_alloc(heap: &esp_alloc::EspHeap, _caps: Capabilities, ptr: usize, 
 #[unsafe(no_mangle)]
 fn _esp_alloc_dealloc(_heap: &esp_alloc::EspHeap, _ptr: usize, _size: usize) {}
 
-/// The largest block the heap can give at once: the largest allocation that succeeds, found by
-/// halving (to 32 bytes) with interrupts off, so nothing else allocates meanwhile.
+/// The largest block the internal heap can give at once: the largest allocation that succeeds,
+/// found by halving (to 32 bytes) with interrupts off, so nothing else allocates meanwhile.
 pub fn largest_free_block() -> usize {
     critical_section::with(|_| {
         PROBING.store(true, Ordering::Relaxed);
-        let (mut fits, mut too_big) = (0usize, esp_alloc::HEAP.free() + 1);
+        let (mut fits, mut too_big) = (0usize, esp_alloc::HEAP.free_caps(internal()) + 1);
         while too_big - fits > 32 {
             let size = (fits + too_big) / 2;
             let Ok(layout) = core::alloc::Layout::from_size_align(size, 4) else {
                 break;
             };
             // SAFETY: a non-zero size; the block is given back at once
-            let block = unsafe { esp_alloc::HEAP.alloc_caps(Capabilities::empty(), layout) };
+            let block = unsafe { esp_alloc::HEAP.alloc_caps(internal(), layout) };
             if block.is_null() {
                 too_big = size;
             } else {
@@ -241,11 +279,10 @@ pub fn largest_free_block() -> usize {
     })
 }
 
-/// The heap: free bytes now, and the fewest free since the start.
+/// The internal heap: free bytes now, and the fewest free since the start.
 pub fn heap() -> (usize, usize) {
-    let stats = esp_alloc::HEAP.stats();
-    let peak = PEAK_USED.load(Ordering::Relaxed).max(stats.current_usage);
-    (stats.size - stats.current_usage, stats.size - peak)
+    let free = esp_alloc::HEAP.free_caps(internal());
+    (free, MIN_FREE.load(Ordering::Relaxed).min(free))
 }
 
 /// The counters a restart keeps.
