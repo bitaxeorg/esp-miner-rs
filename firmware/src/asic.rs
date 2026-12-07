@@ -27,7 +27,7 @@ use esp_hal::{
 use fugit::HertzU64;
 use heapless::String;
 use miner_core::{
-    hashrate::{HashCounters, HashrateMeter},
+    hashrate::{DomainWatch, HashCounters, HashrateMeter},
     job::{JobBook, MiningJob},
     midstate::{self, MAX_MIDSTATES},
     scoreboard::Entry,
@@ -64,6 +64,13 @@ const STATUS_PERIOD: Duration = Duration::from_secs(1);
 const COUNTER_PERIOD: Duration = Duration::from_secs(5);
 /// How long nonces below a raised chip difficulty are still taken: those found before.
 const RAISE_GRACE: Duration = Duration::from_secs(1);
+/// The least time between two restarts of the chain for a stopped hash domain, so that a chip
+/// whose domain stops again at once does not keep the chain restarting.
+const DOMAIN_RESTART_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+/// When the chain was last restarted for a stopped hash domain, in seconds since the start (0:
+/// never).
+static DOMAIN_RESTART_S: AtomicU32 = AtomicU32::new(0);
 
 type UartError = <Uart<'static, Async> as embedded_io::ErrorType>::Error;
 type ChainError = bm13xx_chain::Error<UartError, Infallible, Infallible>;
@@ -346,6 +353,9 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
     let mut counted_1m = HashrateMeter::<6>::new(now, BUCKET_10S_MS);
     let mut counted_10m = HashrateMeter::<60>::new(now, BUCKET_10S_MS);
     let mut counted_1h = HashrateMeter::<60>::new(now, BUCKET_1MIN_MS);
+    // a hash domain that stops while the others of its chip go on
+    let mut domain_watch =
+        DomainWatch::<{ board::ASIC_COUNT as usize * MAX_HASH_DOMAINS }>::default();
     let mut next_counters = Instant::now();
     let mut next_status = Instant::now();
     loop {
@@ -489,6 +499,16 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                 }
                 let _ = chips.push(chip);
             }
+            let mut stopped = None;
+            if ramp.is_some() {
+                domain_watch.clear();
+            } else {
+                for (i, chip) in chips.iter().enumerate() {
+                    if let Some(d) = domain_watch.reading(i, MAX_HASH_DOMAINS, &chip.domains) {
+                        stopped.get_or_insert((i, d, chip.domains.clone()));
+                    }
+                }
+            }
             let at = Instant::now().as_millis();
             status::update(|s| {
                 s.chip_hashrates = chips;
@@ -499,6 +519,28 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
             counted_10m.record_n(now, counts);
             counted_1h.record_n(now, counts);
             next_counters = Instant::now() + COUNTER_PERIOD;
+            if let Some((chip, domain, rates)) = stopped {
+                let now_s = (Instant::now().as_secs() as u32).max(1);
+                let last = DOMAIN_RESTART_S.load(Ordering::Relaxed);
+                if last == 0 || now_s - last >= DOMAIN_RESTART_INTERVAL.as_secs() as u32 {
+                    DOMAIN_RESTART_S.store(now_s, Ordering::Relaxed);
+                    wlog!(
+                        Warn,
+                        "asic",
+                        "chip {} hash domain {} stopped (domains at {:?} GH/s): restarting the chain",
+                        chip,
+                        domain,
+                        rates.as_slice()
+                    );
+                    return Ok(());
+                }
+                warn!(
+                    "chip {} hash domain {} stopped, the chain restarted less than {} min ago",
+                    chip,
+                    domain,
+                    DOMAIN_RESTART_INTERVAL.as_secs() / 60
+                );
+            }
         }
         if Instant::now() >= next_status {
             let now = Instant::now().as_millis();

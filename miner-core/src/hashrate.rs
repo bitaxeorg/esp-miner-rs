@@ -90,9 +90,125 @@ impl<const N: usize> HashCounters<N> {
     }
 }
 
+/// A hash domain is low below this fraction of the best domain of its chip.
+pub const DOMAIN_LOW_FRACTION: f32 = 0.25;
+/// Readings in a row that make a low hash domain a stopped one.
+pub const DOMAIN_STOPPED_READINGS: u8 = 12;
+/// The best domain of a chip must reach this many GH/s for the others to be judged.
+pub const DOMAIN_MIN_BEST_GHS: f32 = 1.0;
+
+/// Watches the hash domains of each chip for one that stops hashing while the others go on: its
+/// rate below [`DOMAIN_LOW_FRACTION`] of the best domain of its chip for
+/// [`DOMAIN_STOPPED_READINGS`] readings in a row. `N` is the number of domains of all chips.
+pub struct DomainWatch<const N: usize> {
+    /// Low readings in a row, per domain: chip × domains per chip + domain.
+    low: [u8; N],
+}
+
+impl<const N: usize> Default for DomainWatch<N> {
+    fn default() -> Self {
+        Self { low: [0; N] }
+    }
+}
+
+impl<const N: usize> DomainWatch<N> {
+    /// Takes a reading of chip `chip`'s domains, in GH/s, `per_chip` slots per chip. Returns a
+    /// domain of that chip which has just been low for [`DOMAIN_STOPPED_READINGS`] readings in a
+    /// row; its count starts again, so a domain that stays stopped is reported again that many
+    /// readings later.
+    pub fn reading(&mut self, chip: usize, per_chip: usize, domains: &[f32]) -> Option<usize> {
+        if domains.len() < 2 {
+            return None;
+        }
+        let best = domains.iter().copied().fold(0.0f32, f32::max);
+        let mut stopped = None;
+        for (d, &rate) in domains.iter().enumerate().take(per_chip) {
+            let Some(low) = self.low.get_mut(chip * per_chip + d) else {
+                continue;
+            };
+            if best >= DOMAIN_MIN_BEST_GHS && rate < best * DOMAIN_LOW_FRACTION {
+                *low = low.saturating_add(1);
+            } else {
+                *low = 0;
+            }
+            if *low >= DOMAIN_STOPPED_READINGS {
+                *low = 0;
+                stopped.get_or_insert(d);
+            }
+        }
+        stopped
+    }
+
+    /// Forgets every reading: the rates of a ramp or of a restart say nothing about a domain.
+    pub fn clear(&mut self) {
+        self.low = [0; N];
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stopped_domain_is_reported_after_a_minute() {
+        // the Supra 401 of 2026-12-07: domain 1 at 6 GH/s, the others near 160
+        let mut watch = DomainWatch::<4>::default();
+        let rates = [165.3, 6.0, 161.0, 155.8];
+        for _ in 1..DOMAIN_STOPPED_READINGS {
+            assert_eq!(watch.reading(0, 4, &rates), None);
+        }
+        assert_eq!(watch.reading(0, 4, &rates), Some(1));
+        // counted again from zero
+        for _ in 1..DOMAIN_STOPPED_READINGS {
+            assert_eq!(watch.reading(0, 4, &rates), None);
+        }
+        assert_eq!(watch.reading(0, 4, &rates), Some(1));
+    }
+
+    #[test]
+    fn a_domain_that_recovers_starts_over() {
+        let mut watch = DomainWatch::<4>::default();
+        for _ in 0..DOMAIN_STOPPED_READINGS - 1 {
+            watch.reading(0, 4, &[160.0, 6.0, 160.0, 160.0]);
+        }
+        assert_eq!(watch.reading(0, 4, &[160.0, 150.0, 160.0, 160.0]), None);
+        for _ in 1..DOMAIN_STOPPED_READINGS {
+            assert_eq!(watch.reading(0, 4, &[160.0, 6.0, 160.0, 160.0]), None);
+        }
+        assert_eq!(watch.reading(0, 4, &[160.0, 6.0, 160.0, 160.0]), Some(1));
+    }
+
+    #[test]
+    fn domains_judged_against_the_best_of_their_chip() {
+        let mut watch = DomainWatch::<8>::default();
+        let mut found = None;
+        for _ in 0..DOMAIN_STOPPED_READINGS {
+            // chip 0 healthy and uneven, chip 1 with three stopped domains
+            assert_eq!(watch.reading(0, 4, &[140.0, 160.0, 120.0, 150.0]), None);
+            found = watch.reading(1, 4, &[2.0, 0.0, 158.0, 1.0]);
+        }
+        assert_eq!(found, Some(0));
+    }
+
+    #[test]
+    fn nothing_judged_while_the_chip_barely_hashes() {
+        // the first reading after a start (counter deltas 0), or a chip being brought up
+        let mut watch = DomainWatch::<4>::default();
+        for _ in 0..2 * DOMAIN_STOPPED_READINGS {
+            assert_eq!(watch.reading(0, 4, &[0.0, 0.0, 0.0, 0.0]), None);
+            assert_eq!(watch.reading(0, 4, &[0.5, 0.0, 0.1, 0.0]), None);
+        }
+    }
+
+    #[test]
+    fn clear_forgets_the_low_readings() {
+        let mut watch = DomainWatch::<4>::default();
+        for _ in 0..DOMAIN_STOPPED_READINGS - 1 {
+            watch.reading(0, 4, &[160.0, 6.0, 160.0, 160.0]);
+        }
+        watch.clear();
+        assert_eq!(watch.reading(0, 4, &[160.0, 6.0, 160.0, 160.0]), None);
+    }
 
     #[test]
     fn counter_deltas_wrap_around() {
