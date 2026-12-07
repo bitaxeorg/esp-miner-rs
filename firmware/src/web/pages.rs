@@ -1588,30 +1588,34 @@ pub async fn pool_form(i: usize) -> Reply {
                     Esc(&crate::pool::stored_certificate(i))
                 );
         }
+        // only the chosen protocol's fields are shown; the others' are kept and saved with them
+        let hide = |shown: bool| if shown { "" } else { " class='hidden'" };
+        let (hide_sv1, hide_sv2, hide_datum) = (hide(!sv2 && !datum), hide(sv2), hide(datum));
         let _ = write!(
                 out,
                 "<form data-pool='{i}' onsubmit='savePool(event)'><div class='grid grid-2'>\
-                 <div class='field'><label>Protocol</label><select name='stratumProtocol'>\
+                 <div class='field'><label>Protocol</label><select name='stratumProtocol' onchange='poolProtocol(this)'>\
                  <option value='SV1'{}>Stratum V1</option><option value='SV2'{}>Stratum V2</option><option value='DATUM'{}>DATUM</option></select></div>\
                  <div class='field'><label>Stratum Host</label><input class='input-text' name='stratumURL' required value='{}'></div>\
                  <div class='field'><label>Stratum Port</label><input class='input-text' type='number' name='stratumPort' min='1' max='65535' required value='{port}'></div>\
                  <div class='field'><label>User</label><input class='input-text' name='stratumUser' required sensitive-data value='{}'></div>\
+                 </div><div data-protocol='SV1'{hide_sv1}><div class='grid grid-2'>\
                  <div class='field'><label>Password</label><input class='input-text' type='password' name='stratumPassword' value='{}'></div>\
                  <div class='field'><label>Suggested Difficulty</label><input class='input-text' type='number' name='stratumSuggestedDifficulty' min='0' value='{diff}'></div>\
-                 </div><label class='checkbox'><input type='checkbox' name='stratumExtranonceSubscribe' value='true'{}>Enable Extranonce Subscribe</label>{tls}\
-                 <h4>Stratum V2</h4><div class='grid grid-2'>\
+                 </div><label class='checkbox'><input type='checkbox' name='stratumExtranonceSubscribe' value='true'{}>Enable Extranonce Subscribe</label>{tls}</div>\
+                 <div data-protocol='SV2'{hide_sv2}><h4>Stratum V2</h4><div class='grid grid-2'>\
                  <div class='field'><label>Channel Type</label><select name='stratumV2ChannelType'>\
                  <option value='extended'{}>Extended</option><option value='standard'{}>Standard</option></select></div>\
                  <div class='field'><label>Authority Public Key</label><input class='input-text' name='stratumV2AuthorityPubkey' maxlength='128' value='{}'></div>\
-                 </div><label class='checkbox'><input type='checkbox' name='stratumV2RequireAuth' value='true'{}>Require Authentication</label>\
-                 <h4>DATUM</h4><p class='muted'>The miner builds its blocks from the templates of a Bitcoin node and mines them for the DATUM pool above; the User is the payout address. Needs a module with PSRAM.</p><div class='grid grid-2'>\
+                 </div><label class='checkbox'><input type='checkbox' name='stratumV2RequireAuth' value='true'{}>Require Authentication</label></div>\
+                 <div data-protocol='DATUM'{hide_datum}><h4>DATUM</h4><p class='muted'>The miner builds its blocks from the templates of a Bitcoin node and mines them for the DATUM pool above; the User is the payout address. Needs a module with PSRAM.</p><div class='grid grid-2'>\
                  <div class='field'><label>Pool Public Key</label><input class='input-text' name='datumPoolPubkey' maxlength='128' placeholder='OCEAN' value='{}'></div>\
                  <div class='field'><label>Coinbase Tag</label><input class='input-text' name='datumCoinbaseTag' maxlength='64' placeholder='{}' value='{}'></div>\
                  <div class='field'><label>Bitcoin Node Host</label><input class='input-text' name='datumNodeURL' maxlength='64' value='{}'></div>\
                  <div class='field'><label>Bitcoin Node RPC Port</label><input class='input-text' type='number' name='datumNodePort' min='0' max='65535' placeholder='{}' value='{}'></div>\
                  <div class='field'><label>Bitcoin Node RPC User</label><input class='input-text' name='datumNodeUser' maxlength='64' value='{}'></div>\
                  <div class='field'><label>Bitcoin Node RPC Password</label><input class='input-text' type='password' name='datumNodePassword' maxlength='64' value='{}'></div>\
-                 </div>\
+                 </div></div>\
                  <div class='buttons'><button class='btn' type='submit'>Save</button>",
                 selected(!sv2 && !datum),
                 selected(sv2),

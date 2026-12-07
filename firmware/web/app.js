@@ -1017,6 +1017,12 @@ document.addEventListener("DOMContentLoaded", chartInit);
 
 // A pool of the Pool page, saved whole through the API (its certificate can exceed a form post).
 // a pool form's entry, as `PUT /api/system/pools/{id}` takes it
+// shows the fields of the protocol chosen in a pool form and hides the others', which are still saved
+function poolProtocol(select) {
+  for (const part of select.form.querySelectorAll("[data-protocol]")) {
+    part.classList.toggle("hidden", part.dataset.protocol !== select.value);
+  }
+}
 function poolEntry(form) {
   const data = new FormData(form);
   const text = (name) => String(data.get(name) ?? "").trim();
