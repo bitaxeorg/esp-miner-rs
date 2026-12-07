@@ -201,6 +201,22 @@ pub fn add_psram_heap(psram: Option<&'static mut [u8]>) -> Option<&'static mut [
     Some(rest)
 }
 
+/// What `make` returns, on the heap: in the PSRAM's part of it when there is one, for the large
+/// buffers the internal RAM should not hold.
+pub fn boxed_external<T>(make: impl FnOnce() -> T) -> alloc::boxed::Box<T> {
+    let layout = core::alloc::Layout::new::<T>();
+    // SAFETY: the layout of a sized `T`
+    let ptr = unsafe { esp_alloc::HEAP.alloc_caps(external(), layout) } as *mut T;
+    if ptr.is_null() {
+        return alloc::boxed::Box::new(make());
+    }
+    // SAFETY: allocated above for a `T` by the global allocator, which frees it from any region
+    unsafe {
+        ptr.write(make());
+        alloc::boxed::Box::from_raw(ptr)
+    }
+}
+
 fn internal() -> Capabilities {
     esp_alloc::MemoryCapability::Internal.into()
 }

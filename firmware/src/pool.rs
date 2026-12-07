@@ -73,8 +73,10 @@ const IDLE_POLL: Duration = Duration::from_millis(10);
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(300);
 const SOCKET_KEEP_ALIVE: Duration = Duration::from_secs(60);
 
-/// The Stratum V1 client, over TCP or TLS.
-type StratumClient<C> = Client<C, 1480, 512>;
+/// The Stratum V1 client, over TCP or TLS. A pool paying many addresses in its coinbase sends
+/// job notifications of several KiB, so the line buffer is large and the client lives on the
+/// heap, in the PSRAM's part of it when there is one.
+type StratumClient<C> = Client<C, { 16 * 1024 }, 512>;
 
 enum SessionError {
     Dns(DnsError),
@@ -505,7 +507,7 @@ async fn session(
     let socket = connect(stack, rx_buf, tx_buf, pool).await?;
     if pool.tls == 0 {
         return run(
-            StratumClient::new(Sniff::new(socket)),
+            crate::system::boxed_external(|| StratumClient::new(Sniff::new(socket))),
             pool,
             &credentials,
             authorized,
@@ -545,7 +547,7 @@ async fn tls_session(
         .map_err(SessionError::Tls)?;
     wlog!(Info, "pool", "TLS session open");
     run(
-        StratumClient::new(Sniff::new(stream)),
+        crate::system::boxed_external(|| StratumClient::new(Sniff::new(stream))),
         pool,
         credentials,
         authorized,
@@ -643,7 +645,7 @@ impl<C: embedded_io_async::Write> embedded_io_async::Write for Sniff<C> {
 async fn run<
     C: embedded_io_async::Read + embedded_io_async::ReadReady + embedded_io_async::Write,
 >(
-    mut client: StratumClient<C>,
+    mut client: alloc::boxed::Box<StratumClient<C>>,
     pool: &PoolConfig,
     credentials: &(String<64>, String<64>),
     authorized: &mut bool,
@@ -701,8 +703,8 @@ async fn run<
                 busy = true;
                 client
                     .send_submit(stratum_v1::Share {
-                        job_id: String::try_from(share.job_id.as_str()).unwrap_or_default(),
-                        extranonce2: Vec::from_slice(&share.extranonce2).unwrap_or_default(),
+                        job_id: share.job_id.as_str().into(),
+                        extranonce2: share.extranonce2.to_vec(),
                         ntime: share.ntime,
                         nonce: share.nonce,
                         version_bits: share.version_bits,
@@ -720,7 +722,7 @@ async fn run<
                     Ok(job) => {
                         busy = true;
                         let _ = JOBS.try_send(MiningJob::from_stratum_v1(
-                            job.job_id,
+                            String::try_from(job.job_id.as_str()).unwrap_or_default(),
                             &job.extranonce2,
                             job.header.version,
                             job.header.prev_blockhash,
@@ -760,14 +762,10 @@ async fn handle_message<
     payout_user: Option<&str>,
 ) -> Result<(), SessionError> {
     match msg {
-        Message::Configured => {
-            client
-                .send_connect(Some(String::from_str(CLIENT_NAME).unwrap()))
-                .await?
-        }
+        Message::Configured => client.send_connect(Some(CLIENT_NAME.into())).await?,
         Message::Connected => {
             client
-                .send_authorize(credentials.0.clone(), credentials.1.clone())
+                .send_authorize(credentials.0.as_str().into(), credentials.1.as_str().into())
                 .await?
         }
         Message::Authorized => {

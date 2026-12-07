@@ -125,7 +125,7 @@ smoltcp = { version = "0.13.0", default-features = false, features = [
     "socket-udp",
 ] }
 static_cell = { version = "2.1.1", features = ["nightly"] }
-stratum-v1 = { version = "0.5.0", features = ["defmt"] }
+stratum-v1 = { version = "0.6.0", features = ["defmt", "alloc"] }
 tmp1075 = { version = "0.2.0", default-features = false, optional = true, features = [
     "async",
 ] }
