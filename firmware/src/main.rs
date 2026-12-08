@@ -166,33 +166,45 @@ async fn main(spawner: Spawner) -> ! {
         #[cfg(feature = "vcore-dac")]
         let vcore = {
             use esp_hal::analog::adc::{Adc, AdcCalCurve, AdcConfig, Attenuation};
-            let mut adc_config = AdcConfig::new();
-            let vcore_pin = adc_config
-                .enable_pin_with_cal::<_, AdcCalCurve<_>>(peripherals.GPIO2, Attenuation::_11dB);
-            vcore::Vcore::new(
-                ds4432::AsyncDS4432::with_rfs(
-                    I2cDevice::new(i2c_bus),
-                    Some(board::DS4432_RFS0_OHM),
-                    None,
-                )
-                .unwrap(),
+            // driven off first, whatever answers on the bus
+            let enable = Output::new(peripherals.GPIO10, Level::High, OutputConfig::default());
+            match i2c_part("INA260", || {
                 ina260::AsyncINA260::new(I2cDevice::new(i2c_bus))
-                    .await
-                    .unwrap(),
-                Output::new(peripherals.GPIO10, Level::High, OutputConfig::default()),
-                // the DC jack's sense
-                esp_hal::gpio::Input::new(
-                    peripherals.GPIO12,
-                    esp_hal::gpio::InputConfig::default(),
-                ),
-                Adc::new(peripherals.ADC1, adc_config).into_async(),
-                vcore_pin,
-            )
+            })
+            .await
+            {
+                Some(monitor) => {
+                    let mut adc_config = AdcConfig::new();
+                    let vcore_pin = adc_config.enable_pin_with_cal::<_, AdcCalCurve<_>>(
+                        peripherals.GPIO2,
+                        Attenuation::_11dB,
+                    );
+                    Some(vcore::Vcore::new(
+                        ds4432::AsyncDS4432::with_rfs(
+                            I2cDevice::new(i2c_bus),
+                            Some(board::DS4432_RFS0_OHM),
+                            None,
+                        )
+                        .unwrap(),
+                        monitor,
+                        enable,
+                        // the DC jack's sense
+                        esp_hal::gpio::Input::new(
+                            peripherals.GPIO12,
+                            esp_hal::gpio::InputConfig::default(),
+                        ),
+                        Adc::new(peripherals.ADC1, adc_config).into_async(),
+                        vcore_pin,
+                    ))
+                }
+                // GPIO10 keeps driving its high level once `enable` goes: the regulator stays off
+                None => None,
+            }
         };
         // TPS546 over PMBus, off until the power task has configured it, and on some boards an ASIC
         // power enable (GPIO10) active high, off until then too.
         #[cfg(feature = "vcore-tps546")]
-        let vcore = vcore::Vcore::new(
+        let vcore = Some(vcore::Vcore::new(
             I2cDevice::new(i2c_bus),
             #[cfg(feature = "asic-enable")]
             Some(Output::new(
@@ -202,28 +214,37 @@ async fn main(spawner: Spawner) -> ! {
             )),
             #[cfg(not(feature = "asic-enable"))]
             None,
-        );
+        ));
         #[cfg(feature = "fan-emc2101")]
-        let cooling = cooling::Cooling::new(
+        let cooling = i2c_part("EMC2101", || {
             emc2101::AsyncEMC2101::new(I2cDevice::new(i2c_bus))
-                .await
-                .unwrap(),
-        );
+        })
+        .await
+        .map(cooling::Cooling::new);
         #[cfg(feature = "fan-emc2103")]
-        let cooling = cooling::Cooling::new(
+        let cooling = i2c_part("EMC2103", || {
             emc2103::AsyncEMC2103::new(I2cDevice::new(i2c_bus))
-                .await
-                .unwrap(),
-        );
+        })
+        .await
+        .map(cooling::Cooling::new);
         #[cfg(feature = "fan-emc2302")]
-        let cooling = cooling::Cooling::new(
+        let cooling = i2c_part("EMC2302", || {
             emc230x::Emc230x::new(I2cDevice::new(i2c_bus), board::EMC2302_ADDRESS)
-                .await
-                .unwrap(),
-            board::TMP1075_ADDRESSES
-                .map(|address| tmp1075::Tmp1075::with_address(address, I2cDevice::new(i2c_bus))),
-        );
-        spawner.spawn(power::power_task(vcore, cooling).unwrap());
+        })
+        .await
+        .map(|fans| {
+            cooling::Cooling::new(
+                fans,
+                board::TMP1075_ADDRESSES.map(|address| {
+                    tmp1075::Tmp1075::with_address(address, I2cDevice::new(i2c_bus))
+                }),
+            )
+        });
+        // Without a part (a hardware fault, see `i2c_part`) no power task: the regulator's and the
+        // ASIC power's enables keep driving their off level once their drivers go.
+        if let (Some(vcore), Some(cooling)) = (vcore, cooling) {
+            spawner.spawn(power::power_task(vcore, cooling).unwrap());
+        }
 
         // ASIC chain: UART1 (TX GPIO17, RX GPIO18), NRST on GPIO1 (active low).
         let uart_config = uart::Config::default().with_baudrate(115_200);
@@ -385,6 +406,49 @@ async fn main(spawner: Spawner) -> ! {
 #[embassy_executor::task(pool_size = 2)]
 async fn net_task(mut runner: Runner<'static, Interface>) {
     runner.run().await
+}
+
+/// Tries of an I2C part's set-up at boot, and the time between them.
+#[cfg(not(feature = "devkit"))]
+const I2C_PART_TRIES: u32 = 5;
+#[cfg(not(feature = "devkit"))]
+const I2C_PART_RETRY: Duration = Duration::from_millis(200);
+
+/// Sets up the I2C part `name` with `setup`, tried again when it fails: a reset that cut one of
+/// its transactions can leave a part deaf to its address for a moment. A part that never answers
+/// is a hardware fault: reported, and `None`, so the chips are never powered.
+#[cfg(not(feature = "devkit"))]
+async fn i2c_part<T, E: core::fmt::Debug, F: core::future::Future<Output = Result<T, E>>>(
+    name: &str,
+    mut setup: impl FnMut() -> F,
+) -> Option<T> {
+    for attempt in 1..=I2C_PART_TRIES {
+        match setup().await {
+            Ok(part) => return Some(part),
+            Err(e) => {
+                wlog!(
+                    Warn,
+                    "power",
+                    "{} did not answer ({}/{}): {:?}",
+                    name,
+                    attempt,
+                    I2C_PART_TRIES,
+                    e
+                );
+                Timer::after(I2C_PART_RETRY).await;
+            }
+        }
+    }
+    wlog!(
+        Error,
+        "power",
+        "{} not found: the chips stay unpowered",
+        name
+    );
+    let mut message = heapless::String::<64>::new();
+    let _ = core::fmt::Write::write_fmt(&mut message, format_args!("{name} Not Found"));
+    status::update(|s| s.hardware_fault = Some(message));
+    None
 }
 
 /// A miner restarts after a panic rather than staying halted; the next start reports it.
