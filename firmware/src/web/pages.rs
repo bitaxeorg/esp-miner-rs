@@ -1230,6 +1230,9 @@ pub async fn settings_page() -> Reply {
     let set = settings::get();
     layout(Page::Settings, "AxeOS Settings", |out| {
         out.push_str("<div class='card'><h2>Settings</h2>");
+        if crate::autotune::running() {
+            out.push_str("<div class='message info'>An <a href='/autotune'>auto-tune</a> test is running: the ASIC runs at its points, not at the frequency and core voltage below. Saving another frequency or core voltage stops it.</div>");
+        }
         if set.overclock_enabled {
             out.push_str("<div class='message warn'>Custom settings can cause damage &amp; system instability. Only modify these settings if you understand the risks of running outside designed parameters.</div>");
         }
@@ -1337,7 +1340,136 @@ pub async fn settings_page() -> Reply {
         out.push_str(
             "</select></div></div></div><div class='buttons'><button class='btn' type='submit'>Save</button>\
              <button class='btn btn-secondary' type='button' hx-post='/api/system/restart' hx-swap='none' \
-             hx-confirm='Are you sure you want to restart the device?'>Restart</button></div></form></div>",
+             hx-confirm='Are you sure you want to restart the device?'>Restart</button>\
+             <a class='btn btn-secondary' href='/autotune' title='Find the most efficient frequency and core voltage'>Auto-tune</a></div></form></div>",
+        );
+    })
+}
+
+/// A group of number fields of the auto-tune form: its label, then each field's caption, name,
+/// value and range.
+fn autotune_fields(out: &mut String, label: &str, fields: &[(&str, &str, f32, u32, u32)]) {
+    let _ = write!(
+        out,
+        "<div class='field'><label>{label}</label><div class='field-row at-fields'>"
+    );
+    for &(caption, name, value, min, max) in fields {
+        let _ = write!(
+            out,
+            "<label>{caption}<input class='input-text' type='number' name='{name}' value='{value}' \
+             min='{min}' max='{max}' step='any' required></label>"
+        );
+    }
+    out.push_str("</div></div>");
+}
+
+/// The auto-tune: its start form, the running point and the heat map of the results, which
+/// `app.js` draws from `/api/system/autotune`.
+pub async fn autotune() -> Reply {
+    use miner_core::autotune::{
+        DEFAULT_MEASURE_S, DEFAULT_SETTLE_S, MAX_STEPS, MEASURE_RANGE_S, SETTLE_RANGE_S,
+    };
+    let b = crate::autotune::board();
+    layout(Page::Settings, "AxeOS Auto-tune", |out| {
+        let _ = write!(
+            out,
+            "<div class='card' id='autotune'><h2>Auto-tune</h2>\
+             <p class='muted'>Tries the ASIC over a grid of core voltages and frequencies while it mines on the pool: \
+             for each core voltage from the lowest, the frequencies from the lowest upward, each point settling {} min, \
+             then measured {} min (the time without work from the pool is not counted). \
+             The first point of a core voltage that fails (errors, a limit, a chip or hash domain failing) ends that voltage, \
+             and the test goes on with the next one. The saved settings are never changed: they come back at the end, \
+             and after a restart. The fan follows its settings during the test.</p>\
+             <div id='at-status' class='at-status'></div>\
+             <form id='at-form' onsubmit='autotuneStart(event)'><div class='grid grid-3'>",
+            DEFAULT_SETTLE_S / 60,
+            DEFAULT_MEASURE_S / 60
+        );
+        let (vlo, vhi) = (u32::from(b.voltage_mv.0), u32::from(b.voltage_mv.1));
+        let (flo, fhi) = (u32::from(b.frequency_mhz.0), u32::from(b.frequency_mhz.1));
+        let range = |r: miner_core::autotune::Range| {
+            (f32::from(r.min), f32::from(r.max), f32::from(r.step))
+        };
+        let (v0, v1, vs) = range(b.voltage);
+        let (f0, f1, fs) = range(b.frequency);
+        autotune_fields(
+            out,
+            "Core Voltage (mV)",
+            &[
+                ("from", "voltageMin", v0, vlo, vhi),
+                ("to", "voltageMax", v1, vlo, vhi),
+                ("step", "voltageStep", vs, 1, 1000),
+            ],
+        );
+        autotune_fields(
+            out,
+            "Frequency (MHz)",
+            &[
+                ("from", "frequencyMin", f0, flo, fhi),
+                ("to", "frequencyMax", f1, flo, fhi),
+                ("step", "frequencyStep", fs, 1, 1000),
+            ],
+        );
+        let temp = (
+            "ASIC °C",
+            "maxTemp",
+            b.limits.max_temp_c,
+            30,
+            b.max_temp_c as u32,
+        );
+        let vr = (
+            "VR °C",
+            "maxVrTemp",
+            b.limits.max_vr_temp_c,
+            30,
+            b.max_vr_temp_c as u32,
+        );
+        let power = (
+            "Power W",
+            "maxPower",
+            b.limits.max_power_w,
+            1,
+            b.max_power_w as u32,
+        );
+        if b.has_vr_temp {
+            autotune_fields(out, "Limits", &[temp, vr, power]);
+        } else {
+            autotune_fields(out, "Limits", &[temp, power]);
+        }
+        out.push_str(
+            "</div><details class='at-advanced'><summary>Advanced</summary><div class='grid grid-3'>",
+        );
+        autotune_fields(
+            out,
+            "Durations of a point (s)",
+            &[
+                (
+                    "settle",
+                    "settle",
+                    DEFAULT_SETTLE_S as f32,
+                    SETTLE_RANGE_S.0,
+                    SETTLE_RANGE_S.1,
+                ),
+                (
+                    "measured",
+                    "measure",
+                    DEFAULT_MEASURE_S as f32,
+                    MEASURE_RANGE_S.0,
+                    MEASURE_RANGE_S.1,
+                ),
+            ],
+        );
+        let _ = write!(
+            out,
+            "</div><div class='help'>Shorter points are less precise: for checks only. \
+             At most {MAX_STEPS} values per axis.</div></details>\
+             <div class='help' id='at-estimate'></div>\
+             <div class='buttons'><button class='btn' type='submit' id='at-start'>Start</button>\
+             <button class='btn btn-danger hidden' type='button' id='at-stop' onclick='autotuneStop()'>Stop</button></div>\
+             </form></div>\
+             <div class='card'><div class='card-title'>Efficiency</div><div id='at-summary' class='at-summary'></div>\
+             <div class='at-map-wrap'><svg id='at-map' role='img' aria-label='Auto-tune heat map'></svg></div>\
+             <div id='at-legend' class='at-legend'></div></div>"
         );
     })
 }

@@ -1111,3 +1111,329 @@ async function setCustomWww(on) {
     showToast("error", "Saving failed: " + e.message);
   }
 }
+
+// Auto-tune: the start form, the running point and the heat map of the results, from
+// `/api/system/autotune`; a measured point is applied by a click, its frequency and core voltage
+// saved through `PATCH /api/system`
+const AUTOTUNE_REASONS = {
+  errors: "Too many errors", temperature: "ASIC temp. limit", vrTemperature: "VR temp. limit",
+  power: "Power limit", current: "Current limit", inputVoltage: "Input voltage low",
+  regulatorFault: "Regulator fault", hashDomain: "Hash domain stopped", chip: "Chip stopped",
+  chain: "Chain error", noHashrate: "No hashrate", notApplied: "Not reached",
+};
+const AUTOTUNE_ENDS = {
+  completed: "Test completed", stopped: "Test stopped", interrupted: "Test interrupted by a restart",
+  overheat: "Test ended by the overheat protection", hardwareFault: "Test ended by a hardware fault",
+  settingsChanged: "Test ended: the frequency or core voltage settings changed",
+  paused: "Test ended: mining was paused",
+};
+const AUTOTUNE_PHASES = {
+  applying: "applying", cooling: "cooling down", settling: "settling", measuring: "measuring",
+  restoring: "restoring the settings",
+};
+let autotune = null;
+
+function autotuneInit() {
+  if (!document.getElementById("autotune")) return;
+  document.getElementById("at-form").addEventListener("input", autotuneEstimate);
+  autotuneEstimate();
+  autotunePoll();
+  setInterval(autotunePoll, 5000);
+  window.addEventListener("resize", autotuneDraw);
+}
+document.addEventListener("DOMContentLoaded", autotuneInit);
+
+async function autotunePoll() {
+  try {
+    const r = await fetch("/api/system/autotune", { cache: "no-store" });
+    if (!r.ok) return;
+    autotune = await r.json();
+  } catch (_) {
+    return;
+  }
+  autotuneRender();
+}
+function autotuneDuration(s) {
+  s = Math.max(0, Math.round(s));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  if (h) return h + " h " + String(m).padStart(2, "0") + " min";
+  if (m) return m + " min " + String(sec).padStart(2, "0") + " s";
+  return sec + " s";
+}
+// the values of an axis as the device makes them: from the lowest by the step, the highest last
+function autotuneAxis(min, max, step) {
+  if (!(step > 0) || !(min <= max)) return [];
+  const values = [];
+  for (let v = min; v < max && values.length <= 100; v += step) values.push(v);
+  values.push(max);
+  return values;
+}
+function autotuneFormValues() {
+  const body = {};
+  for (const input of document.querySelectorAll("#at-form input[name]")) {
+    if (input.value !== "") body[input.name] = Number(input.value);
+  }
+  return body;
+}
+function autotuneEstimate() {
+  const v = autotuneFormValues();
+  const nv = autotuneAxis(v.voltageMin, v.voltageMax, v.voltageStep).length;
+  const nf = autotuneAxis(v.frequencyMin, v.frequencyMax, v.frequencyStep).length;
+  const max = (autotune && autotune.bounds && autotune.bounds.maxSteps) || 10;
+  const el = document.getElementById("at-estimate");
+  if (!nv || !nf) {
+    el.textContent = "Each range needs its lowest value at most its highest, and a step.";
+  } else if (nv > max || nf > max) {
+    el.textContent = "At most " + max + " values per axis: choose a larger step.";
+  } else {
+    const per = (v.settle ?? 60) + (v.measure ?? 600) + 30;
+    el.textContent = nv + " core voltages × " + nf + " frequencies: " + nv * nf + " points, at most " +
+      autotuneDuration(nv * nf * per) + " (less when a core voltage stops early).";
+  }
+}
+function autotuneCells(at) {
+  const index = {};
+  at.fields.forEach((name, i) => { index[name] = i; });
+  return at.cells.map((row) => {
+    const cell = {};
+    for (const [name, i] of Object.entries(index)) cell[name] = row[i];
+    return cell;
+  });
+}
+function autotunePoint(at, v, f) {
+  return at.voltages[v] + " mV, " + at.frequencies[f] + " MHz";
+}
+// the form shows the running test's ranges, limits and durations
+function autotuneFill(at) {
+  if (!at.voltages || !at.frequencies) return;
+  const set = (name, value) => {
+    const input = document.querySelector("#at-form input[name='" + name + "']");
+    if (input && value !== null && value !== undefined) input.value = value;
+  };
+  for (const [axis, values] of [["voltage", at.voltages], ["frequency", at.frequencies]]) {
+    set(axis + "Min", values[0]);
+    set(axis + "Max", values[values.length - 1]);
+    if (values.length > 1) set(axis + "Step", values[1] - values[0]);
+  }
+  set("maxTemp", at.limits.maxTemp);
+  set("maxVrTemp", at.limits.maxVrTemp);
+  set("maxPower", at.limits.maxPower);
+  set("settle", at.settle);
+  set("measure", at.measure);
+}
+function autotuneRender() {
+  const at = autotune;
+  const running = !!at.running;
+  if (running) autotuneFill(at);
+  for (const input of document.querySelectorAll("#at-form input")) input.disabled = running;
+  document.getElementById("at-start").classList.toggle("hidden", running);
+  document.getElementById("at-stop").classList.toggle("hidden", !running);
+  autotuneEstimate();
+  const status = document.getElementById("at-status");
+  const cells = at.cells ? autotuneCells(at) : [];
+  const tested = cells.filter((c) => ["done", "failed", "interrupted", "running"].includes(c.state)).length;
+  let html = "";
+  if (at.state === "idle") {
+    html = "<div class='muted'>No test yet.</div>";
+  } else if (running && at.current && at.current.phase === "restoring") {
+    html = "<div><b>" + escapeHtml(AUTOTUNE_ENDS[at.state] || at.state) + "</b>: restoring the settings, " +
+      at.current.coreVoltage + " mV and " + at.current.frequency + " MHz…</div>";
+  } else if (running && at.current) {
+    const c = at.current;
+    const left = c.duration ? autotuneDuration(c.duration - c.elapsed) + " left" : autotuneDuration(c.elapsed);
+    html = "<div class='at-now'>Testing <b>" + c.coreVoltage + " mV, " + c.frequency + " MHz</b>: " +
+      escapeHtml(AUTOTUNE_PHASES[c.phase] || c.phase) + ", " + left +
+      (c.waiting ? " <span class='badge amber'>waiting for work from the pool</span>" : "") + "</div>" +
+      "<div class='muted'>Point " + tested + " of " + cells.length + ", at most " + autotuneDuration(at.remaining) +
+      " left in the test. The settings come back at the end.</div>";
+    if (c.duration) {
+      const pct = Math.min(100, (100 * c.elapsed) / c.duration);
+      html += "<div class='bar at-bar'><span style='width:" + pct.toFixed(1) + "%'></span></div>";
+    }
+  } else if (running) {
+    html = "<div>Starting…</div>";
+  } else {
+    const failed = cells.filter((c) => c.state === "failed").length;
+    html = "<div><b>" + escapeHtml(AUTOTUNE_ENDS[at.state] || at.state) + "</b>: " + tested + " of " +
+      cells.length + " points tested, " + failed + " failed. The settings came back to " +
+      at.settings.coreVoltage + " mV, " + at.settings.frequency + " MHz.</div>";
+  }
+  status.innerHTML = html;
+  autotuneSummary(cells);
+  autotuneDraw();
+}
+function autotuneSummary(cells) {
+  const at = autotune;
+  const box = document.getElementById("at-summary");
+  if (!at.best) {
+    box.innerHTML = cells.length ? "<div class='muted'>No point measured to the end yet.</div>" : "";
+    return;
+  }
+  const [v, f] = at.best;
+  const c = cells[v * at.frequencies.length + f];
+  box.innerHTML = "<div>Best: <b>" + autotunePoint(at, v, f) + "</b>, " + c.efficiency.toFixed(2) + " J/TH (" +
+    hashSuffix(c.hashrate) + ", " + c.power.toFixed(1) + " W" +
+    (c.tempMax !== null ? ", " + c.tempMax.toFixed(1) + " °C max" : "") + ")</div>" +
+    (at.running ? "" : "<button class='btn btn-small' type='button' onclick='autotuneApply(" + v + "," + f + ")'>Apply</button>") +
+    "<div class='muted'>" + (at.running ? "" : "Click a measured point to apply it. ") +
+    "Settings in use: " + at.settings.coreVoltage + " mV, " + at.settings.frequency + " MHz.</div>";
+}
+function autotuneDraw() {
+  const at = autotune;
+  const svg = document.getElementById("at-map");
+  const legend = document.getElementById("at-legend");
+  if (!svg || !at) return;
+  if (!at.cells) {
+    svg.setAttribute("viewBox", "0 0 400 40");
+    svg.setAttribute("width", "400");
+    svg.setAttribute("height", "40");
+    svg.innerHTML = "<text class='axis-text' x='0' y='24'>No results yet: start a test above.</text>";
+    legend.innerHTML = "";
+    return;
+  }
+  const cells = autotuneCells(at);
+  const nv = at.voltages.length, nf = at.frequencies.length;
+  const L = 78, R = 4, T = 4, B = 44;
+  // cells of 82 to 150 px, the map scrolling sideways on a narrow screen
+  const avail = Math.max(svg.parentElement.clientWidth, L + R + nf * 82);
+  const cw = Math.min(150, (avail - L - R) / nf);
+  const W = L + R + nf * cw;
+  const ch = Math.max(80, Math.min(96, cw * 0.64));
+  svg.classList.toggle("narrow", cw < 104);
+  const H = T + nv * ch + B;
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+  svg.setAttribute("width", W);
+  svg.setAttribute("height", H);
+  const measured = cells.filter((c) => c.state === "done" && c.efficiency !== null).map((c) => c.efficiency);
+  const lo = Math.min(...measured), hi = Math.max(...measured);
+  // green for the best to red for 20 % above it or more, so that close points look close
+  const span = Math.max(hi - lo, lo * 0.2);
+  const color = (e) => {
+    const t = Math.min(1, (e - lo) / span);
+    return "hsl(" + (120 * (1 - t)).toFixed(0) + ",60%,36%)";
+  };
+  let out = "";
+  for (let v = 0; v < nv; v++) {
+    // the highest core voltage on top
+    const y = T + (nv - 1 - v) * ch;
+    out += "<text class='axis-text at-axis' x='" + (L - 10) + "' y='" + (y + ch / 2 + 4) + "' text-anchor='end'>" +
+      at.voltages[v] + " mV</text>";
+    for (let f = 0; f < nf; f++) {
+      out += autotuneCell(cells[v * nf + f], v, f, L + f * cw, y, cw, ch, color);
+    }
+  }
+  for (let f = 0; f < nf; f++) {
+    out += "<text class='axis-text at-axis' x='" + (L + f * cw + cw / 2) + "' y='" + (T + nv * ch + 18) +
+      "' text-anchor='middle'>" + at.frequencies[f] + "</text>";
+  }
+  out += "<text class='axis-text' x='" + (L + (W - L - R) / 2) + "' y='" + (H - 6) +
+    "' text-anchor='middle'>Frequency (MHz)</text>";
+  svg.innerHTML = out;
+  let items = "";
+  if (measured.length) {
+    items += "<span class='at-scale'><span>J/TH, lower is better: " + lo.toFixed(2) + "</span><i style='background:linear-gradient(to right," +
+      color(lo) + "," + color((lo + hi) / 2) + "," + color(hi) + ")'></i><span>" + hi.toFixed(2) + "</span></span>";
+  }
+  items += "<span><i class='at-swatch failed'></i>failed</span><span><i class='at-swatch empty'></i>not tested</span>" +
+    "<span>★ best</span><span><i class='at-swatch inuse'></i>settings in use</span>";
+  legend.innerHTML = items;
+}
+function autotuneCell(c, v, f, x, y, w, h, color) {
+  const at = autotune;
+  const lines = [];
+  let fill = "", cls = "at-cell " + c.state;
+  const clickable = c.state === "done" && !at.running;
+  if (c.state === "done") {
+    if (c.efficiency !== null) {
+      fill = color(c.efficiency);
+      lines.push([c.efficiency.toFixed(2) + " J/TH", "at-big"]);
+    }
+    lines.push([hashSuffix(c.hashrate), ""]);
+    if (c.tempMax !== null) lines.push([c.tempMax.toFixed(1) + " °C", ""]);
+  } else if (c.state === "failed") {
+    lines.push([AUTOTUNE_REASONS[c.reason] || "Failed", "at-big"]);
+    if (c.power !== null) lines.push([c.power.toFixed(1) + " W max", ""]);
+    if (c.tempMax !== null) lines.push([c.tempMax.toFixed(1) + " °C max", ""]);
+  } else if (c.state === "running") {
+    const p = at.current;
+    lines.push(["testing", "at-big"]);
+    if (p && p.duration) lines.push([(AUTOTUNE_PHASES[p.phase] || p.phase) + " " + autotuneDuration(p.duration - p.elapsed), ""]);
+    else if (p) lines.push([AUTOTUNE_PHASES[p.phase] || p.phase, ""]);
+  } else if (c.state === "interrupted") {
+    lines.push(["interrupted", ""]);
+  } else {
+    lines.push([c.state === "pending" && at.running ? "pending" : "not tested", ""]);
+  }
+  if (c.errors > 0) lines.push(["⚠ " + c.errors + (c.errors > 1 ? " errors" : " error"), "at-err"]);
+  const inUse = at.settings.coreVoltage === at.voltages[v] && Math.round(at.settings.frequency) === at.frequencies[f];
+  const best = at.best && at.best[0] === v && at.best[1] === f;
+  const title = [autotunePoint(at, v, f)];
+  if (c.state === "done" || c.state === "failed") {
+    if (c.state === "failed") title.push("Failed: " + (AUTOTUNE_REASONS[c.reason] || c.reason));
+    if (c.hashrate !== null) title.push("Hashrate: " + hashSuffix(c.hashrate));
+    if (c.power !== null) title.push((c.state === "done" ? "Power: " : "Power (highest): ") + c.power.toFixed(2) + " W");
+    if (c.efficiency !== null) title.push("Efficiency: " + c.efficiency.toFixed(2) + " J/TH");
+    if (c.tempAvg !== null) title.push("ASIC: " + c.tempAvg.toFixed(1) + " °C, " + c.tempMax.toFixed(1) + " °C max");
+    if (c.vrTempAvg !== null) title.push("VR: " + c.vrTempAvg.toFixed(1) + " °C, " + c.vrTempMax.toFixed(1) + " °C max");
+    if (c.coreVoltage !== null) title.push("Core voltage read: " + c.coreVoltage + " mV");
+    title.push("Nonces: " + c.nonces + ", in error: " + c.errors);
+    title.push("Measured: " + autotuneDuration(c.seconds));
+  }
+  if (clickable) title.push("Click to apply");
+  let out = "<g class='" + cls + (clickable ? " clickable" : "") + (inUse ? " inuse" : "") + "'" +
+    (clickable ? " onclick='autotuneApply(" + v + "," + f + ")'" : "") + "><title>" + escapeHtml(title.join("\n")) + "</title>" +
+    "<rect x='" + (x + 2) + "' y='" + (y + 2) + "' width='" + (w - 4) + "' height='" + (h - 4) + "' rx='3'" +
+    (fill ? " style='fill:" + fill + "'" : "") + "/>";
+  const cx = x + w / 2, top = y + h / 2 - (lines.length - 1) * 8 + 4;
+  lines.forEach(([text, kind], i) => {
+    out += "<text x='" + cx + "' y='" + (top + i * 16) + "' text-anchor='middle'" + (kind ? " class='" + kind + "'" : "") + ">" +
+      escapeHtml(text) + "</text>";
+  });
+  if (best) out += "<text x='" + (x + w - 7) + "' y='" + (y + 15) + "' text-anchor='end' class='at-star'>★</text>";
+  return out + "</g>";
+}
+async function autotuneStart(event) {
+  event.preventDefault();
+  const body = autotuneFormValues();
+  try {
+    const r = await fetch("/api/system/autotune/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const answer = await r.json().catch(() => ({}));
+    showToast(r.ok ? "success" : "error", answer.message || "HTTP " + r.status);
+  } catch (e) {
+    showToast("error", "Starting the test failed: " + e.message);
+  }
+  setTimeout(autotunePoll, 500);
+}
+async function autotuneStop() {
+  if (!confirm("Stop the auto-tune test? The settings come back, and the points measured so far are kept.")) return;
+  try {
+    const r = await fetch("/api/system/autotune/stop", { method: "POST" });
+    const answer = await r.json().catch(() => ({}));
+    showToast(r.ok ? "success" : "error", answer.message || "HTTP " + r.status);
+  } catch (e) {
+    showToast("error", "Stopping the test failed: " + e.message);
+  }
+  setTimeout(autotunePoll, 500);
+}
+async function autotuneApply(v, f) {
+  const at = autotune;
+  if (!at || at.running) return;
+  const voltage = at.voltages[v], frequency = at.frequencies[f];
+  if (!confirm("Apply " + voltage + " mV and " + frequency + " MHz? They are saved as the frequency and core voltage settings.")) return;
+  try {
+    const r = await fetch("/api/system", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ coreVoltage: voltage, frequency: frequency }),
+    });
+    if (!r.ok) throw new Error((await r.text()) || "HTTP " + r.status);
+    showToast("success", "Applied " + voltage + " mV and " + frequency + " MHz");
+  } catch (e) {
+    showToast("error", "Applying failed: " + e.message);
+  }
+  setTimeout(autotunePoll, 500);
+}

@@ -47,6 +47,16 @@ pub struct Status {
     pub best_difficulty_ever: f64,
     /// Hashes done since boot, from the nonces.
     pub total_hashes: f64,
+    /// Hashes done since boot, from the chips' hash counters, counted at each of their readings
+    /// (`chip_hashrates_at_ms`).
+    pub counted_hashes: f64,
+    /// Nonces the chips returned since boot: valid, and in error.
+    pub nonces_valid: u64,
+    pub nonces_invalid: u64,
+    /// Hash domains found stopped, and times the chain was brought up again with the chips still
+    /// powered (a chain error, a stopped hash domain), since boot.
+    pub domain_stops: u32,
+    pub chain_restarts: u32,
     /// Chips found on the chain, and the frequency they run at (MHz).
     pub asic_count: u8,
     pub frequency_mhz: f32,
@@ -147,6 +157,11 @@ impl Status {
             best_difficulty: 0.0,
             best_difficulty_ever: 0.0,
             total_hashes: 0.0,
+            counted_hashes: 0.0,
+            nonces_valid: 0,
+            nonces_invalid: 0,
+            domain_stops: 0,
+            chain_restarts: 0,
             asic_count: 0,
             asic_status: None,
             chip_hashrates: Vec::new(),

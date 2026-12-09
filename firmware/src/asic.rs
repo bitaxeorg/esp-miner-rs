@@ -39,7 +39,7 @@ use crate::{
     board,
     pool::{CLEAN_JOBS, JOBS, POOL_DIFFICULTY, SHARES, VERSION_MASK_REQUEST},
     power::{self, NEW_FREQUENCY, POWER_READY, RESTART_CHAIN},
-    settings, stats,
+    stats,
     status::{self, ChipHashrate},
     wlog,
 };
@@ -261,6 +261,9 @@ pub async fn asic_task(mut uart: AsicUart, mut reset: Output<'static>) {
             RESTART_CHAIN.reset();
             let result = run_chain(&mut uart, &mut reset).await;
             CHIPS_RUNNING.store(false, Ordering::Relaxed);
+            if result.is_err() || power::mining() {
+                status::update(|s| s.chain_restarts += 1);
+            }
             if let Err(e) = result {
                 wlog!(Error, "asic", "chain error: {:?}", e);
                 let message = status_text(format_args!("Chain error: {e:?}"));
@@ -279,7 +282,7 @@ pub async fn asic_task(mut uart: AsicUart, mut reset: Output<'static>) {
 }
 
 async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(), ChainError> {
-    let mut frequency = settings::with(|s| s.frequency);
+    let mut frequency = power::target().1;
     // Start from reset chips at their default baudrate, also after a chain error.
     // `enumerate` releases the reset.
     CHIPS_RUNNING.store(false, Ordering::Relaxed);
@@ -439,7 +442,7 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                     s.expected_hashrate_ghs = expected;
                     s.frequency_mhz = frequency;
                 });
-                let asked = settings::with(|s| s.frequency);
+                let asked = power::target().1;
                 if asked != frequency {
                     // changed again at the end of the ramp
                     NEW_FREQUENCY.signal(asked);
@@ -456,6 +459,7 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                     meter_10m.record_n(now, weight);
                     meter_1h.record_n(now, weight);
                     status::update(|s| {
+                        s.nonces_valid += 1;
                         s.best_difficulty = s.best_difficulty.max(difficulty);
                         s.best_difficulty_ever = s.best_difficulty_ever.max(difficulty);
                         s.total_hashes += asic_difficulty_now() as f64 * HASHES_PER_DIFFICULTY;
@@ -465,7 +469,10 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                         }
                     });
                 }
-                Some(Err(())) => invalid_10m.record_n(now, asic_difficulty_now()),
+                Some(Err(())) => {
+                    invalid_10m.record_n(now, asic_difficulty_now());
+                    status::update(|s| s.nonces_invalid += 1);
+                }
                 None => {}
             }
         }
@@ -513,6 +520,10 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
             status::update(|s| {
                 s.chip_hashrates = chips;
                 s.chip_hashrates_at_ms = at;
+                s.counted_hashes += f64::from(counts) * HASHES_PER_COUNT as f64;
+                if stopped.is_some() {
+                    s.domain_stops += 1;
+                }
             });
             let now = Instant::now().as_millis();
             counted_1m.record_n(now, counts);
@@ -616,6 +627,7 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                 };
                 // a job that rolls fewer versions lasts less
                 next_job = Instant::now() + job_interval(expected, job.version_mask);
+                LAST_JOB_MS.store(Instant::now().as_millis() as u32, Ordering::Relaxed);
                 book.insert(id, job);
             }
         }
@@ -643,6 +655,19 @@ static CHIPS_RUNNING: AtomicBool = AtomicBool::new(false);
 /// Whether the chips are mining, their bring-up done.
 pub fn chips_running() -> bool {
     CHIPS_RUNNING.load(Ordering::Relaxed)
+}
+
+/// When the chips last got a job (ms since boot, wrapping).
+static LAST_JOB_MS: AtomicU32 = AtomicU32::new(0);
+/// The chips have work while they got a job this recently (ms): jobs come at least every 2 s.
+const WORK_RECENT_MS: u32 = 5_000;
+
+/// Whether the chips are mining with work: brought up, a pool session on, and a job sent
+/// recently.
+pub fn has_work() -> bool {
+    let since =
+        (Instant::now().as_millis() as u32).wrapping_sub(LAST_JOB_MS.load(Ordering::Relaxed));
+    chips_running() && since < WORK_RECENT_MS && status::with(|s| s.pool_connected)
 }
 
 /// The chips' difficulty (ticket mask), chosen at each bring-up from the expected hashrate.

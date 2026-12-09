@@ -1,0 +1,857 @@
+extern crate std;
+use std::string::String as StdString;
+
+use super::*;
+
+/// A Gamma's options: core voltages (mV) and frequencies (MHz).
+const GAMMA_VOLTAGES: [u16; 6] = [1000, 1060, 1100, 1150, 1200, 1250];
+const GAMMA_FREQUENCIES: [u16; 7] = [400, 490, 525, 550, 600, 625, 690];
+
+fn limits() -> Limits {
+    Limits {
+        max_temp_c: 70.0,
+        max_vr_temp_c: 90.0,
+        max_power_w: 40.0,
+        max_current_a: Some(22.5),
+        min_input_v: Some(4.5),
+    }
+}
+
+fn gamma() -> Board {
+    Board::new(
+        &GAMMA_VOLTAGES,
+        &GAMMA_FREQUENCIES,
+        limits(),
+        72.0,
+        100.0,
+        true,
+    )
+}
+
+fn values(range: Range) -> std::vec::Vec<u16> {
+    range.values().unwrap().iter().copied().collect()
+}
+
+#[test]
+fn a_range_ends_at_its_maximum() {
+    let r = Range {
+        min: 400,
+        max: 690,
+        step: 50,
+    };
+    assert_eq!(values(r), [400, 450, 500, 550, 600, 650, 690]);
+    let r = Range {
+        min: 1000,
+        max: 1250,
+        step: 50,
+    };
+    assert_eq!(values(r), [1000, 1050, 1100, 1150, 1200, 1250]);
+    let one = Range {
+        min: 500,
+        max: 500,
+        step: 25,
+    };
+    assert_eq!(values(one), [500]);
+}
+
+#[test]
+fn a_range_too_long_empty_or_without_step_has_no_values() {
+    let long = Range {
+        min: 400,
+        max: 690,
+        step: 25,
+    };
+    assert!(long.values().is_none());
+    assert!(Range {
+        min: 500,
+        max: 400,
+        step: 25
+    }
+    .values()
+    .is_none());
+    assert!(Range {
+        min: 400,
+        max: 500,
+        step: 0
+    }
+    .values()
+    .is_none());
+    // ten values fit
+    let ten = Range {
+        min: 400,
+        max: 490,
+        step: 10,
+    };
+    assert_eq!(ten.values().unwrap().len(), MAX_STEPS);
+}
+
+#[test]
+fn default_ranges_cover_the_options_in_at_most_eight_steps() {
+    let b = gamma();
+    assert_eq!(
+        b.voltage,
+        Range {
+            min: 1000,
+            max: 1250,
+            step: 50
+        }
+    );
+    assert_eq!(
+        b.frequency,
+        Range {
+            min: 400,
+            max: 690,
+            step: 50
+        }
+    );
+    // an Ultra: 1100..1300 mV, 400..575 MHz
+    let v = Range::over(
+        &[1100, 1150, 1200, 1250, 1300],
+        &VOLTAGE_STEPS,
+        DEFAULT_MAX_STEPS,
+    );
+    assert_eq!(values(v), [1100, 1150, 1200, 1250, 1300]);
+    let f = Range::over(
+        &[400, 425, 450, 475, 485, 500, 525, 550, 575],
+        &FREQUENCY_STEPS,
+        DEFAULT_MAX_STEPS,
+    );
+    assert_eq!(values(f), [400, 425, 450, 475, 500, 525, 550, 575]);
+    // a GammaDuo: 350..410 MHz
+    let f = Range::over(&[350, 375, 380, 400, 410], &FREQUENCY_STEPS, 8);
+    assert_eq!(values(f), [350, 360, 370, 380, 390, 400, 410]);
+    let config = b.default_config();
+    assert_eq!(config.voltages.len() * config.frequencies.len(), 42);
+    assert_eq!(config.settle_s, 60);
+    assert_eq!(config.measure_s, 600);
+}
+
+#[test]
+fn an_empty_start_request_takes_the_defaults() {
+    let b = gamma();
+    assert_eq!(parse_start("", &b).unwrap(), b.default_config());
+    assert_eq!(parse_start("{}", &b).unwrap(), b.default_config());
+}
+
+#[test]
+fn a_start_request_sets_axes_limits_and_durations() {
+    let b = gamma();
+    let c = parse_start(
+        r#"{"voltageMin":1100,"voltageMax":1200,"voltageStep":50,"frequencyMin":490,
+            "frequencyMax":600,"frequencyStep":55,"maxTemp":65.5,"maxVrTemp":80,
+            "maxPower":25,"settle":10,"measure":30,"unknown":"kept out"}"#,
+        &b,
+    )
+    .unwrap();
+    assert_eq!(c.voltages.as_slice(), [1100, 1150, 1200]);
+    assert_eq!(c.frequencies.as_slice(), [490, 545, 600]);
+    assert_eq!(c.limits.max_temp_c, 65.5);
+    assert_eq!(c.limits.max_vr_temp_c, 80.0);
+    assert_eq!(c.limits.max_power_w, 25.0);
+    // what the request cannot set stays the board's
+    assert_eq!(c.limits.max_current_a, Some(22.5));
+    assert_eq!(c.limits.min_input_v, Some(4.5));
+    assert_eq!((c.settle_s, c.measure_s), (10, 30));
+}
+
+#[test]
+fn a_start_request_beyond_the_board_is_refused() {
+    let b = gamma();
+    let refused = |body: &str| parse_start(body, &b).unwrap_err();
+    assert_eq!(
+        refused(r#"{"voltageMax":1300}"#).as_str(),
+        "voltageMax must be from 1000 to 1250"
+    );
+    assert_eq!(
+        refused(r#"{"frequencyMin":300}"#).as_str(),
+        "frequencyMin must be from 400 to 690"
+    );
+    assert_eq!(
+        refused(r#"{"maxTemp":75}"#).as_str(),
+        "maxTemp must be from 30 to 72"
+    );
+    assert_eq!(
+        refused(r#"{"maxPower":41}"#).as_str(),
+        "maxPower must be from 1 to 40"
+    );
+    assert_eq!(
+        refused(r#"{"settle":1}"#).as_str(),
+        "settle must be from 5 to 600"
+    );
+    assert_eq!(
+        refused(r#"{"measure":12.5}"#).as_str(),
+        "measure must be from 10 to 3600"
+    );
+    assert_eq!(
+        refused(r#"{"frequencyStep":10}"#).as_str(),
+        "More than 10 frequencies: choose a larger step"
+    );
+    assert_eq!(
+        refused(r#"{"voltageMin":1200,"voltageMax":1100}"#).as_str(),
+        "The lowest core voltage is above the highest"
+    );
+    assert_eq!(
+        refused(r#"{"settle":"10"}"#).as_str(),
+        "settle must be a number"
+    );
+    assert_eq!(refused(r#"{"settle":10"#).as_str(), "Invalid JSON");
+}
+
+fn small_config() -> Config {
+    Config {
+        voltages: Vec::from_slice(&[1100, 1150, 1200]).unwrap(),
+        frequencies: Vec::from_slice(&[490, 525, 550]).unwrap(),
+        settle_s: 10,
+        measure_s: 30,
+        limits: limits(),
+    }
+}
+
+fn done() -> Cell {
+    Cell {
+        state: CellState::Done,
+        hashrate_ghs: 1000.0,
+        power_w: 18.0,
+        ..Cell::default()
+    }
+}
+
+fn failed(reason: Reason) -> Cell {
+    Cell {
+        state: CellState::Failed,
+        reason,
+        ..Cell::default()
+    }
+}
+
+#[test]
+fn points_go_row_by_row_and_a_failure_skips_the_rest_of_its_row() {
+    let mut run = Run::new(small_config(), 1150, 525.0);
+    assert!(run.running());
+    assert_eq!(run.next_point(), Some((0, 0)));
+    run.begin(0, 0);
+    assert_eq!(run.cells[0].state, CellState::Running);
+    run.finish(0, 0, done());
+    assert_eq!(run.next_point(), Some((0, 1)));
+    run.finish(0, 1, failed(Reason::Errors));
+    assert_eq!(run.cells[2].state, CellState::Skipped);
+    // the next core voltage, from its lowest frequency
+    assert_eq!(run.next_point(), Some((1, 0)));
+    run.finish(1, 0, done());
+    run.finish(1, 1, done());
+    run.finish(1, 2, done());
+    run.finish(2, 0, failed(Reason::Temperature));
+    assert_eq!(run.cells[7].state, CellState::Skipped);
+    assert_eq!(run.cells[8].state, CellState::Skipped);
+    assert_eq!(run.next_point(), None);
+}
+
+#[test]
+fn a_stop_interrupts_the_running_point_and_a_restart_the_test() {
+    let mut run = Run::new(small_config(), 1150, 525.0);
+    run.finish(0, 0, done());
+    run.begin(0, 1);
+    let restarted = run.clone().restored();
+    assert_eq!(restarted.end, Some(End::Interrupted));
+    assert_eq!(restarted.cells[1].state, CellState::Interrupted);
+    assert_eq!(restarted.cells[0].state, CellState::Done);
+    assert_eq!(restarted.cells[2].state, CellState::Pending);
+    run.stop(End::Stopped);
+    assert_eq!(run.end, Some(End::Stopped));
+    assert_eq!(run.cells[1].state, CellState::Interrupted);
+    // a finished test read back stays as it was
+    assert_eq!(run.clone().restored().encode(), run.encode());
+}
+
+#[test]
+fn the_estimate_counts_the_pending_points() {
+    let mut run = Run::new(small_config(), 1150, 525.0);
+    run.finish(0, 0, done());
+    run.begin(0, 1);
+    // 7 pending points of 10 + 30 + 30 s, plus the running one
+    assert_eq!(run.remaining_s(25), 7 * 70 + 25);
+    run.stop(End::Completed);
+    assert_eq!(run.remaining_s(25), 0);
+}
+
+#[test]
+fn the_best_point_has_the_lowest_j_per_th() {
+    let mut run = Run::new(small_config(), 1150, 525.0);
+    assert_eq!(run.best(), None);
+    run.finish(0, 0, done());
+    run.finish(
+        0,
+        1,
+        Cell {
+            power_w: 15.0,
+            ..done()
+        },
+    );
+    // a failed point is not a candidate, however efficient
+    run.finish(
+        0,
+        2,
+        Cell {
+            hashrate_ghs: 2000.0,
+            power_w: 1.0,
+            ..failed(Reason::Errors)
+        },
+    );
+    assert_eq!(run.best(), Some((0, 1)));
+    assert!((run.cells[1].efficiency_j_th() - 15.0).abs() < 1e-4);
+    assert!(Cell::default().efficiency_j_th().is_nan());
+}
+
+// ---- the measurement of a point
+
+/// A steady chain: 1000 GH/s, 18 W, 60 °C, work all along. The counters are read every 5 s.
+fn steady(t_s: u64) -> Sample {
+    let read_s = t_s / 5 * 5;
+    Sample {
+        now_ms: t_s * 1000,
+        has_work: true,
+        hashes: read_s as f64 * 1e12,
+        hashes_at_ms: read_s * 1000,
+        valid_nonces: t_s / 2,
+        invalid_nonces: 0,
+        temp_c: 60.0,
+        vr_temp_c: Some(55.0),
+        power_w: Some(18.0),
+        input_v: Some(5.1),
+        vcore_v: Some(1.15),
+        current_a: Some(12.0),
+        regulator_fault: false,
+        domain_stops: 0,
+        chain_restarts: 0,
+        chips: 1,
+        slowest_chip_ghs: 1000.0,
+        fastest_chip_ghs: 1000.0,
+    }
+}
+
+/// Runs `meter` from `from_s` until it finishes or `to_s`, with `sample` giving each second's
+/// readings. The verdict, and the second it came.
+fn run_meter(
+    meter: &mut PointMeter,
+    from_s: u64,
+    to_s: u64,
+    sample: impl Fn(u64) -> Sample,
+) -> (Verdict, u64) {
+    for t in from_s..=to_s {
+        let v = meter.tick(&sample(t));
+        if v != Verdict::Continue {
+            return (v, t);
+        }
+    }
+    (Verdict::Continue, to_s)
+}
+
+fn started(sample: impl Fn(u64) -> Sample) -> PointMeter {
+    let config = small_config();
+    let mut meter = PointMeter::new(&config, 1, &sample(0));
+    meter.applied();
+    meter
+}
+
+#[test]
+fn a_steady_point_settles_then_is_measured_to_the_end() {
+    let mut meter = started(steady);
+    assert_eq!(meter.phase(), Phase::Settling);
+    let (verdict, at) = run_meter(&mut meter, 1, 100, steady);
+    // 10 s of settling, then 30 s measured
+    assert_eq!(at, 40);
+    let Verdict::Finished(cell) = verdict else {
+        panic!("not finished")
+    };
+    assert_eq!(cell.state, CellState::Done);
+    assert_eq!(cell.measured_s, 30);
+    assert!((cell.hashrate_ghs - 1000.0).abs() < 0.01, "{cell:?}");
+    assert_eq!(cell.power_w, 18.0);
+    assert!((cell.efficiency_j_th() - 18.0).abs() < 1e-3);
+    assert_eq!((cell.temp_avg_c, cell.temp_max_c), (60.0, 60.0));
+    assert_eq!(cell.vr_temp_max_c, 55.0);
+    assert!((cell.vcore_mv - 1150.0).abs() < 0.01);
+    assert_eq!(cell.errors, 0);
+    assert_eq!(cell.nonces, 15);
+}
+
+#[test]
+fn time_without_work_is_not_counted() {
+    // no work from 20 s to 50 s: the point waits
+    let gap = |t: u64| Sample {
+        has_work: !(20..50).contains(&t),
+        ..steady(t)
+    };
+    let mut meter = started(gap);
+    let (verdict, at) = run_meter(&mut meter, 1, 200, gap);
+    assert!(matches!(verdict, Verdict::Finished(c) if c.state == CellState::Done));
+    // 10 s settled, then 9 s measured before the gap and 21 s after it
+    assert!(at > 41 + 29, "finished at {at}");
+    let Verdict::Finished(cell) = verdict else {
+        unreachable!()
+    };
+    assert_eq!(cell.measured_s, 30);
+    assert!((cell.hashrate_ghs - 1000.0).abs() < 0.01, "{cell:?}");
+}
+
+#[test]
+fn errors_fail_a_point_only_when_many_and_frequent() {
+    // 20 errors among 15 nonces: well above 1 %
+    let bad = |t: u64| Sample {
+        invalid_nonces: t.saturating_sub(10),
+        ..steady(t)
+    };
+    let mut meter = started(bad);
+    let (verdict, at) = run_meter(&mut meter, 1, 100, bad);
+    let Verdict::Finished(cell) = verdict else {
+        panic!("not failed")
+    };
+    assert_eq!(
+        (cell.state, cell.reason),
+        (CellState::Failed, Reason::Errors)
+    );
+    assert_eq!(cell.errors, 20);
+    // the settle's errors are not counted: counted from 10 s, the 20th at 30 s
+    assert_eq!(at, 30);
+    // 19 errors never fail
+    let few = |t: u64| Sample {
+        invalid_nonces: t.saturating_sub(10).min(19),
+        ..steady(t)
+    };
+    let mut meter = started(few);
+    let (verdict, _) = run_meter(&mut meter, 1, 100, few);
+    let Verdict::Finished(cell) = verdict else {
+        panic!("not finished")
+    };
+    assert_eq!(cell.state, CellState::Done);
+    assert_eq!(cell.errors, 19);
+    // 25 errors among 3000 nonces: under 1 %
+    let rare = |t: u64| Sample {
+        valid_nonces: t * 100,
+        invalid_nonces: t.saturating_sub(10).min(25),
+        ..steady(t)
+    };
+    let mut meter = started(rare);
+    let (verdict, _) = run_meter(&mut meter, 1, 100, rare);
+    assert!(
+        matches!(verdict, Verdict::Finished(c) if c.state == CellState::Done && c.errors == 25)
+    );
+}
+
+#[test]
+fn a_limit_fails_a_point_after_three_samples_beyond_it() {
+    let hot = |t: u64| Sample {
+        temp_c: if t >= 20 { 71.0 } else { 60.0 },
+        ..steady(t)
+    };
+    let mut meter = started(hot);
+    let (verdict, at) = run_meter(&mut meter, 1, 100, hot);
+    assert_eq!(at, 22);
+    assert!(
+        matches!(verdict, Verdict::Finished(c) if c.reason == Reason::Temperature && c.temp_max_c == 71.0)
+    );
+    // two samples beyond, then back: no failure
+    let blip = |t: u64| Sample {
+        temp_c: if t == 20 || t == 21 { 71.0 } else { 60.0 },
+        ..steady(t)
+    };
+    let mut meter = started(blip);
+    let (verdict, _) = run_meter(&mut meter, 1, 100, blip);
+    assert!(matches!(verdict, Verdict::Finished(c) if c.state == CellState::Done));
+    for (reason, sample) in [
+        (
+            Reason::VrTemperature,
+            Sample {
+                vr_temp_c: Some(95.0),
+                ..steady(0)
+            },
+        ),
+        (
+            Reason::Power,
+            Sample {
+                power_w: Some(41.0),
+                ..steady(0)
+            },
+        ),
+        (
+            Reason::Current,
+            Sample {
+                current_a: Some(23.0),
+                ..steady(0)
+            },
+        ),
+        (
+            Reason::InputVoltage,
+            Sample {
+                input_v: Some(4.4),
+                ..steady(0)
+            },
+        ),
+    ] {
+        let at = |t: u64| Sample {
+            now_ms: t * 1000,
+            hashes_at_ms: t / 5 * 5000,
+            ..sample
+        };
+        let mut meter = started(at);
+        let (verdict, when) = run_meter(&mut meter, 1, 100, at);
+        assert_eq!(when, 3, "{reason:?}");
+        assert!(
+            matches!(verdict, Verdict::Finished(c) if c.reason == reason),
+            "{reason:?}: {verdict:?}"
+        );
+        // failed while settling: the cell shows the readings that failed it
+        let Verdict::Finished(cell) = verdict else {
+            unreachable!()
+        };
+        assert_eq!(cell.power_w, sample.power_w.unwrap(), "{reason:?}");
+        assert_eq!(cell.vr_temp_max_c, sample.vr_temp_c.unwrap(), "{reason:?}");
+        assert_eq!(cell.measured_s, 0);
+        assert!(cell.hashrate_ghs.is_nan());
+    }
+}
+
+#[test]
+fn the_limits_wait_for_the_meter_to_be_armed() {
+    let hot = |t: u64| Sample {
+        temp_c: 75.0,
+        ..steady(t)
+    };
+    let config = small_config();
+    let mut meter = PointMeter::new(&config, 1, &hot(0));
+    // applying, unarmed: the chips may still be cooling from the previous point
+    assert_eq!(run_meter(&mut meter, 1, 20, hot).0, Verdict::Continue);
+    assert!(!meter.cool(&hot(20)));
+    assert!(meter.cool(&steady(20)));
+    assert!(meter.cool(&Sample {
+        temp_c: f32::NAN,
+        vr_temp_c: None,
+        ..steady(20)
+    }));
+    meter.arm();
+    let (verdict, at) = run_meter(&mut meter, 21, 100, hot);
+    assert_eq!(at, 23);
+    assert!(matches!(verdict, Verdict::Finished(c) if c.reason == Reason::Temperature));
+}
+
+#[test]
+fn a_fault_restart_or_missing_chip_fails_a_point_at_once() {
+    for (reason, change) in [
+        (
+            Reason::RegulatorFault,
+            (|s: &mut Sample| s.regulator_fault = true) as fn(&mut Sample),
+        ),
+        (Reason::Chain, |s: &mut Sample| s.chain_restarts = 1),
+        (Reason::HashDomain, |s: &mut Sample| s.domain_stops = 3),
+        (Reason::Chip, |s: &mut Sample| s.chips = 0),
+    ] {
+        let sample = |t: u64| {
+            let mut s = steady(t);
+            if t >= 15 {
+                change(&mut s);
+            }
+            s
+        };
+        let mut meter = started(sample);
+        let (verdict, at) = run_meter(&mut meter, 1, 100, sample);
+        if reason == Reason::Chip {
+            // no chip count at all (a chain being brought up) is not a missing chip
+            assert!(matches!(verdict, Verdict::Finished(c) if c.state == CellState::Done));
+            continue;
+        }
+        assert_eq!(at, 15, "{reason:?}");
+        assert!(
+            matches!(verdict, Verdict::Finished(c) if c.reason == reason && c.state == CellState::Failed),
+            "{reason:?}: {verdict:?}"
+        );
+    }
+    // two chips found of three
+    let config = small_config();
+    let mut meter = PointMeter::new(&config, 3, &steady(0));
+    let fewer = |t: u64| Sample {
+        chips: 2,
+        ..steady(t)
+    };
+    let (verdict, at) = run_meter(&mut meter, 1, 100, fewer);
+    assert_eq!(at, 1);
+    assert!(matches!(verdict, Verdict::Finished(c) if c.reason == Reason::Chip));
+}
+
+#[test]
+fn a_bring_up_after_a_rebase_does_not_fail_the_point() {
+    // the chain counted a domain stop of the point before, then a restart the test asked for
+    let counted = |t: u64| Sample {
+        domain_stops: if t >= 3 { 2 } else { 1 },
+        chain_restarts: if t >= 5 { 1 } else { 0 },
+        ..steady(t)
+    };
+    let config = small_config();
+    let mut meter = PointMeter::new(&config, 1, &counted(0));
+    for t in 1..=5 {
+        meter.rebase(&counted(t));
+        assert_eq!(meter.tick(&counted(t)), Verdict::Continue, "{t}");
+    }
+    meter.applied();
+    let (verdict, _) = run_meter(&mut meter, 6, 100, counted);
+    assert!(matches!(verdict, Verdict::Finished(c) if c.state == CellState::Done));
+    // a stop after the rebase still fails it
+    let later = |t: u64| Sample {
+        domain_stops: if t >= 20 { 3 } else { 2 },
+        ..counted(t)
+    };
+    let mut meter = PointMeter::new(&config, 1, &later(0));
+    meter.rebase(&later(6));
+    meter.applied();
+    let (verdict, at) = run_meter(&mut meter, 6, 100, later);
+    assert_eq!(at, 20);
+    assert!(matches!(verdict, Verdict::Finished(c) if c.reason == Reason::HashDomain));
+}
+
+#[test]
+fn only_failures_that_may_leave_the_chips_bad_ask_for_a_bring_up() {
+    for reason in [
+        Reason::HashDomain,
+        Reason::Chip,
+        Reason::Chain,
+        Reason::NoHashrate,
+        Reason::RegulatorFault,
+        Reason::NotApplied,
+    ] {
+        assert!(reason.needs_bring_up(), "{reason:?}");
+    }
+    for reason in [
+        Reason::None,
+        Reason::Errors,
+        Reason::Temperature,
+        Reason::VrTemperature,
+        Reason::Power,
+        Reason::Current,
+        Reason::InputVoltage,
+    ] {
+        assert!(!reason.needs_bring_up(), "{reason:?}");
+    }
+}
+
+#[test]
+fn a_chip_much_slower_than_the_others_fails_a_point() {
+    let config = Config {
+        measure_s: 600,
+        ..small_config()
+    };
+    let slow = |t: u64| Sample {
+        chips: 6,
+        slowest_chip_ghs: if t >= 20 { 10.0 } else { 1000.0 },
+        ..steady(t)
+    };
+    let mut meter = PointMeter::new(&config, 6, &slow(0));
+    meter.applied();
+    let (verdict, at) = run_meter(&mut meter, 1, 700, slow);
+    // twelve counter readings, every 5 s, from 20 s
+    assert_eq!(at, 75);
+    assert!(matches!(verdict, Verdict::Finished(c) if c.reason == Reason::Chip));
+}
+
+#[test]
+fn a_point_that_hashes_nothing_fails() {
+    let idle = |t: u64| Sample {
+        hashes: 0.0,
+        ..steady(t)
+    };
+    let mut meter = started(idle);
+    let (verdict, _) = run_meter(&mut meter, 1, 100, idle);
+    assert!(matches!(verdict, Verdict::Finished(c) if c.reason == Reason::NoHashrate));
+}
+
+// ---- encodings
+
+fn finished_run() -> Run {
+    let mut run = Run::new(small_config(), 1150, 525.0);
+    run.finish(
+        0,
+        0,
+        Cell {
+            state: CellState::Done,
+            reason: Reason::None,
+            measured_s: 600,
+            hashrate_ghs: 812.34,
+            power_w: 14.56,
+            temp_avg_c: 55.2,
+            temp_max_c: 57.9,
+            vr_temp_avg_c: f32::NAN,
+            vr_temp_max_c: f32::NAN,
+            vcore_mv: 1098.4,
+            nonces: 512,
+            errors: 3,
+        },
+    );
+    run.finish(
+        0,
+        1,
+        Cell {
+            measured_s: 12,
+            errors: 21,
+            nonces: 40,
+            hashrate_ghs: 901.0,
+            ..failed(Reason::Errors)
+        },
+    );
+    run.begin(1, 0);
+    run
+}
+
+#[test]
+fn a_test_survives_its_storage() {
+    let run = finished_run();
+    let bytes = run.encode();
+    assert_eq!(
+        bytes.len(),
+        2 + 1 + 1 + 2 + 2 * 6 + 2 * 2 + 2 * 5 + 2 + 4 + 9 * STORED_CELL
+    );
+    let back = Run::decode(&bytes).unwrap();
+    assert_eq!(back.config, run.config);
+    assert_eq!(back.end, None);
+    assert_eq!((back.before_mv, back.before_mhz), (1150, 525.0));
+    let c = back.cells[0];
+    assert_eq!(
+        (c.state, c.measured_s, c.nonces, c.errors),
+        (CellState::Done, 600, 512, 3)
+    );
+    assert!((c.hashrate_ghs - 812.34).abs() < 0.01);
+    assert!((c.power_w - 14.56).abs() < 0.01);
+    assert!((c.temp_avg_c - 55.2).abs() < 0.05);
+    assert!((c.vcore_mv - 1098.4).abs() < 0.05);
+    assert!(c.vr_temp_avg_c.is_nan() && c.vr_temp_max_c.is_nan());
+    assert_eq!(back.cells[1].reason, Reason::Errors);
+    assert_eq!(back.cells[2].state, CellState::Skipped);
+    assert_eq!(back.cells[3].state, CellState::Running);
+    // read back after a restart: interrupted
+    let restored = back.restored();
+    assert_eq!(restored.end, Some(End::Interrupted));
+    assert_eq!(restored.cells[3].state, CellState::Interrupted);
+    // a 10 × 10 test fits an NVS blob of a few kB
+    let mut full = Run::new(
+        Config {
+            voltages: Vec::from_slice(&[
+                1000, 1010, 1020, 1030, 1040, 1050, 1060, 1070, 1080, 1090,
+            ])
+            .unwrap(),
+            frequencies: Vec::from_slice(&[400, 410, 420, 430, 440, 450, 460, 470, 480, 490])
+                .unwrap(),
+            ..small_config()
+        },
+        1150,
+        525.0,
+    );
+    full.stop(End::Completed);
+    let bytes = full.encode();
+    assert!(bytes.len() < 3000, "{}", bytes.len());
+    assert_eq!(Run::decode(&bytes).unwrap().encode(), bytes);
+}
+
+#[test]
+fn bytes_that_are_not_a_test_are_refused() {
+    let bytes = finished_run().encode();
+    assert!(Run::decode(&bytes[..bytes.len() - 1]).is_none());
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert!(Run::decode(&longer).is_none());
+    let mut other = bytes.clone();
+    other[2] = 9;
+    assert!(Run::decode(&other).is_none());
+    assert!(Run::decode(b"").is_none());
+    assert!(Run::decode(b"ATx").is_none());
+}
+
+fn json(run: Option<&Run>, progress: Option<&Progress>) -> StdString {
+    let mut out = StdString::new();
+    let mut j = JsonWriter::new(&mut out);
+    write_json(&mut j, run, progress, &gamma(), (1150, 525.0));
+    j.finish().unwrap();
+    out
+}
+
+#[test]
+fn the_json_without_a_test_gives_the_defaults_and_bounds() {
+    let out = json(None, None);
+    assert!(out.starts_with(r#"{"state":"idle","running":false,"settings":{"coreVoltage":1150,"frequency":525},"defaults":{"voltageMin":1000,"voltageMax":1250,"voltageStep":50,"frequencyMin":400,"frequencyMax":690,"frequencyStep":50,"maxTemp":70,"maxVrTemp":90,"maxPower":40,"settle":60,"measure":600},"bounds":{"voltageMin":1000,"voltageMax":1250,"frequencyMin":400,"frequencyMax":690,"maxTemp":72,"maxVrTemp":100,"maxPower":40,"vrTemp":true,"#), "{out}");
+}
+
+#[test]
+fn the_json_of_a_running_test_has_every_cell() {
+    let run = finished_run();
+    let progress = Progress {
+        voltage_mv: 1150,
+        frequency_mhz: 490,
+        phase: Phase::Measuring,
+        waiting: false,
+        elapsed_s: 12,
+        duration_s: 30,
+    };
+    let out = json(Some(&run), Some(&progress));
+    assert!(out.starts_with(
+        r#"{"state":"running","running":true,"settings":{"coreVoltage":1150,"frequency":525},"voltages":[1100,1150,1200],"frequencies":[490,525,550],"settle":10,"measure":30,"limits":{"maxTemp":70.0,"maxVrTemp":90.0,"maxPower":40.0,"maxCurrent":22.5,"minInputVoltage":4.50},"before":{"coreVoltage":1150,"frequency":525},"current":{"coreVoltage":1150,"frequency":490,"phase":"measuring","waiting":false,"elapsed":12,"duration":30},"remaining":368,"best":[0,0],"fields":["state","reason","hashrate","power","efficiency","tempAvg","tempMax","vrTempAvg","vrTempMax","coreVoltage","nonces","errors","seconds"],"cells":[["done",null,812.3,14.56,17.92,55.2,57.9,null,null,1098,512,3,600],["failed","errors",901.0,null,null,null,null,null,null,null,40,21,12],["skipped",null,"#
+    ), "{out}");
+    assert_eq!(out.matches(r#"["pending""#).count(), 5);
+    assert!(out.len() < json_capacity(9), "{}", out.len());
+    // stopped, the settings coming back: still running
+    let mut stopped = run;
+    stopped.stop(End::Stopped);
+    let restoring = Progress {
+        phase: Phase::Restoring,
+        voltage_mv: 1150,
+        frequency_mhz: 525,
+        elapsed_s: 2,
+        duration_s: 0,
+        waiting: false,
+    };
+    let out = json(Some(&stopped), Some(&restoring));
+    assert!(out.contains(r#""state":"stopped","running":true"#), "{out}");
+    assert!(out.contains(r#""phase":"restoring""#));
+    assert!(out.contains(r#""remaining":0"#));
+    // then finished: no current point
+    let out = json(Some(&stopped), None);
+    assert!(out.contains(r#""state":"stopped","running":false"#));
+    assert!(out.contains(r#""current":null,"remaining":0"#));
+    assert!(out.contains(r#"["interrupted",null,"#));
+}
+
+#[test]
+fn the_json_of_a_full_grid_fits_its_capacity() {
+    let mut run = Run::new(
+        Config {
+            voltages: Vec::from_slice(&[
+                1000, 1010, 1020, 1030, 1040, 1050, 1060, 1070, 1080, 1090,
+            ])
+            .unwrap(),
+            frequencies: Vec::from_slice(&[400, 410, 420, 430, 440, 450, 460, 470, 480, 490])
+                .unwrap(),
+            ..small_config()
+        },
+        1150,
+        525.0,
+    );
+    for v in 0..10 {
+        for f in 0..10 {
+            run.finish(
+                v,
+                f,
+                Cell {
+                    state: CellState::Failed,
+                    reason: Reason::InputVoltage,
+                    measured_s: 3600,
+                    hashrate_ghs: 12345.6,
+                    power_w: 123.45,
+                    temp_avg_c: 65.4,
+                    temp_max_c: 69.9,
+                    vr_temp_avg_c: 85.1,
+                    vr_temp_max_c: 99.9,
+                    vcore_mv: 1234.5,
+                    nonces: 4_000_000_000,
+                    errors: 4_000_000_000,
+                },
+            );
+        }
+    }
+    let out = json(Some(&run), None);
+    assert!(out.len() <= json_capacity(100), "{}", out.len());
+}

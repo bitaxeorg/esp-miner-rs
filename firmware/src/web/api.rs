@@ -760,6 +760,47 @@ pub async fn resume() -> Reply {
     Reply::message(StatusCode::OK, "Mining resumed")
 }
 
+/// `GET /api/system/autotune`: the last auto-tune test with every point, the running one, the
+/// defaults and what the board allows.
+pub async fn autotune() -> Reply {
+    Reply::json(crate::autotune::json().await)
+}
+
+/// `POST /api/system/autotune/start` with the test's ranges, limits and durations, all optional.
+pub struct AutotuneStart;
+
+impl RequestHandlerService for AutotuneStart {
+    async fn call_request_handler_service<R: Read, W: ResponseWriter<Error = R::Error>>(
+        &self,
+        _state: &(),
+        _path_parameters: (),
+        mut request: Request<'_, R>,
+        response_writer: W,
+    ) -> Result<ResponseSent, W::Error> {
+        let reply = match read_body(&mut request).await {
+            Err(()) => Reply::message(
+                StatusCode::BAD_REQUEST,
+                "Content length invalid or too large",
+            ),
+            Ok(body) => match crate::autotune::start(&body) {
+                Ok(()) => Reply::message(StatusCode::OK, "Auto-tune started"),
+                Err(e) => Reply::message(StatusCode::BAD_REQUEST, &e),
+            },
+        };
+        let connection = request.body_connection.finalize().await?;
+        reply.write_to(connection, response_writer).await
+    }
+}
+
+/// `POST /api/system/autotune/stop`.
+pub async fn autotune_stop() -> Reply {
+    if crate::autotune::stop() {
+        Reply::message(StatusCode::OK, "Auto-tune stopping: the settings come back")
+    } else {
+        Reply::message(StatusCode::BAD_REQUEST, "No auto-tune test is running")
+    }
+}
+
 /// Starts saying hello on the display for 30 s, or stops when it already does.
 pub fn toggle_identify() -> bool {
     let now = Instant::now().as_millis();

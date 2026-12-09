@@ -47,6 +47,34 @@ pub fn mining() -> bool {
     MINING.lock(Cell::get)
 }
 
+/// A core voltage (mV) and frequency (MHz) the chips take instead of the settings', never
+/// saved: the auto-tune's point while a test runs.
+static OVERRIDE: Mutex<CriticalSectionRawMutex, Cell<Option<(u16, f32)>>> =
+    Mutex::new(Cell::new(None));
+
+/// The core voltage the regulator was last set to (mV), 0 while off.
+static APPLIED_MV: Mutex<CriticalSectionRawMutex, Cell<u16>> = Mutex::new(Cell::new(0));
+
+/// Runs the chips at `point` (core voltage in mV, frequency in MHz) instead of the settings, or
+/// at the settings again with `None`. The power task applies a change within a period, the core
+/// voltage before the frequency.
+pub fn set_override(point: Option<(u16, f32)>) {
+    OVERRIDE.lock(|o| o.set(point));
+}
+
+/// The core voltage (mV) and frequency (MHz) the chips are to run at: the override's, else the
+/// settings'.
+pub fn target() -> (u16, f32) {
+    OVERRIDE
+        .lock(Cell::get)
+        .unwrap_or_else(|| settings::with(|s| (s.core_voltage, s.frequency)))
+}
+
+/// The core voltage the regulator was last set to (mV), 0 while off.
+pub fn applied_voltage_mv() -> u16 {
+    APPLIED_MV.lock(Cell::get)
+}
+
 /// Temperatures and fan are handled this often, the regulator read every
 /// [`READINGS_EVERY`] periods.
 const PERIOD: Duration = Duration::from_secs(1);
@@ -54,7 +82,7 @@ const READINGS_EVERY: u32 = 5;
 /// Time for the regulator to settle after it is enabled.
 const VCORE_SETTLE: Duration = Duration::from_millis(100);
 /// Regulator temperature above which the core power is cut, and below which it may restart.
-const VR_OVERHEAT_C: f32 = 105.0;
+pub const VR_OVERHEAT_C: f32 = 105.0;
 const VR_COOLED_C: f32 = 95.0;
 /// Chip temperature below which the chips may restart after an overheat, and the least time
 /// they stay off.
@@ -85,6 +113,7 @@ async fn power_on(vcore: &mut Vcore, millivolts: u16) -> bool {
     }
     Timer::after(VCORE_SETTLE).await;
     wlog!(Info, "power", "core power on at {} mV", millivolts);
+    APPLIED_MV.lock(|v| v.set(millivolts));
     MINING.lock(|m| m.set(true));
     POWER_READY.signal(());
     true
@@ -93,6 +122,7 @@ async fn power_on(vcore: &mut Vcore, millivolts: u16) -> bool {
 /// Stops mining and cuts the core power.
 async fn power_off(vcore: &mut Vcore) {
     MINING.lock(|m| m.set(false));
+    APPLIED_MV.lock(|v| v.set(0));
     vcore.off().await;
 }
 
@@ -103,8 +133,8 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
     // full speed until the first temperature reading
     cooling.init().await;
     let mut pid = FanPid::new();
-    let (overheat_mode, mut voltage_mv, mut frequency) =
-        settings::with(|s| (s.overheat_mode, s.core_voltage, s.frequency));
+    let overheat_mode = settings::with(|s| s.overheat_mode);
+    let (mut voltage_mv, mut frequency) = target();
     let mut state = if overheat_mode {
         wlog!(Warn, "power", "overheat mode set: cooling down first");
         State::Cooling(Instant::now())
@@ -141,7 +171,7 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
                     wlog!(Info, "power", "mining paused");
                 }
                 (Command::Resume, State::Paused) => {
-                    voltage_mv = settings::with(|s| s.core_voltage);
+                    voltage_mv = target().0;
                     if power_on(&mut vcore, voltage_mv).await {
                         state = State::Mining;
                         wlog!(Info, "power", "mining resumed");
@@ -164,18 +194,17 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
         let fan2_rpm = cooling.fan2_rpm().await;
         let vr_temp = reading.vr_temp_c;
 
-        let (s_voltage, s_frequency, s_overheat_mode, auto_fan, manual, min_fan, target) =
-            settings::with(|s| {
-                (
-                    s.core_voltage,
-                    s.frequency,
-                    s.overheat_mode,
-                    s.auto_fan_speed,
-                    s.manual_fan_speed,
-                    s.min_fan_speed,
-                    s.temp_target,
-                )
-            });
+        // the auto-tune's point while a test runs, else the settings
+        let (s_voltage, s_frequency) = target();
+        let (s_overheat_mode, auto_fan, manual, min_fan, temp_target) = settings::with(|s| {
+            (
+                s.overheat_mode,
+                s.auto_fan_speed,
+                s.manual_fan_speed,
+                s.min_fan_speed,
+                s.temp_target,
+            )
+        });
 
         match state {
             State::Mining => {
@@ -186,6 +215,8 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
                     0
                 };
                 if hot {
+                    // no test point survives an overheat: the cooled restart takes the settings
+                    set_override(None);
                     power_off(&mut vcore).await;
                     wlog!(
                         Error,
@@ -219,6 +250,7 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
                     // powered again at it
                     voltage_mv = s_voltage;
                     if vcore.set_voltage(f32::from(voltage_mv) / 1000.0).await {
+                        APPLIED_MV.lock(|v| v.set(voltage_mv));
                         wlog!(Info, "power", "core voltage now {} mV", voltage_mv);
                     } else {
                         power_off(&mut vcore).await;
@@ -281,7 +313,7 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
             State::Paused => PAUSED_FAN_PERCENT,
             State::Mining if auto_fan => pid.update(
                 temp,
-                f32::from(target),
+                f32::from(temp_target),
                 f32::from(min_fan),
                 dt.as_millis() as f32 / 1000.0,
             ),

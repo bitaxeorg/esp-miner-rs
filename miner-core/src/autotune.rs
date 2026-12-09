@@ -1,0 +1,1483 @@
+//! Auto-tune: a test of the chips over a grid of core voltages and frequencies.
+//!
+//! For each core voltage from the lowest to the highest, the frequencies are tried from the
+//! lowest upward. A point is applied, left to settle, then measured: hashrate from the chips'
+//! hash counters, the board's input power, temperatures, the core voltage read back, the nonces
+//! and those in error. The first point of a voltage that fails (errors, a limit, a chip or hash
+//! domain failing) ends that voltage's row: the frequencies above it are not tested.
+//!
+//! This module holds the grid, its order, the measurement of a point and its abort rules, the
+//! results and their JSON and storage encodings; the firmware applies the points and feeds the
+//! readings.
+
+use alloc::vec::Vec as AllocVec;
+use core::fmt::Write;
+
+use heapless::{String, Vec};
+
+use crate::{
+    json::JsonWriter,
+    json_read::{members, number},
+};
+
+/// The most core voltages, and the most frequencies, a test takes.
+pub const MAX_STEPS: usize = 10;
+/// The most points of a test.
+pub const MAX_CELLS: usize = MAX_STEPS * MAX_STEPS;
+/// The most values per axis of a default test.
+pub const DEFAULT_MAX_STEPS: usize = 8;
+
+/// Time a point settles before it is measured, and time it is measured (s).
+pub const DEFAULT_SETTLE_S: u32 = 60;
+pub const DEFAULT_MEASURE_S: u32 = 600;
+/// The durations a start request may ask for (s).
+pub const SETTLE_RANGE_S: (u32, u32) = (5, 600);
+pub const MEASURE_RANGE_S: (u32, u32) = (10, 3600);
+/// Time an estimate counts for applying a point (s).
+pub const APPLY_ESTIMATE_S: u32 = 30;
+
+/// A point is abandoned once it has at least this many nonces in error...
+pub const ERRORS_MIN: u64 = 20;
+/// ...and they are at least this fraction of its nonces.
+pub const ERRORS_FRACTION: f64 = 0.01;
+/// One-second samples in a row beyond a limit that fail a point.
+pub const LIMIT_SAMPLES: u8 = 3;
+/// Degrees below the temperature limits a point waits for before it raises the voltage or the
+/// frequency, after the previous point.
+pub const COOL_MARGIN_C: f32 = 3.0;
+
+/// The longest gap between two samples counted as measured time (ms): a longer one counts this
+/// much.
+const MAX_SAMPLE_GAP_MS: u64 = 5_000;
+
+/// Values of an axis: from `min` to `max` by `step`, `max` last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Range {
+    pub min: u16,
+    pub max: u16,
+    pub step: u16,
+}
+
+impl Range {
+    /// The values: `min`, `min + step`, ... below `max`, then `max`. `None` when the range is
+    /// empty, the step zero, or the values more than [`MAX_STEPS`].
+    pub fn values(&self) -> Option<Vec<u16, MAX_STEPS>> {
+        if self.min > self.max || self.step == 0 {
+            return None;
+        }
+        let mut values = Vec::new();
+        let mut v = u32::from(self.min);
+        while v < u32::from(self.max) {
+            values.push(v as u16).ok()?;
+            v += u32::from(self.step);
+        }
+        values.push(self.max).ok()?;
+        Some(values)
+    }
+
+    /// How many values the range gives, at most [`MAX_STEPS`] + 1.
+    fn count(&self) -> usize {
+        if self.min > self.max || self.step == 0 {
+            return 0;
+        }
+        let span = u32::from(self.max - self.min);
+        (span.div_ceil(u32::from(self.step)) as usize + 1).min(MAX_STEPS + 1)
+    }
+
+    /// The range over `options`, with the smallest of `steps` that gives at most `max_values`
+    /// values (the largest step when none does).
+    pub fn over(options: &[u16], steps: &[u16], max_values: usize) -> Self {
+        let min = options.iter().copied().min().unwrap_or(0);
+        let max = options.iter().copied().max().unwrap_or(0);
+        let mut range = Self { min, max, step: 1 };
+        for &step in steps {
+            range.step = step;
+            if range.count() <= max_values {
+                break;
+            }
+        }
+        range
+    }
+}
+
+/// The steps a default test chooses from: core voltage (mV) and frequency (MHz).
+pub const VOLTAGE_STEPS: [u16; 5] = [10, 20, 25, 50, 100];
+pub const FREQUENCY_STEPS: [u16; 5] = [5, 10, 25, 50, 100];
+
+/// What fails a point, besides its errors and its chips.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    /// Hottest chip (°C).
+    pub max_temp_c: f32,
+    /// Regulator temperature (°C), where the board measures it.
+    pub max_vr_temp_c: f32,
+    /// Board input power (W).
+    pub max_power_w: f32,
+    /// Regulator output current (A), where the board measures it.
+    pub max_current_a: Option<f32>,
+    /// Least input voltage (V): below it the supply sags under the load.
+    pub min_input_v: Option<f32>,
+}
+
+/// What a board allows a test, and what a test takes by default.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Board {
+    /// The core voltages (mV) and frequencies (MHz) a test may take.
+    pub voltage_mv: (u16, u16),
+    pub frequency_mhz: (u16, u16),
+    /// The highest limits a test may set.
+    pub max_temp_c: f32,
+    pub max_vr_temp_c: f32,
+    pub max_power_w: f32,
+    /// Whether the board measures the regulator temperature.
+    pub has_vr_temp: bool,
+    /// The default test.
+    pub voltage: Range,
+    pub frequency: Range,
+    pub limits: Limits,
+}
+
+impl Board {
+    /// A board whose settings offer `voltage_options` (mV) and `frequency_options` (MHz): a test
+    /// stays within them, and by default covers them with at most [`DEFAULT_MAX_STEPS`] values
+    /// per axis. `limits` are the default limits, whose temperatures and power are also the
+    /// highest a test may set unless `max_*` say more.
+    pub fn new(
+        voltage_options: &[u16],
+        frequency_options: &[u16],
+        limits: Limits,
+        max_temp_c: f32,
+        max_vr_temp_c: f32,
+        has_vr_temp: bool,
+    ) -> Self {
+        let voltage = Range::over(voltage_options, &VOLTAGE_STEPS, DEFAULT_MAX_STEPS);
+        let frequency = Range::over(frequency_options, &FREQUENCY_STEPS, DEFAULT_MAX_STEPS);
+        Self {
+            voltage_mv: (voltage.min, voltage.max),
+            frequency_mhz: (frequency.min, frequency.max),
+            max_temp_c: max_temp_c.max(limits.max_temp_c),
+            max_vr_temp_c: max_vr_temp_c.max(limits.max_vr_temp_c),
+            max_power_w: limits.max_power_w,
+            has_vr_temp,
+            voltage,
+            frequency,
+            limits,
+        }
+    }
+
+    /// The default test.
+    pub fn default_config(&self) -> Config {
+        Config {
+            voltages: self.voltage.values().unwrap_or_default(),
+            frequencies: self.frequency.values().unwrap_or_default(),
+            settle_s: DEFAULT_SETTLE_S,
+            measure_s: DEFAULT_MEASURE_S,
+            limits: self.limits,
+        }
+    }
+}
+
+/// A test: its axes, durations and limits.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    /// Core voltages (mV) and frequencies (MHz), each ascending.
+    pub voltages: Vec<u16, MAX_STEPS>,
+    pub frequencies: Vec<u16, MAX_STEPS>,
+    pub settle_s: u32,
+    pub measure_s: u32,
+    pub limits: Limits,
+}
+
+/// Why a start request is refused.
+pub type StartError = String<96>;
+
+fn error(args: core::fmt::Arguments) -> StartError {
+    let mut s = String::new();
+    let _ = s.write_fmt(args);
+    s
+}
+
+/// A test from a start request, a JSON object whose members (all optional, the board's defaults
+/// otherwise) are `voltageMin`, `voltageMax`, `voltageStep` (mV), `frequencyMin`,
+/// `frequencyMax`, `frequencyStep` (MHz), `maxTemp`, `maxVrTemp` (°C), `maxPower` (W), `settle`
+/// and `measure` (s). Values outside what the board allows are refused, not clamped.
+pub fn parse_start(body: &str, board: &Board) -> Result<Config, StartError> {
+    let mut voltage = board.voltage;
+    let mut frequency = board.frequency;
+    let mut limits = board.limits;
+    let mut settle_s = DEFAULT_SETTLE_S;
+    let mut measure_s = DEFAULT_MEASURE_S;
+    let trimmed = body.trim();
+    if !trimmed.is_empty() {
+        for member in members(trimmed) {
+            let (key, value) = member.map_err(|_| error(format_args!("Invalid JSON")))?;
+            let name = &key[1..key.len() - 1];
+            const KNOWN: [&str; 11] = [
+                "voltageMin",
+                "voltageMax",
+                "voltageStep",
+                "frequencyMin",
+                "frequencyMax",
+                "frequencyStep",
+                "maxTemp",
+                "maxVrTemp",
+                "maxPower",
+                "settle",
+                "measure",
+            ];
+            if !KNOWN.contains(&name) {
+                continue;
+            }
+            let Some(n) = number(value) else {
+                return Err(error(format_args!("{name} must be a number")));
+            };
+            let whole = |lo: u32, hi: u32| -> Result<u32, StartError> {
+                if n < f64::from(lo) || n > f64::from(hi) || n != f64::from(n as u32) {
+                    return Err(error(format_args!("{name} must be from {lo} to {hi}")));
+                }
+                Ok(n as u32)
+            };
+            let real = |lo: f32, hi: f32| -> Result<f32, StartError> {
+                if !(f64::from(lo)..=f64::from(hi)).contains(&n) {
+                    return Err(error(format_args!("{name} must be from {lo} to {hi}")));
+                }
+                Ok(n as f32)
+            };
+            let (vlo, vhi) = board.voltage_mv;
+            let (flo, fhi) = board.frequency_mhz;
+            match name {
+                "voltageMin" => voltage.min = whole(vlo.into(), vhi.into())? as u16,
+                "voltageMax" => voltage.max = whole(vlo.into(), vhi.into())? as u16,
+                "voltageStep" => voltage.step = whole(1, 1000)? as u16,
+                "frequencyMin" => frequency.min = whole(flo.into(), fhi.into())? as u16,
+                "frequencyMax" => frequency.max = whole(flo.into(), fhi.into())? as u16,
+                "frequencyStep" => frequency.step = whole(1, 1000)? as u16,
+                "maxTemp" => limits.max_temp_c = real(30.0, board.max_temp_c)?,
+                "maxVrTemp" => limits.max_vr_temp_c = real(30.0, board.max_vr_temp_c)?,
+                "maxPower" => limits.max_power_w = real(1.0, board.max_power_w)?,
+                "settle" => settle_s = whole(SETTLE_RANGE_S.0, SETTLE_RANGE_S.1)?,
+                "measure" => measure_s = whole(MEASURE_RANGE_S.0, MEASURE_RANGE_S.1)?,
+                _ => {}
+            }
+        }
+    }
+    let axis = |range: Range, what: &str, many: &str| -> Result<Vec<u16, MAX_STEPS>, StartError> {
+        if range.min > range.max {
+            return Err(error(format_args!(
+                "The lowest {what} is above the highest"
+            )));
+        }
+        range.values().ok_or_else(|| {
+            error(format_args!(
+                "More than {MAX_STEPS} {many}: choose a larger step"
+            ))
+        })
+    };
+    Ok(Config {
+        voltages: axis(voltage, "core voltage", "core voltages")?,
+        frequencies: axis(frequency, "frequency", "frequencies")?,
+        settle_s,
+        measure_s,
+        limits,
+    })
+}
+
+/// What a point of the grid is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CellState {
+    /// Not tested yet.
+    #[default]
+    Pending = 0,
+    Running = 1,
+    /// Measured to the end.
+    Done = 2,
+    /// Abandoned, for its reason.
+    Failed = 3,
+    /// Not tested: a lower frequency of its core voltage failed.
+    Skipped = 4,
+    /// Cut short by the end of the test (stopped, or a restart).
+    Interrupted = 5,
+}
+
+impl CellState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+            Self::Interrupted => "interrupted",
+        }
+    }
+
+    fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            0 => Self::Pending,
+            1 => Self::Running,
+            2 => Self::Done,
+            3 => Self::Failed,
+            4 => Self::Skipped,
+            5 => Self::Interrupted,
+            _ => return None,
+        })
+    }
+}
+
+/// Why a point failed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Reason {
+    #[default]
+    None = 0,
+    /// Too many nonces in error.
+    Errors = 1,
+    /// The hottest chip above its limit.
+    Temperature = 2,
+    /// The regulator above its limit.
+    VrTemperature = 3,
+    /// The input power above its limit.
+    Power = 4,
+    /// The regulator current above its limit.
+    Current = 5,
+    /// The input voltage sagging below its limit.
+    InputVoltage = 6,
+    /// The regulator reported a fault.
+    RegulatorFault = 7,
+    /// A hash domain stopped.
+    HashDomain = 8,
+    /// A chip stopped, or went missing.
+    Chip = 9,
+    /// The chain failed and was brought up again.
+    Chain = 10,
+    /// The chips hashed nothing.
+    NoHashrate = 11,
+    /// The core voltage or the frequency was not reached in time.
+    NotApplied = 12,
+}
+
+impl Reason {
+    /// Whether a point that failed so may leave the chips in a state only a new bring-up clears
+    /// (a hash domain that stopped stays stopped when the core voltage rises): the next point
+    /// starts from a chain brought up again at its own core voltage.
+    pub fn needs_bring_up(self) -> bool {
+        matches!(
+            self,
+            Self::HashDomain
+                | Self::Chip
+                | Self::Chain
+                | Self::NoHashrate
+                | Self::RegulatorFault
+                | Self::NotApplied
+        )
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Errors => "errors",
+            Self::Temperature => "temperature",
+            Self::VrTemperature => "vrTemperature",
+            Self::Power => "power",
+            Self::Current => "current",
+            Self::InputVoltage => "inputVoltage",
+            Self::RegulatorFault => "regulatorFault",
+            Self::HashDomain => "hashDomain",
+            Self::Chip => "chip",
+            Self::Chain => "chain",
+            Self::NoHashrate => "noHashrate",
+            Self::NotApplied => "notApplied",
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Errors,
+            2 => Self::Temperature,
+            3 => Self::VrTemperature,
+            4 => Self::Power,
+            5 => Self::Current,
+            6 => Self::InputVoltage,
+            7 => Self::RegulatorFault,
+            8 => Self::HashDomain,
+            9 => Self::Chip,
+            10 => Self::Chain,
+            11 => Self::NoHashrate,
+            12 => Self::NotApplied,
+            _ => Self::None,
+        }
+    }
+}
+
+/// A point's results. Measurements are NaN when unknown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cell {
+    pub state: CellState,
+    pub reason: Reason,
+    /// Time measured (s), the chips having work.
+    pub measured_s: u16,
+    /// Average hashrate (GH/s) and board input power (W).
+    pub hashrate_ghs: f32,
+    pub power_w: f32,
+    /// Hottest chip: average and maximum (°C).
+    pub temp_avg_c: f32,
+    pub temp_max_c: f32,
+    /// Regulator: average and maximum (°C).
+    pub vr_temp_avg_c: f32,
+    pub vr_temp_max_c: f32,
+    /// Core voltage read back (mV).
+    pub vcore_mv: f32,
+    /// Nonces the chips returned, and those in error, while measured.
+    pub nonces: u32,
+    pub errors: u32,
+}
+
+impl Default for Cell {
+    fn default() -> Self {
+        Self {
+            state: CellState::Pending,
+            reason: Reason::None,
+            measured_s: 0,
+            hashrate_ghs: f32::NAN,
+            power_w: f32::NAN,
+            temp_avg_c: f32::NAN,
+            temp_max_c: f32::NAN,
+            vr_temp_avg_c: f32::NAN,
+            vr_temp_max_c: f32::NAN,
+            vcore_mv: f32::NAN,
+            nonces: 0,
+            errors: 0,
+        }
+    }
+}
+
+impl Cell {
+    /// Joules per terahash: watts per TH/s. NaN without power or hashrate.
+    pub fn efficiency_j_th(&self) -> f32 {
+        if self.hashrate_ghs > 0.0 && self.power_w > 0.0 {
+            self.power_w / (self.hashrate_ghs / 1000.0)
+        } else {
+            f32::NAN
+        }
+    }
+}
+
+/// How a test ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum End {
+    Completed = 1,
+    /// Stopped from the web interface.
+    Stopped = 2,
+    /// The device restarted during the test.
+    Interrupted = 3,
+    /// The overheat protection cut the core power.
+    Overheat = 4,
+    /// A hardware fault stopped the chips.
+    HardwareFault = 5,
+    /// The core voltage or frequency settings were changed.
+    SettingsChanged = 6,
+    /// Mining was paused, or the core power did not come up.
+    Paused = 7,
+}
+
+impl End {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Stopped => "stopped",
+            Self::Interrupted => "interrupted",
+            Self::Overheat => "overheat",
+            Self::HardwareFault => "hardwareFault",
+            Self::SettingsChanged => "settingsChanged",
+            Self::Paused => "paused",
+        }
+    }
+
+    fn from_u8(v: u8) -> Option<Self> {
+        Some(match v {
+            1 => Self::Completed,
+            2 => Self::Stopped,
+            3 => Self::Interrupted,
+            4 => Self::Overheat,
+            5 => Self::HardwareFault,
+            6 => Self::SettingsChanged,
+            7 => Self::Paused,
+            _ => return None,
+        })
+    }
+}
+
+/// A test and its results.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Run {
+    pub config: Config,
+    /// Row by row: core voltage `v`, frequency `f` at `v * frequencies + f`.
+    pub cells: [Cell; MAX_CELLS],
+    /// `None` while the test runs.
+    pub end: Option<End>,
+    /// The core voltage (mV) and frequency (MHz) of the settings when the test started.
+    pub before_mv: u16,
+    pub before_mhz: f32,
+}
+
+impl Run {
+    pub fn new(config: Config, before_mv: u16, before_mhz: f32) -> Self {
+        Self {
+            config,
+            cells: [Cell::default(); MAX_CELLS],
+            end: None,
+            before_mv,
+            before_mhz,
+        }
+    }
+
+    pub fn running(&self) -> bool {
+        self.end.is_none()
+    }
+
+    /// The cell of core voltage `v` and frequency `f`.
+    pub fn index(&self, v: usize, f: usize) -> usize {
+        v * self.config.frequencies.len() + f
+    }
+
+    /// The cells of the grid, row by row.
+    pub fn grid(&self) -> &[Cell] {
+        &self.cells[..self.config.voltages.len() * self.config.frequencies.len()]
+    }
+
+    /// The next point to test, as (core voltage index, frequency index): the first pending one,
+    /// row by row, each row from its lowest frequency.
+    pub fn next_point(&self) -> Option<(usize, usize)> {
+        let width = self.config.frequencies.len();
+        let i = self
+            .grid()
+            .iter()
+            .position(|c| c.state == CellState::Pending)?;
+        Some((i / width, i % width))
+    }
+
+    /// Marks point (`v`, `f`) as running.
+    pub fn begin(&mut self, v: usize, f: usize) {
+        let i = self.index(v, f);
+        self.cells[i].state = CellState::Running;
+    }
+
+    /// Records the result of point (`v`, `f`). A failed point ends its row: the points above it
+    /// are skipped.
+    pub fn finish(&mut self, v: usize, f: usize, cell: Cell) {
+        let i = self.index(v, f);
+        self.cells[i] = cell;
+        if cell.state == CellState::Failed {
+            for above in f + 1..self.config.frequencies.len() {
+                let j = self.index(v, above);
+                if self.cells[j].state == CellState::Pending {
+                    self.cells[j].state = CellState::Skipped;
+                }
+            }
+        }
+    }
+
+    /// Ends the test: a running point is interrupted.
+    pub fn stop(&mut self, end: End) {
+        for cell in self.cells.iter_mut() {
+            if cell.state == CellState::Running {
+                cell.state = CellState::Interrupted;
+            }
+        }
+        self.end = Some(end);
+    }
+
+    /// The test as read back after a restart: one that was running is interrupted.
+    pub fn restored(mut self) -> Self {
+        if self.end.is_none() {
+            self.stop(End::Interrupted);
+        }
+        self
+    }
+
+    /// An upper bound of the time left (s), `current_left_s` being what the running point still
+    /// needs.
+    pub fn remaining_s(&self, current_left_s: u32) -> u32 {
+        if !self.running() {
+            return 0;
+        }
+        let pending = self
+            .grid()
+            .iter()
+            .filter(|c| c.state == CellState::Pending)
+            .count() as u32;
+        let per_point = self.config.settle_s + self.config.measure_s + APPLY_ESTIMATE_S;
+        pending * per_point + current_left_s
+    }
+
+    /// The best point measured to the end: the lowest J/TH, as (core voltage index, frequency
+    /// index).
+    pub fn best(&self) -> Option<(usize, usize)> {
+        let width = self.config.frequencies.len();
+        let mut best: Option<(usize, f32)> = None;
+        for (i, cell) in self.grid().iter().enumerate() {
+            let e = cell.efficiency_j_th();
+            if cell.state == CellState::Done && !e.is_nan() && best.is_none_or(|(_, b)| e < b) {
+                best = Some((i, e));
+            }
+        }
+        best.map(|(i, _)| (i / width, i % width))
+    }
+}
+
+// ---- measuring a point
+
+/// The phase of a point, or of the end of a test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// The core voltage and frequency moving to the point's.
+    Applying,
+    /// Waiting for the chips and regulator to cool below their limits before going up.
+    Cooling,
+    Settling,
+    Measuring,
+    /// The settings coming back at the end of the test.
+    Restoring,
+}
+
+impl Phase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Applying => "applying",
+            Self::Cooling => "cooling",
+            Self::Settling => "settling",
+            Self::Measuring => "measuring",
+            Self::Restoring => "restoring",
+        }
+    }
+}
+
+/// Where the running point stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Progress {
+    pub voltage_mv: u16,
+    pub frequency_mhz: u16,
+    pub phase: Phase,
+    /// The chips have no work: the point waits.
+    pub waiting: bool,
+    /// Time spent in the phase and its length (s), the length 0 when not known.
+    pub elapsed_s: u32,
+    pub duration_s: u32,
+}
+
+impl Progress {
+    /// An upper bound of the time the point still needs (s).
+    pub fn left_s(&self, config: &Config) -> u32 {
+        let left = self.duration_s.saturating_sub(self.elapsed_s);
+        match self.phase {
+            Phase::Applying | Phase::Cooling => {
+                APPLY_ESTIMATE_S + config.settle_s + config.measure_s
+            }
+            Phase::Settling => left + config.measure_s,
+            Phase::Measuring => left,
+            Phase::Restoring => 0,
+        }
+    }
+}
+
+/// The readings a point is measured from, taken once a second. Measurements are NaN or `None`
+/// when unknown; counts are totals since the start of the firmware.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sample {
+    pub now_ms: u64,
+    /// The chips are mining with work from the pool.
+    pub has_work: bool,
+    /// Hashes the chips did, and when they were counted (ms).
+    pub hashes: f64,
+    pub hashes_at_ms: u64,
+    pub valid_nonces: u64,
+    pub invalid_nonces: u64,
+    /// Hottest chip (°C).
+    pub temp_c: f32,
+    pub vr_temp_c: Option<f32>,
+    pub power_w: Option<f32>,
+    pub input_v: Option<f32>,
+    pub vcore_v: Option<f32>,
+    pub current_a: Option<f32>,
+    pub regulator_fault: bool,
+    /// Hash domains reported stopped, and chain restarts.
+    pub domain_stops: u32,
+    pub chain_restarts: u32,
+    /// Chips on the chain, and the hashrate of the slowest and fastest chip (GH/s) at the last
+    /// counter reading.
+    pub chips: u8,
+    pub slowest_chip_ghs: f32,
+    pub fastest_chip_ghs: f32,
+}
+
+/// What a sample makes of a point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Verdict {
+    Continue,
+    /// Measured to the end, or failed: the point's cell.
+    Finished(Cell),
+}
+
+/// A chip is stopped below this fraction of the fastest chip...
+const CHIP_LOW_FRACTION: f32 = 0.25;
+/// ...for this many counter readings in a row, the fastest at least this fast (GH/s).
+const CHIP_STOPPED_READINGS: u8 = 12;
+const CHIP_MIN_FASTEST_GHS: f32 = 1.0;
+
+/// Counts samples in a row beyond a limit.
+#[derive(Clone, Copy, Default, Debug)]
+struct Streak(u8);
+
+impl Streak {
+    /// Takes a sample, `beyond` its limit; true once [`LIMIT_SAMPLES`] in a row were.
+    fn take(&mut self, beyond: bool) -> bool {
+        self.0 = if beyond { self.0.saturating_add(1) } else { 0 };
+        self.0 >= LIMIT_SAMPLES
+    }
+}
+
+/// Running sum and maximum of a measurement.
+#[derive(Clone, Copy, Debug)]
+struct Stat {
+    sum: f64,
+    count: u32,
+    max: f32,
+}
+
+impl Default for Stat {
+    fn default() -> Self {
+        Self {
+            sum: 0.0,
+            count: 0,
+            max: f32::NAN,
+        }
+    }
+}
+
+impl Stat {
+    fn add(&mut self, v: Option<f32>) {
+        if let Some(v) = v.filter(|v| !v.is_nan()) {
+            self.sum += f64::from(v);
+            self.count += 1;
+            if self.max.is_nan() || v > self.max {
+                self.max = v;
+            }
+        }
+    }
+
+    fn mean(&self) -> f32 {
+        if self.count == 0 {
+            f32::NAN
+        } else {
+            (self.sum / f64::from(self.count)) as f32
+        }
+    }
+}
+
+/// The readings of a point: hottest chip, regulator, input power and core voltage.
+#[derive(Clone, Copy, Debug, Default)]
+struct Readings {
+    temp: Stat,
+    vr_temp: Stat,
+    power: Stat,
+    vcore: Stat,
+}
+
+impl Readings {
+    fn add(&mut self, s: &Sample) {
+        self.temp.add(Some(s.temp_c));
+        self.vr_temp.add(s.vr_temp_c);
+        self.power.add(s.power_w);
+        self.vcore.add(s.vcore_v);
+    }
+}
+
+/// The measurement of a point and its abort rules: fed a [`Sample`] every second, it applies the
+/// limits once armed, settles for the test's settle time with work, then measures for its measure
+/// time with work, and fails the point at the first rule broken.
+#[derive(Clone, Debug)]
+pub struct PointMeter {
+    settle_ms: u64,
+    measure_ms: u64,
+    limits: Limits,
+    phase: Phase,
+    /// The limits apply (after the cool-down).
+    armed: bool,
+    chips: u8,
+    domain_stops: u32,
+    chain_restarts: u32,
+    last_ms: u64,
+    last_work: bool,
+    settled_ms: u64,
+    measured_ms: u64,
+    // the hash counters: the last reading, and whether the chips had work since
+    hash_base: Option<(f64, u64)>,
+    work_since_reading: bool,
+    hashes: f64,
+    hash_ms: u64,
+    nonce_base: Option<(u64, u64)>,
+    nonces: u64,
+    errors: u64,
+    temp_streak: Streak,
+    vr_streak: Streak,
+    power_streak: Streak,
+    current_streak: Streak,
+    input_streak: Streak,
+    slow_chip_readings: u8,
+    last_chip_reading_ms: u64,
+    /// While measured, and since armed: a failed point shows the readings that failed it.
+    measured: Readings,
+    since_armed: Readings,
+}
+
+impl PointMeter {
+    /// A point of `config` starting at `first`, its chain of `chips` chips.
+    pub fn new(config: &Config, chips: u8, first: &Sample) -> Self {
+        Self {
+            settle_ms: u64::from(config.settle_s) * 1000,
+            measure_ms: u64::from(config.measure_s) * 1000,
+            limits: config.limits,
+            phase: Phase::Applying,
+            armed: false,
+            chips,
+            domain_stops: first.domain_stops,
+            chain_restarts: first.chain_restarts,
+            last_ms: first.now_ms,
+            last_work: first.has_work,
+            settled_ms: 0,
+            measured_ms: 0,
+            hash_base: None,
+            work_since_reading: false,
+            hashes: 0.0,
+            hash_ms: 0,
+            nonce_base: None,
+            nonces: 0,
+            errors: 0,
+            temp_streak: Streak::default(),
+            vr_streak: Streak::default(),
+            power_streak: Streak::default(),
+            current_streak: Streak::default(),
+            input_streak: Streak::default(),
+            slow_chip_readings: 0,
+            last_chip_reading_ms: first.hashes_at_ms,
+            measured: Readings::default(),
+            since_armed: Readings::default(),
+        }
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// Takes the chain's counters of `s` as the point's own: a bring-up the test asked for, and
+    /// what the chain counted before it, do not fail the point.
+    pub fn rebase(&mut self, s: &Sample) {
+        self.domain_stops = s.domain_stops;
+        self.chain_restarts = s.chain_restarts;
+    }
+
+    /// The limits apply from now on.
+    pub fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    /// Whether `s` is cool enough to go up: the chips and the regulator [`COOL_MARGIN_C`] below
+    /// their limits (an unknown temperature counts as cool).
+    pub fn cool(&self, s: &Sample) -> bool {
+        let chips = s.temp_c.is_nan() || s.temp_c <= self.limits.max_temp_c - COOL_MARGIN_C;
+        let vr = s
+            .vr_temp_c
+            .is_none_or(|t| t <= self.limits.max_vr_temp_c - COOL_MARGIN_C);
+        chips && vr
+    }
+
+    /// The point's core voltage and frequency are reached: it settles, the limits applying.
+    pub fn applied(&mut self) {
+        self.armed = true;
+        self.phase = Phase::Settling;
+    }
+
+    /// Time spent in the current phase and its length (s).
+    pub fn progress(&self) -> (u32, u32) {
+        match self.phase {
+            Phase::Settling => (
+                (self.settled_ms / 1000) as u32,
+                (self.settle_ms / 1000) as u32,
+            ),
+            Phase::Measuring => (
+                (self.measured_ms / 1000) as u32,
+                (self.measure_ms / 1000) as u32,
+            ),
+            _ => (0, 0),
+        }
+    }
+
+    /// The cell of the point as measured so far, in `state`: the readings while measured, or for
+    /// a point not measured to the end those since the limits applied, its power the highest.
+    pub fn cell(&self, state: CellState, reason: Reason) -> Cell {
+        let r = if state == CellState::Done {
+            &self.measured
+        } else {
+            &self.since_armed
+        };
+        let hashrate = if self.hash_ms > 0 {
+            (self.hashes / (self.hash_ms as f64 / 1000.0) / 1e9) as f32
+        } else {
+            f32::NAN
+        };
+        let vcore = r.vcore.mean();
+        Cell {
+            state,
+            reason,
+            measured_s: (self.measured_ms / 1000).min(u64::from(u16::MAX)) as u16,
+            hashrate_ghs: hashrate,
+            power_w: if state == CellState::Done {
+                r.power.mean()
+            } else {
+                r.power.max
+            },
+            temp_avg_c: r.temp.mean(),
+            temp_max_c: r.temp.max,
+            vr_temp_avg_c: r.vr_temp.mean(),
+            vr_temp_max_c: r.vr_temp.max,
+            vcore_mv: vcore * 1000.0,
+            nonces: self.nonces.min(u64::from(u32::MAX)) as u32,
+            errors: self.errors.min(u64::from(u32::MAX)) as u32,
+        }
+    }
+
+    fn fail(&self, reason: Reason) -> Verdict {
+        Verdict::Finished(self.cell(CellState::Failed, reason))
+    }
+
+    /// Takes the sample of this second.
+    pub fn tick(&mut self, s: &Sample) -> Verdict {
+        let dt = s.now_ms.saturating_sub(self.last_ms).min(MAX_SAMPLE_GAP_MS);
+        let worked = s.has_work && self.last_work;
+        self.last_ms = s.now_ms;
+        self.last_work = s.has_work;
+        if !s.has_work {
+            self.work_since_reading = false;
+        }
+
+        // what fails a point at any time
+        if s.regulator_fault {
+            return self.fail(Reason::RegulatorFault);
+        }
+        if s.domain_stops != self.domain_stops {
+            return self.fail(Reason::HashDomain);
+        }
+        if s.chain_restarts != self.chain_restarts {
+            return self.fail(Reason::Chain);
+        }
+        if s.chips != 0 && s.chips < self.chips {
+            return self.fail(Reason::Chip);
+        }
+        if self.armed {
+            if s.has_work {
+                self.since_armed.add(s);
+            }
+            let l = self.limits;
+            if self.temp_streak.take(s.temp_c > l.max_temp_c) {
+                return self.fail(Reason::Temperature);
+            }
+            if self
+                .vr_streak
+                .take(s.vr_temp_c.is_some_and(|t| t > l.max_vr_temp_c))
+            {
+                return self.fail(Reason::VrTemperature);
+            }
+            if self
+                .power_streak
+                .take(s.power_w.is_some_and(|p| p > l.max_power_w))
+            {
+                return self.fail(Reason::Power);
+            }
+            let current = match (s.current_a, l.max_current_a) {
+                (Some(a), Some(max)) => a > max,
+                _ => false,
+            };
+            if self.current_streak.take(current) {
+                return self.fail(Reason::Current);
+            }
+            let sagging = match (s.input_v, l.min_input_v) {
+                (Some(v), Some(min)) => v > 0.0 && v < min,
+                _ => false,
+            };
+            if self.input_streak.take(sagging) {
+                return self.fail(Reason::InputVoltage);
+            }
+        }
+        // a chip much slower than the others, reading after reading
+        if self.chips > 1 && s.hashes_at_ms != self.last_chip_reading_ms {
+            self.last_chip_reading_ms = s.hashes_at_ms;
+            let low = s.fastest_chip_ghs >= CHIP_MIN_FASTEST_GHS
+                && s.slowest_chip_ghs < s.fastest_chip_ghs * CHIP_LOW_FRACTION;
+            self.slow_chip_readings = if low && self.phase != Phase::Applying {
+                self.slow_chip_readings + 1
+            } else {
+                0
+            };
+            if self.slow_chip_readings >= CHIP_STOPPED_READINGS {
+                return self.fail(Reason::Chip);
+            }
+        }
+
+        match self.phase {
+            Phase::Settling => {
+                if worked {
+                    self.settled_ms += dt;
+                }
+                if self.settled_ms >= self.settle_ms {
+                    self.phase = Phase::Measuring;
+                    self.hash_base = None;
+                    self.nonce_base = Some((s.valid_nonces, s.invalid_nonces));
+                }
+                Verdict::Continue
+            }
+            Phase::Measuring => self.measure(s, dt, worked),
+            _ => Verdict::Continue,
+        }
+    }
+
+    fn measure(&mut self, s: &Sample, dt: u64, worked: bool) -> Verdict {
+        if worked {
+            self.measured_ms += dt;
+        }
+        if s.has_work {
+            self.measured.add(s);
+        }
+        // hashes between two counter readings the chips had work all along
+        match self.hash_base {
+            Some((hashes, at)) if s.hashes_at_ms != at => {
+                if self.work_since_reading && s.has_work && s.hashes >= hashes {
+                    self.hashes += s.hashes - hashes;
+                    self.hash_ms += s.hashes_at_ms.saturating_sub(at);
+                }
+                self.hash_base = Some((s.hashes, s.hashes_at_ms));
+                self.work_since_reading = s.has_work;
+            }
+            Some(_) => {}
+            None => {
+                self.hash_base = Some((s.hashes, s.hashes_at_ms));
+                self.work_since_reading = s.has_work;
+            }
+        }
+        if let Some((valid, invalid)) = self.nonce_base {
+            self.errors = s.invalid_nonces.saturating_sub(invalid);
+            self.nonces = s.valid_nonces.saturating_sub(valid) + self.errors;
+        }
+        if self.errors >= ERRORS_MIN && self.errors as f64 >= self.nonces as f64 * ERRORS_FRACTION {
+            return self.fail(Reason::Errors);
+        }
+        if self.measured_ms >= self.measure_ms {
+            if self.hashes <= 0.0 {
+                return self.fail(Reason::NoHashrate);
+            }
+            return Verdict::Finished(self.cell(CellState::Done, Reason::None));
+        }
+        Verdict::Continue
+    }
+}
+
+// ---- JSON
+
+/// The columns of a cell in the JSON, in order.
+pub const CELL_FIELDS: [&str; 13] = [
+    "state",
+    "reason",
+    "hashrate",
+    "power",
+    "efficiency",
+    "tempAvg",
+    "tempMax",
+    "vrTempAvg",
+    "vrTempMax",
+    "coreVoltage",
+    "nonces",
+    "errors",
+    "seconds",
+];
+
+/// Bytes the JSON of a test takes, at most: for a buffer sized once.
+pub fn json_capacity(cells: usize) -> usize {
+    1536 + cells * 112
+}
+
+/// Writes `fields` as members, each value with its decimals, `null` when not finite.
+fn write_fields<W: Write>(j: &mut JsonWriter<W>, fields: &[(&str, f32, usize)]) {
+    for &(key, value, decimals) in fields {
+        j.key(key).fixed(value.into(), decimals);
+    }
+}
+
+fn write_limits<W: Write>(j: &mut JsonWriter<W>, l: &Limits) {
+    j.begin_object();
+    write_fields(
+        j,
+        &[
+            ("maxTemp", l.max_temp_c, 1),
+            ("maxVrTemp", l.max_vr_temp_c, 1),
+            ("maxPower", l.max_power_w, 1),
+            ("maxCurrent", l.max_current_a.unwrap_or(f32::NAN), 1),
+            ("minInputVoltage", l.min_input_v.unwrap_or(f32::NAN), 2),
+        ],
+    );
+    j.end_object();
+}
+
+fn write_cell<W: Write>(j: &mut JsonWriter<W>, c: &Cell) {
+    j.begin_array().str(c.state.as_str());
+    if c.reason == Reason::None {
+        j.null();
+    } else {
+        j.str(c.reason.as_str());
+    }
+    for (value, decimals) in [
+        (c.hashrate_ghs, 1),
+        (c.power_w, 2),
+        // a failed point's power is its highest, not an average
+        (
+            if c.state == CellState::Done {
+                c.efficiency_j_th()
+            } else {
+                f32::NAN
+            },
+            2,
+        ),
+        (c.temp_avg_c, 1),
+        (c.temp_max_c, 1),
+        (c.vr_temp_avg_c, 1),
+        (c.vr_temp_max_c, 1),
+        (c.vcore_mv, 0),
+    ] {
+        j.fixed(value.into(), decimals);
+    }
+    for count in [c.nonces, c.errors, u32::from(c.measured_s)] {
+        j.num(count);
+    }
+    j.end_array();
+}
+
+/// The state of the auto-tune as the API shows it: the last test (`run`, `None` when there was
+/// none) with every cell, `progress` while a point runs or the settings come back at the end, what
+/// the board allows, and the core voltage (mV) and frequency (MHz) of the settings.
+pub fn write_json<W: Write>(
+    j: &mut JsonWriter<W>,
+    run: Option<&Run>,
+    progress: Option<&Progress>,
+    board: &Board,
+    settings: (u16, f32),
+) {
+    let state = match run.map(|r| r.end) {
+        None => "idle",
+        Some(None) => "running",
+        Some(Some(end)) => end.as_str(),
+    };
+    j.begin_object()
+        .field_str("state", state)
+        .field_bool(
+            "running",
+            run.is_some_and(Run::running) || progress.is_some(),
+        )
+        .key("settings")
+        .begin_object()
+        .field_num("coreVoltage", settings.0);
+    write_fields(j, &[("frequency", settings.1, 0)]);
+    j.end_object();
+    if let Some(run) = run {
+        let c = &run.config;
+        for (key, axis) in [("voltages", &c.voltages), ("frequencies", &c.frequencies)] {
+            j.key(key).begin_array();
+            for v in axis {
+                j.num(v);
+            }
+            j.end_array();
+        }
+        j.field_num("settle", c.settle_s)
+            .field_num("measure", c.measure_s)
+            .key("limits");
+        write_limits(j, &c.limits);
+        j.key("before")
+            .begin_object()
+            .field_num("coreVoltage", run.before_mv);
+        write_fields(j, &[("frequency", run.before_mhz, 0)]);
+        j.end_object().key("current");
+        match progress {
+            Some(p) => {
+                j.begin_object()
+                    .field_num("coreVoltage", p.voltage_mv)
+                    .field_num("frequency", p.frequency_mhz)
+                    .field_str("phase", p.phase.as_str())
+                    .field_bool("waiting", p.waiting)
+                    .field_num("elapsed", p.elapsed_s)
+                    .field_num("duration", p.duration_s)
+                    .end_object();
+            }
+            None => {
+                j.null();
+            }
+        }
+        let left = progress.map_or(0, |p| p.left_s(c));
+        j.field_num("remaining", run.remaining_s(left)).key("best");
+        match run.best() {
+            Some((v, f)) => j.begin_array().num(v).num(f).end_array(),
+            None => j.null(),
+        };
+        j.key("fields").begin_array();
+        for name in CELL_FIELDS {
+            j.str(name);
+        }
+        j.end_array().key("cells").begin_array();
+        for cell in run.grid() {
+            write_cell(j, cell);
+        }
+        j.end_array();
+    }
+    j.key("defaults").begin_object();
+    for (key, value) in [
+        ("voltageMin", board.voltage.min),
+        ("voltageMax", board.voltage.max),
+        ("voltageStep", board.voltage.step),
+        ("frequencyMin", board.frequency.min),
+        ("frequencyMax", board.frequency.max),
+        ("frequencyStep", board.frequency.step),
+    ] {
+        j.field_num(key, value);
+    }
+    write_fields(
+        j,
+        &[
+            ("maxTemp", board.limits.max_temp_c, 0),
+            ("maxVrTemp", board.limits.max_vr_temp_c, 0),
+            ("maxPower", board.limits.max_power_w, 0),
+        ],
+    );
+    j.field_num("settle", DEFAULT_SETTLE_S)
+        .field_num("measure", DEFAULT_MEASURE_S)
+        .end_object()
+        .key("bounds")
+        .begin_object();
+    for (key, value) in [
+        ("voltageMin", board.voltage_mv.0),
+        ("voltageMax", board.voltage_mv.1),
+        ("frequencyMin", board.frequency_mhz.0),
+        ("frequencyMax", board.frequency_mhz.1),
+    ] {
+        j.field_num(key, value);
+    }
+    write_fields(
+        j,
+        &[
+            ("maxTemp", board.max_temp_c, 0),
+            ("maxVrTemp", board.max_vr_temp_c, 0),
+            ("maxPower", board.max_power_w, 0),
+        ],
+    );
+    j.field_bool("vrTemp", board.has_vr_temp);
+    for (key, value) in [
+        ("settleMin", SETTLE_RANGE_S.0),
+        ("settleMax", SETTLE_RANGE_S.1),
+        ("measureMin", MEASURE_RANGE_S.0),
+        ("measureMax", MEASURE_RANGE_S.1),
+        ("maxSteps", MAX_STEPS as u32),
+    ] {
+        j.field_num(key, value);
+    }
+    j.end_object().end_object();
+}
+
+// ---- storage
+
+/// The first bytes of a stored test, and its format's version.
+const MAGIC: [u8; 2] = *b"AT";
+const VERSION: u8 = 1;
+/// A stored measurement that is unknown.
+const NONE_U16: u16 = u16::MAX;
+
+fn put16(out: &mut AllocVec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put32(out: &mut AllocVec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// `v × scale` in a `u16`, [`NONE_U16`] when unknown or out of range.
+fn scaled(v: f32, scale: f32) -> u16 {
+    let x = v * scale;
+    if x.is_nan() || !(0.0..(NONE_U16 as f32 - 0.5)).contains(&x) {
+        NONE_U16
+    } else {
+        (x + 0.5) as u16
+    }
+}
+
+fn unscaled(v: u16, scale: f32) -> f32 {
+    if v == NONE_U16 {
+        f32::NAN
+    } else {
+        f32::from(v) / scale
+    }
+}
+
+fn scaled_opt(v: Option<f32>, scale: f32) -> u16 {
+    v.map_or(NONE_U16, |v| scaled(v, scale))
+}
+
+fn unscaled_opt(v: u16, scale: f32) -> Option<f32> {
+    (v != NONE_U16).then(|| f32::from(v) / scale)
+}
+
+/// Bytes a stored cell takes.
+pub const STORED_CELL: usize = 28;
+
+impl Run {
+    /// The test in a compact binary form, to keep across restarts.
+    pub fn encode(&self) -> AllocVec<u8> {
+        let c = &self.config;
+        let cells = self.grid();
+        let mut out = AllocVec::with_capacity(64 + cells.len() * STORED_CELL);
+        out.extend_from_slice(&MAGIC);
+        out.push(VERSION);
+        out.push(self.end.map_or(0, |e| e as u8));
+        out.push(c.voltages.len() as u8);
+        out.push(c.frequencies.len() as u8);
+        for &v in c.voltages.iter().chain(c.frequencies.iter()) {
+            put16(&mut out, v);
+        }
+        put16(&mut out, c.settle_s as u16);
+        put16(&mut out, c.measure_s as u16);
+        let l = &c.limits;
+        put16(&mut out, scaled(l.max_temp_c, 10.0));
+        put16(&mut out, scaled(l.max_vr_temp_c, 10.0));
+        put16(&mut out, scaled(l.max_power_w, 10.0));
+        put16(&mut out, scaled_opt(l.max_current_a, 10.0));
+        put16(&mut out, scaled_opt(l.min_input_v, 100.0));
+        put16(&mut out, self.before_mv);
+        put32(&mut out, self.before_mhz.to_bits());
+        for cell in cells {
+            out.push(cell.state as u8);
+            out.push(cell.reason as u8);
+            put16(&mut out, cell.measured_s);
+            let hashrate = cell.hashrate_ghs * 100.0;
+            put32(
+                &mut out,
+                if hashrate.is_nan() || hashrate < 0.0 || hashrate >= u32::MAX as f32 {
+                    u32::MAX
+                } else {
+                    (hashrate + 0.5) as u32
+                },
+            );
+            put16(&mut out, scaled(cell.power_w, 100.0));
+            put16(&mut out, scaled(cell.temp_avg_c, 10.0));
+            put16(&mut out, scaled(cell.temp_max_c, 10.0));
+            put16(&mut out, scaled(cell.vr_temp_avg_c, 10.0));
+            put16(&mut out, scaled(cell.vr_temp_max_c, 10.0));
+            put16(&mut out, scaled(cell.vcore_mv, 10.0));
+            put32(&mut out, cell.nonces);
+            put32(&mut out, cell.errors);
+        }
+        out
+    }
+
+    /// A test from [`Run::encode`]'s bytes; `None` when they are not one.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let mut r = Reader(bytes);
+        if r.take(2)? != MAGIC || r.u8()? != VERSION {
+            return None;
+        }
+        let end = match r.u8()? {
+            0 => None,
+            e => Some(End::from_u8(e)?),
+        };
+        let (nv, nf) = (usize::from(r.u8()?), usize::from(r.u8()?));
+        if nv == 0 || nf == 0 || nv > MAX_STEPS || nf > MAX_STEPS {
+            return None;
+        }
+        let mut voltages = Vec::new();
+        for _ in 0..nv {
+            voltages.push(r.u16()?).ok()?;
+        }
+        let mut frequencies = Vec::new();
+        for _ in 0..nf {
+            frequencies.push(r.u16()?).ok()?;
+        }
+        let settle_s = u32::from(r.u16()?);
+        let measure_s = u32::from(r.u16()?);
+        let limits = Limits {
+            max_temp_c: unscaled(r.u16()?, 10.0),
+            max_vr_temp_c: unscaled(r.u16()?, 10.0),
+            max_power_w: unscaled(r.u16()?, 10.0),
+            max_current_a: unscaled_opt(r.u16()?, 10.0),
+            min_input_v: unscaled_opt(r.u16()?, 100.0),
+        };
+        let before_mv = r.u16()?;
+        let before_mhz = f32::from_bits(r.u32()?);
+        let config = Config {
+            voltages,
+            frequencies,
+            settle_s,
+            measure_s,
+            limits,
+        };
+        let mut run = Run::new(config, before_mv, before_mhz);
+        run.end = end;
+        for i in 0..nv * nf {
+            let state = CellState::from_u8(r.u8()?)?;
+            let reason = Reason::from_u8(r.u8()?);
+            let measured_s = r.u16()?;
+            let hashrate = r.u32()?;
+            run.cells[i] = Cell {
+                state,
+                reason,
+                measured_s,
+                hashrate_ghs: if hashrate == u32::MAX {
+                    f32::NAN
+                } else {
+                    hashrate as f32 / 100.0
+                },
+                power_w: unscaled(r.u16()?, 100.0),
+                temp_avg_c: unscaled(r.u16()?, 10.0),
+                temp_max_c: unscaled(r.u16()?, 10.0),
+                vr_temp_avg_c: unscaled(r.u16()?, 10.0),
+                vr_temp_max_c: unscaled(r.u16()?, 10.0),
+                vcore_mv: unscaled(r.u16()?, 10.0),
+                nonces: r.u32()?,
+                errors: r.u32()?,
+            };
+        }
+        r.0.is_empty().then_some(run)
+    }
+}
+
+/// Reads little-endian values off the front of a slice.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        if self.0.len() < n {
+            return None;
+        }
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Some(head)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        Some(u16::from_le_bytes(self.take(2)?.try_into().ok()?))
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+}
+
+#[cfg(test)]
+mod tests;

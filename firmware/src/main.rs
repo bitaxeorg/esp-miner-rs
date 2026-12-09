@@ -8,6 +8,7 @@
 extern crate alloc;
 
 mod asic;
+mod autotune;
 #[cfg(not(any(feature = "pins-color", feature = "devkit")))]
 mod bap;
 #[cfg(feature = "ble")]
@@ -100,6 +101,7 @@ async fn main(spawner: Spawner) -> ! {
 
     flash::init(peripherals.FLASH).await;
     settings::load().await;
+    autotune::load().await;
     web::www::init().await;
     let (uptime, hi, lo) = settings::with(|s| (s.total_uptime, s.cum_hashes_hi, s.cum_hashes_lo));
     system::init_totals(uptime, hi, lo);
@@ -134,6 +136,7 @@ async fn main(spawner: Spawner) -> ! {
     };
     spawner.spawn(web::restart_task().unwrap());
     spawner.spawn(stats::stats_task().unwrap());
+    spawner.spawn(autotune::autotune_task().unwrap());
 
     // Power on I2C0 (SDA GPIO47, SCL GPIO48, or GPIO44 and GPIO43 on the boards with the colour
     // display): the core regulator (see `vcore`) and the fan controller, which also reads the

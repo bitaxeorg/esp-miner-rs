@@ -53,6 +53,15 @@ This is a proof of concept:
   the miner answers as `<hostname>.local`.
 - The firmware updates itself from the update page (an app image, `.bin`), into the other OTA
   partition of the AxeOS partition table.
+- An auto-tune (Settings, Auto-tune; an esp-miner-rs extension of the API,
+  `/api/system/autotune`) tries the ASICs over a grid of core voltages and frequencies while they
+  mine: for each core voltage from the lowest, the frequencies from the lowest upward, each point
+  settling a minute and measured ten (hashrate from the chips' counters, board power, J/TH,
+  temperatures, nonces in error). A point with too many errors, beyond a temperature, power or
+  input voltage limit, or with a chip or hash domain failing ends its core voltage; after a chip
+  or hash domain failure the chain starts again at the next core voltage. The saved
+  settings never change during the test and come back at its end; the results, kept across
+  restarts, show as a heat map of efficiency, and a click applies a point.
 - The display shows the AxeOS screens: on the SSD1306 OLED (128 × 32) of the boards with the
   original pins, the connection screen, the Bitaxe and OSMU logos, then the URLs, statistics,
   mining and Wi-Fi screens in a loop (the BOOT button moves on); on the ST7789 colour LCD
@@ -72,6 +81,7 @@ This is a proof of concept:
     of the settings, drives the fan (automatic PID or manual), and on overheat cuts the power,
     then restarts 100 mV and 100 MHz lower once cooled down
   - `asic.rs`: brings the chain up with [bm13xx-rs], feeds it jobs and checks the nonces
+  - `autotune.rs`: the auto-tune test, its points applied as runtime overrides of the settings
   - `pool.rs`: the pool session, Stratum V1, V2 (`pool/sv2.rs`) or DATUM (`pool/datum.rs`), with
     the primary and fallback pools of the settings
   - `clock.rs`: the time from an SNTP server, for the Stratum V2 certificate
@@ -87,7 +97,7 @@ This is a proof of concept:
     fonts and images (`display/fonts.rs`, `display/images.rs`)
 - `miner-core/`: the hardware independent logic (block header, share check, job book, hashrate
   meter, core voltage, fan PID, coinbase, pool entries, the Stratum V2 client (`sv2`) and SNTP,
-  the DATUM jobs and templates (`datum`), statistics, scoreboard, JSON, access rules, units, screen carousel and text drawing), tested on
+  the DATUM jobs and templates (`datum`), the auto-tune grid and its measurement (`autotune`), statistics, scoreboard, JSON, access rules, units, screen carousel and text drawing), tested on
   the host
 - `tools/display-assets/`: converts the LVGL fonts and images of ESP-Miner's `main/` (and LVGL's
   `lv_font_unscii_16.c`) into the display assets of the firmware

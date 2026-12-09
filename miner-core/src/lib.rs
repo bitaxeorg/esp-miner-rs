@@ -8,6 +8,7 @@
 extern crate alloc;
 
 pub mod address;
+pub mod autotune;
 pub mod bap;
 pub mod ble_setup;
 pub mod carousel;
