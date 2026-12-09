@@ -18,7 +18,6 @@ the `ESP-Miner compatibility` line of `CHANGELOG.md`). Checked on 2026-12-09 up 
   (Stratum V1 without TLS to a host outside the network, #2132), `display` from the board on
   i80 displays.
 - **NVS**: `boardmodel`, a board model given by hand (#2069).
-- **Self-test**: the GammaTurbo 801's power margin 10 W (#2095).
 - **Chips** (for `re/FINDINGS.md` and bm13xx-rs as much as here): BM1373 small cores 6904
   (#2140), its hash counting number computed (#2113), BM1397/BM1373 core ids decoded whole
   (#2139), bulk register reads kept while responses resynchronize (#2021), job rolling and
@@ -78,8 +77,10 @@ labels and formats, not its exact look.
   (BIP 23 proposal of a job's block, `datum_mainnet`), not yet with real shares on OCEAN. Needs
   PSRAM: not on the `devkit`.
 - **Update**: the release check and the integrity check look up `bitaxeorg/esp-miner-rs` on
-  GitHub, asset `esp-miner-rs-bitaxe-<board>.bin`, tag `<version>` or `v<version>` (no release
-  published yet). The custom web interface (`useCustomWWW`, `OTAWWW`) serves a SPIFFS image of
+  GitHub, asset `esp-miner-rs-bitaxe-<board>.bin`, tag `<version>` or `v<version>`; the Update
+  button beside a newer release (an esp-miner-rs extension, `POST /api/system/OTA/github`) has the
+  device download it itself, checked in bitaxe-emu only so far (the boards got 0.4.0, the first
+  release with it, by upload). The custom web interface (`useCustomWWW`, `OTAWWW`) serves a SPIFFS image of
   ESP-Miner's layout (64-byte names); checked with AxeOS 2.14.2's `www.bin`, which runs on the
   API.
 - **Swarm**: AxeOS's list and grid views, refresh interval (5–30 s) and edit modal's settings;
@@ -116,7 +117,8 @@ labels and formats, not its exact look.
   work.
 - **Self-test**: ported, with its screen and long-press reset; in bitaxe-emu it runs to its
   verdict and fails the total hashrate (the emulated chips find no nonce at real rates, as with
-  ESP-Miner), so the passing path has not run yet. Not run on hardware.
+  ESP-Miner), so the passing path has not run yet. Not run on hardware, nor from its PSRAM box
+  (since 0.4.0).
 
 ### Accessories
 
@@ -126,9 +128,6 @@ labels and formats, not its exact look.
   but the `devkit`. Checked on the devkit (`--features=devkit,ble`) on 2026-11-23 against a BlueZ
   client: discovery, reads, writes and refusals, every command and status, `APPLY` and `RESTART`,
   the values kept after the restart. Not yet with a phone app, nor on a Bitaxe.
-- **Station on hardware**: the devkit could not join the network of the maintainer's `.envrc`
-  (absent from its 2.4 GHz scan, with or without BLE), so the station, the web interface and the
-  pool session have run only in bitaxe-emu.
 
 ### Board description
 
@@ -147,13 +146,30 @@ labels and formats, not its exact look.
 
 ### Network
 
-- **mDNS**: the name check before answering (a one-shot query, then `-xxxx` from the MAC on a
-  conflict, as AxeOS) and the `_http._tcp` service (subtype `_axeos`, TXT records) are not yet
-  seen on a real network: the emulator does not route multicast.
+- **mDNS**: on the LAN (2026-12-09, the four boards on 0.4.0) `<hostname>.local` resolves and
+  `avahi-browse` finds the `_http._tcp` service with its TXT records (IPv4). The `_axeos` subtype
+  is found by none: edge-mdns 0.8 points its PTR at `_axeos.<instance>._http._tcp.local` instead
+  of the instance (fixed in edge-mdns 0.9, see **Dependencies**). The name check before answering
+  (a one-shot query, then `-xxxx` from the MAC on a conflict, as AxeOS) has not met a conflict
+  yet.
 
 ### Before a release
 
 - Check the licences of the converted fonts: DigitalNumbers, AngelWish and portfolio 6×8
   (OpenSans is Apache 2.0, unscii public domain, LVGL MIT), and of the Nippo font of the web pages.
-- Run it on hardware: nothing of the web interface, settings storage, OTA or access point has run
-  on a board yet.
+
+## Dependencies
+
+- **`rsa` 0.10 with embedded-tls's next release**: `rsa` 0.9 (ours in `firmware/Cargo.toml`, and
+  embedded-tls 0.19's through its `rsa` feature) carries the Marvin attack advisory
+  (RUSTSEC-2023-0071, GHSA-c38w-74pg-36hr, the repository's first Dependabot alert, 2026-12-09).
+  Its vulnerable code is not used: the advisory is about RSA private-key operations, and the
+  firmware holds no RSA key, it only verifies signatures. `rsa` 0.10.0 is out (2026-11-08), but
+  embedded-tls 0.19, the last on crates.io, takes 0.9; its `main` (embassy-rs/embedded-tls) moved
+  to 0.10.0 on 2026-11-10 (`055707693`), its crypto since on `embassy-crypto` by git. Once a
+  release carries it, bump embedded-tls and our `rsa` together (the handshake's RSA-PSS check in
+  `pool/tls.rs` then follows 0.10's API); ours alone would leave embedded-tls's 0.9 in the lock.
+- **edge-mdns 0.9**: 0.8 answers a subtype's PTR (`_axeos._sub._http._tcp.local`) with
+  `_axeos.<instance>._http._tcp.local`, a name of its own, where DNS-SD wants the instance, so
+  service browsers ignore it; sysgrok/edge-net #116 (`39dc032`, "emit standard subtype PTR",
+  with an API simplification) fixed it, released in edge-mdns 0.9.0 (2026-11-28).
