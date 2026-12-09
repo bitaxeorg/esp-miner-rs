@@ -17,6 +17,10 @@ and the clients of the API (AxeOS, the swarm, apps) work with both.
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
 
+## 0.3.0 - 2026-12-09
+
+ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
+
 - Restart the chain when a hash domain stops while the others of its chip go on, at most every
   10 minutes.
 - Try the I2C parts again at boot, and report one that never answers as a hardware fault instead
