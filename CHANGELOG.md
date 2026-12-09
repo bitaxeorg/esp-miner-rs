@@ -22,6 +22,9 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   template leaves to the pool's `payoutAddress` and carrying its `graffiti` (the fields of
   mutatrum's ESP-Miner fork), its merkle roots hashed by the chip's SHA accelerator; over TCP,
   as the protocol is made for the local network.
+- bm13xx-rs 0.5 (`bm1372` 0.6.0, `bm13xx-chain` 0.5.1): the NajaDuo's hash counting number from
+  the chips' address interval, each batch sweeping about 5 times more nonces; PLL0 written with its
+  `LOCKED` bit clear.
 
 ## 0.5.0 - 2026-12-09
 
