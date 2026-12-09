@@ -17,6 +17,10 @@ and the clients of the API (AxeOS, the swarm, apps) work with both.
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
 
+## 0.4.0 - 2026-12-09
+
+ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
+
 - Update page: once Check finds a newer release, its Update button has the device download its
   firmware from github.com itself and install it, without the file going through the computer;
   the upload stays.
