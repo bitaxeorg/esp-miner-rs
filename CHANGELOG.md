@@ -22,6 +22,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   the upload stays.
 - `/api/system/info` reports a firmware update as it goes (`isFirmwareUpdate`,
   `firmwareUpdatePercent`, `firmwareUpdateStatus`, as ESP-Miner's `master`).
+- When the handling of a panic panics in turn, the next start still reports the first panic's
+  location and backtrace, instead of the second panic's.
 
 ## 0.3.0 - 2026-12-09
 

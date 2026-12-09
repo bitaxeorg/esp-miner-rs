@@ -4,7 +4,7 @@
 //! The counters live in RTC memory that a restart keeps (not a power cut), and in the settings
 //! once an hour: after a restart the RTC copy is the latest, after a power cut the settings'.
 
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicUsize, Ordering};
 
 use embassy_sync::blocking_mutex::{raw::CriticalSectionRawMutex, Mutex};
 use embassy_time::Instant;
@@ -57,12 +57,16 @@ struct PanicRecord {
     location: [u8; PANIC_TEXT_LEN],
     frames: u32,
     pcs: [u32; PANIC_FRAMES],
+    /// Panics met while this one was handled.
+    nested: u32,
 }
 
 // SAFETY: only integers, valid for any bits; the mark tells a written record from noise.
 unsafe impl esp_hal::Persistable for PanicRecord {}
 
-const PANIC_MARK: u32 = 0x5041_4e43;
+/// Written last over the location and the backtrace; another mark than the one of records without
+/// [`PanicRecord::nested`].
+const PANIC_MARK: u32 = 0x5041_4e44;
 
 #[esp_hal::ram(unstable(rtc_fast, persistent))]
 static mut PANIC_RECORD: PanicRecord = PanicRecord {
@@ -73,16 +77,23 @@ static mut PANIC_RECORD: PanicRecord = PanicRecord {
     location: [0; PANIC_TEXT_LEN],
     frames: 0,
     pcs: [0; PANIC_FRAMES],
+    nested: 0,
 };
+
+/// A panic is being handled: another one meanwhile only counts.
+static HANDLING: AtomicBool = AtomicBool::new(false);
 
 /// This start follows a panic.
 static RESTARTED_AFTER_PANIC: AtomicBool = AtomicBool::new(false);
 
 /// A panic, as the next start reports it.
 pub struct Panic {
+    /// Empty when it could not be kept.
     pub message: heapless::String<PANIC_TEXT_LEN>,
     pub location: heapless::String<PANIC_TEXT_LEN>,
     pub pcs: heapless::Vec<u32, PANIC_FRAMES>,
+    /// Panics met while it was handled.
+    pub nested: u32,
 }
 
 /// Writes into a fixed buffer, dropping what does not fit: a panic must not allocate.
@@ -112,34 +123,55 @@ fn truncated(buf: &mut [u8], args: core::fmt::Arguments) -> u32 {
     out.len as u32
 }
 
-/// Logs a panic, keeps its message, location and backtrace for the next start, and restarts
-/// the chip.
+/// Keeps a panic's location, backtrace and message for the next start, logs it, and restarts the
+/// chip. Written in that order, straight into the RTC memory: formatting the message runs the
+/// panic's own arguments, and with the stack used up or the panic's data overwritten it can fault
+/// in turn; that second panic then only counts, and the record keeps what it holds of the first.
 pub fn restart_after_panic(info: &core::panic::PanicInfo) -> ! {
+    let record = core::ptr::addr_of_mut!(PANIC_RECORD);
+    if HANDLING.swap(true, Ordering::Relaxed) {
+        // SAFETY: nothing else runs while a panic is handled; the record is read once at boot
+        unsafe {
+            let nested = core::ptr::addr_of_mut!((*record).nested);
+            nested.write_volatile(nested.read_volatile().saturating_add(1));
+            core::ptr::addr_of_mut!((*record).mark).write_volatile(PANIC_MARK);
+        }
+        esp_hal::system::software_reset()
+    }
     let backtrace = esp_backtrace::Backtrace::capture();
+    // SAFETY: as above
+    unsafe {
+        core::ptr::addr_of_mut!((*record).mark).write_volatile(0);
+        compiler_fence(Ordering::SeqCst);
+        (*record).message_len = 0;
+        (*record).nested = 0;
+        (*record).location_len = 0;
+        if let Some(l) = info.location() {
+            (*record).location_len = truncated(
+                &mut (*record).location,
+                format_args!("{}:{}", l.file(), l.line()),
+            );
+        }
+        (*record).frames = 0;
+        for (i, frame) in backtrace.frames().iter().take(PANIC_FRAMES).enumerate() {
+            (*record).pcs[i] = frame.program_counter() as u32;
+            (*record).frames = i as u32 + 1;
+        }
+        compiler_fence(Ordering::SeqCst);
+        core::ptr::addr_of_mut!((*record).mark).write_volatile(PANIC_MARK);
+        compiler_fence(Ordering::SeqCst);
+    }
     defmt::error!("panic: {}", defmt::Display2Format(info));
-    let mut record = PanicRecord {
-        mark: PANIC_MARK,
-        message_len: 0,
-        message: [0; PANIC_TEXT_LEN],
-        location_len: 0,
-        location: [0; PANIC_TEXT_LEN],
-        frames: 0,
-        pcs: [0; PANIC_FRAMES],
-    };
-    record.message_len = truncated(&mut record.message, format_args!("{}", info.message()));
-    if let Some(l) = info.location() {
-        record.location_len = truncated(
-            &mut record.location,
-            format_args!("{}:{}", l.file(), l.line()),
-        );
+    // SAFETY: as above
+    unsafe {
+        let pcs = &(&(*record).pcs)[..(*record).frames as usize];
+        for pc in pcs {
+            defmt::error!("{=u32:#010x}", *pc);
+        }
+        let len = truncated(&mut (*record).message, format_args!("{}", info.message()));
+        compiler_fence(Ordering::SeqCst);
+        core::ptr::addr_of_mut!((*record).message_len).write_volatile(len);
     }
-    for (slot, frame) in record.pcs.iter_mut().zip(backtrace.frames()) {
-        *slot = frame.program_counter() as u32;
-        defmt::error!("{=u32:#010x}", *slot);
-        record.frames += 1;
-    }
-    // SAFETY: written here and read once at boot, never concurrently (nothing runs after this)
-    unsafe { core::ptr::addr_of_mut!(PANIC_RECORD).write_volatile(record) };
     esp_hal::system::software_reset()
 }
 
@@ -168,6 +200,7 @@ pub fn take_panic() -> Option<Panic> {
             .iter()
             .copied()
             .collect(),
+        nested: record.nested,
     })
 }
 

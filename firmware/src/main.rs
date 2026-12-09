@@ -108,12 +108,28 @@ async fn main(spawner: Spawner) -> ! {
     let (uptime, hi, lo) = settings::with(|s| (s.total_uptime, s.cum_hashes_hi, s.cum_hashes_lo));
     system::init_totals(uptime, hi, lo);
     if let Some(panic) = system::take_panic() {
-        crate::wlog!(
-            Error,
-            "system",
-            "restarted after a panic: {}",
-            panic.message
-        );
+        if panic.message.is_empty() {
+            crate::wlog!(
+                Error,
+                "system",
+                "restarted after a panic, whose message could not be kept"
+            );
+        } else {
+            crate::wlog!(
+                Error,
+                "system",
+                "restarted after a panic: {}",
+                panic.message
+            );
+        }
+        if panic.nested > 0 {
+            crate::wlog!(
+                Error,
+                "system",
+                "{} more panic(s) while it was handled",
+                panic.nested
+            );
+        }
         let mut pcs = heapless::String::<120>::new();
         for pc in &panic.pcs {
             let _ = core::fmt::Write::write_fmt(&mut pcs, format_args!(" {pc:08x}"));
