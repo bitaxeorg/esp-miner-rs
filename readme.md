@@ -164,6 +164,12 @@ CI builds every board number and keeps its firmware as the artifact `esp-miner-r
 the ELF, for probe-rs or espflash, and the app image `.bin`, for the update page. These builds have
 no WiFi credentials: they start the setup access point.
 
+## Changelog
+
+`CHANGELOG.md` lists the changes of each version and the ESP-Miner commit it is compatible with
+(API, settings, updates, accessory port, BLE setup). A change adds its line under `Unreleased` in
+its own commit; a release's notes on GitHub are its section.
+
 ## License
 
 Licensed under the GNU General Public License, version 3 or (at your option) any later version

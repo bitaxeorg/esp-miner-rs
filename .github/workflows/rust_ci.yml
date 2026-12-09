@@ -144,7 +144,8 @@ jobs:
 
   # A pushed tag vX.Y.Z, X.Y.Z being the version in firmware/Cargo.toml, makes a draft release with
   # the app image of every board, named as the update page of the web interface looks for it;
-  # GitHub's digest of each image is what its firmware check compares. Published by hand.
+  # GitHub's digest of each image is what its firmware check compares. Its notes are the section
+  # `## X.Y.Z - <date>` of CHANGELOG.md. Published by hand.
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
@@ -155,6 +156,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          # the tags, for the previous release
+          fetch-depth: 0
       - name: Check the tag against the firmware version
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' firmware/Cargo.toml | head -n 1)
@@ -162,6 +166,24 @@ jobs:
             echo "the tag $GITHUB_REF_NAME is not v$version, the version in firmware/Cargo.toml"
             exit 1
           fi
+      - name: Take the release notes from the changelog
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          awk -v head="## $version - " '
+            index($0, head) == 1 { keep = 1; next }
+            keep && /^## / { exit }
+            keep { print }
+          ' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "CHANGELOG.md has no section \"## $version - <date>\" or it is empty"
+            exit 1
+          fi
+          previous=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          if [ -n "$previous" ]; then
+            printf '\n**Full Changelog**: %s/%s/compare/%s...%s\n' \
+              "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$previous" "$GITHUB_REF_NAME" >> notes.md
+          fi
+          cat notes.md
       - name: Download the images
         uses: actions/download-artifact@v8
         with:
@@ -170,5 +192,5 @@ jobs:
       - name: Create the draft release
         run: >-
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag
-          --title "esp-miner-rs ${GITHUB_REF_NAME#v}" --generate-notes
+          --title "esp-miner-rs ${GITHUB_REF_NAME#v}" --notes-file notes.md
           artifacts/*/esp-miner-rs-bitaxe-*.bin

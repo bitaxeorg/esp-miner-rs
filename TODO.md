@@ -1,5 +1,36 @@
 # TODO
 
+## ESP-Miner: what changed on its `master` since the compatibility commit
+
+esp-miner-rs follows ESP-Miner `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4;
+the `ESP-Miner compatibility` line of `CHANGELOG.md`). Checked on 2026-12-09 up to `9202991`
+(2026-12-08, 46 commits, none released yet: the next release is v2.16.0):
+
+- **Pool order** (#2062): the slots are the priority, slot 0 the primary and slot 1 the fallback;
+  `prim_idx`/`sec_idx` are migrated at boot (the pools reordered) and erased, and the API has no
+  `primaryPoolIndex`/`secondaryPoolIndex` any more (AxeOS moves pool cards up and down). A board
+  coming from it reads no index here, so 0 and 1: the same order. esp-miner-rs still writes and
+  serves the indexes, which ESP-Miner then migrates.
+- **Firmware updates unlocked by BOOT** (#2055, #2154): `POST /api/system/OTA` and `OTAWWW`
+  answer 403 unless BOOT was pressed in the last 120 s, when NVS `otabtnreq` (default on) is set;
+  `/api/system/info` gives `otaButtonRequired` and `otaUnlockRemaining`.
+- **`/api/system/info`**: `asicDifficulty`, `isFirmwareUpdate`, `firmwareUpdatePercent`,
+  `firmwareUpdateStatus` (#1861, the update shown from RAM first), each pool's `stratumInsecure`
+  (Stratum V1 without TLS to a host outside the network, #2132), `display` from the board on
+  i80 displays.
+- **NVS**: `boardmodel`, a board model given by hand (#2069).
+- **Self-test**: the GammaTurbo 801's power margin 10 W (#2095).
+- **Chips** (for `re/FINDINGS.md` and bm13xx-rs as much as here): BM1373 small cores 6904
+  (#2140), its hash counting number computed (#2113), BM1397/BM1373 core ids decoded whole
+  (#2139), bulk register reads kept while responses resynchronize (#2021), job rolling and
+  timeouts (#2093), the chips' difficulty simplified (#2036).
+- **Stratum**: large SV2 coinbases (#2107), coinbases with very many payouts streamed (#2088),
+  BIP 320 rolled version masking (#2041), minimally encoded BIP 34 heights (#2159), SV2
+  certificate dates against an NTP clock (#2061, esp-miner-rs already did).
+- **Other**: mining stopped when the ASIC temperature sensor stops answering (#2058, as
+  esp-miner-rs since `bb524c8`), SNTP before Wi-Fi for DHCP option 42 (#2134), the swarm
+  leaving out devices that do not hash (#1737), a warning for Stratum V1 without TLS (#2132).
+
 ## Display: what still differs from AxeOS
 
 The screens follow AxeOS (ESP-Miner) except for the following.

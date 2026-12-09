@@ -1,0 +1,66 @@
+# Changelog
+
+All notable changes to esp-miner-rs are in this file. A change adds its line under `Unreleased`
+in the commit that makes it; a release names that section after its version, and the release on
+GitHub takes the section as its notes.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/), and this project
+adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+Each version names the ESP-Miner commit it is compatible with: the AxeOS API and its web interface
+(`www.bin`), the settings in the NVS, the partition table and the firmware updates, the accessory
+port (BAP) and the BLE setup service. A board moves between the two firmwares with its settings,
+and the clients of the API (AxeOS, the swarm, apps) work with both.
+
+<!-- next-header -->
+## Unreleased - ReleaseDate
+
+ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
+
+- Restart the chain when a hash domain stops while the others of its chip go on, at most every
+  10 minutes.
+- Try the I2C parts again at boot, and report one that never answers as a hardware fault instead
+  of panicking.
+- Auto-tune (Settings): the efficiency of the chips over a grid of core voltages and frequencies,
+  shown as a heat map, the results kept across restarts and a point applied with a click.
+- The setup access point serves one plain page with the network settings, without scripts; the
+  API and `/recovery` stay there.
+- Licensed under GPL-3.0-or-later instead of MIT OR Apache-2.0.
+
+## 0.2.0 - 2026-12-07
+
+ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
+
+- The heap takes 256 KiB of PSRAM after the internal RAM: a board whose setup Bluetooth runs can
+  still be set up and save its settings.
+- The pool form shows only the fields of the chosen protocol.
+- `stratum-v1` 0.6 with a 16 KiB line buffer in PSRAM: pools whose coinbase pays many addresses
+  (Hydrapool) work.
+
+## 0.1.1 - 2026-11-30
+
+ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
+
+- A firmware update takes the flash for each sector instead of the whole upload, so the web
+  interface keeps answering during it; one update at a time.
+
+## 0.1.0 - 2026-11-30
+
+ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
+
+First release.
+
+- Boards: Max 102; Ultra 201, 202, 204, 205, 207; Hex 302, 303; Supra 400 to 403; Gamma 600 to
+  603; GammaDuo 650; SupraHex 701, 702; GammaTurbo 801; NajaDuo 1201; GammaHex 1300; and a bare
+  ESP32-S3 module (`devkit`).
+- The chips driven with bm13xx-rs, the hashrate from their hash counters, the frequency ramped
+  live, version rolling, BM1397 midstates.
+- Pools: Stratum V1, over TLS too, Stratum V2 (standard and extended channels), and DATUM with a
+  Bitcoin node of the network; a fallback pool.
+- AxeOS's API and a web interface of the same pages, the settings shared with ESP-Miner in the NVS,
+  firmware and `www.bin` updates, a custom web interface, `/recovery`, the setup access point.
+- The OLED and LCD screens of AxeOS, the self-test, the accessory port (BAP), the BLE setup,
+  statistics and the scoreboard.
+- After a panic the board restarts and logs its message, location and backtrace.
+- A firmware update shorter than announced or whose SHA-256 does not match is refused.
+- The Update page checks for releases and verifies the running firmware against its release.
