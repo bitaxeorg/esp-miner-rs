@@ -23,7 +23,7 @@ the `ESP-Miner compatibility` line of `CHANGELOG.md`). Checked on 2026-12-09 up 
   (#2139), bulk register reads kept while responses resynchronize (#2021), job rolling and
   timeouts (#2093), the chips' difficulty simplified (#2036).
 - **Stratum**: large SV2 coinbases (#2107), coinbases with very many payouts streamed (#2088),
-  BIP 320 rolled version masking (#2041), minimally encoded BIP 34 heights (#2159), SV2
+  BIP 320 rolled version masking (#2041), SV2
   certificate dates against an NTP clock (#2061, esp-miner-rs already did).
 - **Other**: mining stopped when the ASIC temperature sensor stops answering (#2058, as
   esp-miner-rs since `bb524c8`), SNTP before Wi-Fi for DHCP option 42 (#2134), the swarm

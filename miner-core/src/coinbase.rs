@@ -11,6 +11,10 @@ pub const SCRIPTSIG_LEN: usize = 99;
 /// the previous output hash (32) and index (4).
 const SCRIPTSIG_LEN_OFFSET: usize = 41;
 
+/// The script opcodes pushing the numbers 1 and 16.
+const OP_1: u8 = 0x51;
+const OP_16: u8 = 0x60;
+
 /// Outputs listed at most: the miner's and the largest; the others are only counted.
 pub const MAX_OUTPUTS: usize = 6;
 
@@ -165,16 +169,23 @@ pub fn coinbase_info(
     user: Option<&str>,
 ) -> Option<CoinbaseInfo> {
     let scriptsig_len = usize::from(*coinb1.get(SCRIPTSIG_LEN_OFFSET)?);
-    let height_len = usize::from(*coinb1.get(SCRIPTSIG_LEN_OFFSET + 1)?);
-    if !(1..=4).contains(&height_len) {
-        return None;
-    }
+    let opcode = *coinb1.get(SCRIPTSIG_LEN_OFFSET + 1)?;
     let height_start = SCRIPTSIG_LEN_OFFSET + 2;
-    let height_bytes = coinb1.get(height_start..height_start + height_len)?;
-    let block_height = height_bytes
-        .iter()
-        .rev()
-        .fold(0u32, |height, &b| height << 8 | u32::from(b));
+    // the height pushed as BIP 34 wants it, minimally: heights 1 to 16 as `OP_1` to `OP_16`,
+    // larger ones as 1 to 4 bytes, little endian; `height_len` counts the bytes after the opcode
+    let (block_height, height_len) = match opcode {
+        OP_1..=OP_16 => (u32::from(opcode - OP_1 + 1), 0),
+        1..=4 => {
+            let len = usize::from(opcode);
+            let bytes = coinb1.get(height_start..height_start + len)?;
+            let height = bytes
+                .iter()
+                .rev()
+                .fold(0u32, |height, &b| height << 8 | u32::from(b));
+            (height, len)
+        }
+        _ => return None,
+    };
 
     let tag_start = height_start + height_len;
     let mut tag_len = scriptsig_len as isize - 1 - height_len as isize;
@@ -265,6 +276,24 @@ mod tests {
         let info = coinbase_info(&coinb1, &[], 4, 8, None).unwrap();
         assert_eq!(info.block_height, 42);
         assert_eq!(info.scriptsig, "x.y");
+    }
+
+    #[test]
+    fn heights_up_to_16_are_opcodes() {
+        let coinb1 = coinb1_with(1 + 2, &[0x51, b'a', b'b']);
+        let info = coinbase_info(&coinb1, &[], 4, 8, None).unwrap();
+        assert_eq!(info.block_height, 1);
+        assert_eq!(info.scriptsig, "ab");
+        let coinb1 = coinb1_with(1 + 2 + 12 + 2, &[0x60, b'a', b'b']);
+        let coinb2 = [b'c', b'd', 0xff, 0xff, 0xff, 0xff];
+        let info = coinbase_info(&coinb1, &coinb2, 4, 8, None).unwrap();
+        assert_eq!(info.block_height, 16);
+        assert_eq!(info.scriptsig, "abcd");
+        // OP_0, a push of more than 4 bytes, OP_RESERVED (0x50) and OP_NOP (0x61) are no height
+        for opcode in [0x00, 0x05, 0x50, 0x61] {
+            let coinb1 = coinb1_with(1 + 6, &[opcode, 1, 2, 3, 4, 5, 6]);
+            assert_eq!(coinbase_info(&coinb1, &[], 4, 8, None), None);
+        }
     }
 
     #[test]

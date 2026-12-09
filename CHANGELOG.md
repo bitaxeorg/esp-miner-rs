@@ -21,6 +21,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   as ESP-Miner's `master`.
 - mDNS: the `_axeos` service subtype points at the board's web interface, so that a browser of
   `_axeos._sub._http._tcp` finds it (`edge-mdns` 0.9).
+- The block height of the coinbase is read for heights 1 to 16 too, which BIP 34 writes `OP_1` to
+  `OP_16` (the first blocks of a new regtest chain), as ESP-Miner's `master`.
 
 ## 0.4.0 - 2026-12-09
 
