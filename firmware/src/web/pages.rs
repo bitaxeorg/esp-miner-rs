@@ -46,7 +46,6 @@ enum Page {
     Theme,
     Settings,
     Update,
-    Ap,
 }
 
 /// Icons: 24 × 24 strokes.
@@ -129,7 +128,6 @@ fn layout(page: Page, title: &str, content: impl FnOnce(&mut String)) -> Reply {
             s.theme_color.clone(),
         )
     });
-    let ap = page == Page::Ap;
     let mut out = String::with_capacity(8192);
     let _ = write!(
         out,
@@ -138,85 +136,76 @@ fn layout(page: Page, title: &str, content: impl FnOnce(&mut String)) -> Reply {
          <title>{}</title><link rel='stylesheet' href='/style.css?v={ASSETS}'>\
          <style>:root{{--color-primary:{}}}</style>\
          <script src='/htmx.min.js?v={ASSETS}' defer></script><script src='/app.js?v={ASSETS}' defer></script>\
-         </head><body{}><script>{SENSITIVE_SCRIPT}</script>\
+         </head><body><script>{SENSITIVE_SCRIPT}</script>\
          <div class='layout-topbar'><a href='/' class='logo' aria-label='AxeOS'></a>",
         theme_class(&scheme),
         Esc(title),
         Esc(&color),
-        if ap { " class='ap-mode'" } else { "" }
     );
-    if !ap {
-        out.push_str(
-            "<button class='icon-button primary' onclick='toggleMenu()' aria-label='Menu'>",
-        );
-        svg(&mut out, icon::BARS);
-        out.push_str("</button>");
-    }
+    out.push_str("<button class='icon-button primary' onclick='toggleMenu()' aria-label='Menu'>");
+    svg(&mut out, icon::BARS);
+    out.push_str("</button>");
     let _ = write!(
         out,
         "<span class='hostname' title='Hostname'>{}</span>",
         Esc(&hostname)
     );
-    if !ap {
+    let _ = write!(
+        out,
+        "<button class='icon-button sensitive-toggle' onclick='toggleSensitiveData()' \
+         title='Show or hide sensitive data' aria-label='Sensitive data'>\
+         <svg class='icon eye-open' viewBox='0 0 24 24'>{}</svg>\
+         <svg class='icon eye-closed' viewBox='0 0 24 24'>{}</svg></button>",
+        icon::EYE,
+        icon::EYE_OFF
+    );
+    if page == Page::Home {
+        out.push_str(
+            "<div class='dashboard-edit'><span class='edit-only'>\
+             <button class='icon-button' onclick='dashboardWidgets()' title='Widgets'>",
+        );
+        svg(&mut out, icon::LIST_CHECK);
+        out.push_str(
+            "</button><button class='icon-button' onclick='dashboardWide()' title='Wide View'>",
+        );
+        svg(&mut out, icon::MAXIMIZE);
+        out.push_str(
+            "</button><button class='icon-button' onclick='dashboardReset()' title='Reset Layout'>",
+        );
+        svg(&mut out, icon::REPLAY);
         let _ = write!(
             out,
-            "<button class='icon-button sensitive-toggle' onclick='toggleSensitiveData()' \
-             title='Show or hide sensitive data' aria-label='Sensitive data'>\
-             <svg class='icon eye-open' viewBox='0 0 24 24'>{}</svg>\
-             <svg class='icon eye-closed' viewBox='0 0 24 24'>{}</svg></button>",
-            icon::EYE,
-            icon::EYE_OFF
+            "</button></span><button class='icon-button' onclick='dashboardEdit()' id='dashboard-edit' title='Edit Layout'>\
+             <svg class='icon view-only' viewBox='0 0 24 24'>{}</svg>\
+             <svg class='icon edit-only' viewBox='0 0 24 24'>{}</svg></button></div>",
+            icon::GRID,
+            icon::SAVE
         );
-        if page == Page::Home {
-            out.push_str(
-                "<div class='dashboard-edit'><span class='edit-only'>\
-                 <button class='icon-button' onclick='dashboardWidgets()' title='Widgets'>",
-            );
-            svg(&mut out, icon::LIST_CHECK);
-            out.push_str(
-                "</button><button class='icon-button' onclick='dashboardWide()' title='Wide View'>",
-            );
-            svg(&mut out, icon::MAXIMIZE);
-            out.push_str(
-                "</button><button class='icon-button' onclick='dashboardReset()' title='Reset Layout'>",
-            );
-            svg(&mut out, icon::REPLAY);
-            let _ = write!(
-                out,
-                "</button></span><button class='icon-button' onclick='dashboardEdit()' id='dashboard-edit' title='Edit Layout'>\
-                 <svg class='icon view-only' viewBox='0 0 24 24'>{}</svg>\
-                 <svg class='icon edit-only' viewBox='0 0 24 24'>{}</svg></button></div>",
-                icon::GRID,
-                icon::SAVE
-            );
-        }
-        out.push_str(
-            "<div class='topbar-right' hx-get='/fragment/top' hx-trigger='every 5s' hx-swap='innerHTML'>",
-        );
-        top_icons(&mut out);
-        out.push_str("</div>");
     }
+    out.push_str(
+        "<div class='topbar-right' hx-get='/fragment/top' hx-trigger='every 5s' hx-swap='innerHTML'>",
+    );
+    top_icons(&mut out);
     out.push_str("</div>");
-    if !ap {
-        out.push_str("<nav class='layout-sidebar'>");
-        for item in MENU {
-            match item {
-                Some((label, href, paths, p)) => {
-                    let _ = write!(
-                        out,
-                        "<a href='{href}'{}>",
-                        if p == page { " class='active'" } else { "" }
-                    );
-                    svg(&mut out, paths);
-                    let _ = write!(out, "{label}</a>");
-                }
-                None => out.push_str("<hr>"),
+    out.push_str("</div>");
+    out.push_str("<nav class='layout-sidebar'>");
+    for item in MENU {
+        match item {
+            Some((label, href, paths, p)) => {
+                let _ = write!(
+                    out,
+                    "<a href='{href}'{}>",
+                    if p == page { " class='active'" } else { "" }
+                );
+                svg(&mut out, paths);
+                let _ = write!(out, "{label}</a>");
             }
+            None => out.push_str("<hr>"),
         }
-        out.push_str("<a href='https://bitcoin.org/bitcoin.pdf' target='_blank'>");
-        svg(&mut out, icon::BITCOIN);
-        out.push_str("Whitepaper</a></nav>");
     }
+    out.push_str("<a href='https://bitcoin.org/bitcoin.pdf' target='_blank'>");
+    svg(&mut out, icon::BITCOIN);
+    out.push_str("Whitepaper</a></nav>");
     out.push_str("<main class='layout-main'>");
     content(&mut out);
     out.push_str("</main><div id='toasts'></div></body></html>");
@@ -1121,10 +1110,10 @@ fn selected(on: bool) -> &'static str {
     }
 }
 
-fn network_form(out: &mut String, set: &Settings, action: &str) {
+fn network_form(out: &mut String, set: &Settings) {
     let _ = write!(
         out,
-        "<div class='card'><h2>Network Configuration</h2><form hx-post='{action}' hx-swap='none'>\
+        "<div class='card'><h2>Network Configuration</h2><form hx-post='/network' hx-swap='none'>\
          <div class='field'><label title='Name of the device on your local network'>Hostname</label>\
          <input class='input-text' name='hostname' required maxlength='32' value='{}'></div>\
          <div class='field'><label>Wi-Fi SSID</label><div class='field-row'>\
@@ -1152,14 +1141,7 @@ fn network_form(out: &mut String, set: &Settings, action: &str) {
 pub async fn network() -> Reply {
     let set = settings::get();
     layout(Page::Network, "AxeOS Network", |out| {
-        network_form(out, &set, "/network")
-    })
-}
-
-pub async fn ap() -> Reply {
-    let set = settings::get();
-    layout(Page::Ap, "AxeOS Network", |out| {
-        network_form(out, &set, "/ap")
+        network_form(out, &set)
     })
 }
 
@@ -2041,9 +2023,4 @@ pub async fn boot(Form(f): Form<BootForm>) -> Reply {
             .with_status(StatusCode::BAD_REQUEST)
             .toast("error", e),
     }
-}
-
-/// Unknown pages go to the dashboard, as a captive portal does.
-pub async fn not_found() -> Reply {
-    Reply::redirect("/")
 }

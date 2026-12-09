@@ -152,7 +152,6 @@ body.menu-hidden .layout-main { margin-left: 2rem; }
   min-width: 0;
 }
 
-body.ap-mode .layout-main { margin-left: 2rem; }
 
 @media (max-width: 991px) {
   .layout-sidebar { display: none; }

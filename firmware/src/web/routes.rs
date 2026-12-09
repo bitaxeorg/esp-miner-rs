@@ -21,7 +21,7 @@ use picoserve::{
 };
 use serde::de::DeserializeOwned;
 
-use super::{api, assets, pages, ws};
+use super::{api, assets, pages, setup, ws};
 
 /// The future answering a request.
 type Answer<'a, E> = Pin<Box<dyn Future<Output = Result<ResponseSent, E>> + 'a>>;
@@ -41,6 +41,22 @@ impl PathRouterService for Routes {
     }
 }
 
+/// The routes of the setup access point.
+pub struct SetupRoutes;
+
+impl PathRouterService for SetupRoutes {
+    async fn call_path_router_service<R: Read, W: ResponseWriter<Error = R::Error>>(
+        &self,
+        _state: &(),
+        _current_path_parameters: (),
+        path: Path<'_>,
+        request: Request<'_, R>,
+        response_writer: W,
+    ) -> Result<ResponseSent, W::Error> {
+        setup_route(path.encoded(), request, response_writer).await
+    }
+}
+
 /// The index in `path` between `prefix` and `suffix`.
 fn index(path: &str, prefix: &str, suffix: &str) -> Option<usize> {
     path.strip_prefix(prefix)?
@@ -55,12 +71,13 @@ fn route<'a, R: Read + 'a, W: ResponseWriter<Error = R::Error> + 'a>(
     w: W,
 ) -> Answer<'a, W::Error> {
     let r = request;
+    if path.starts_with("/api/") {
+        return api_route(path, r, w);
+    }
     let pool_delete = index(path, "/pool/", "/delete");
     let pool_form = index(path, "/fragment/pool/", "");
-    let api_pool = index(path, "/api/system/pools/", "");
     // the custom web interface in place of the pages; the API and the recovery page stay
-    let page = !path.starts_with("/api/") && path != "/recovery";
-    if r.parts.method() == "GET" && page && super::www::active() {
+    if r.parts.method() == "GET" && path != "/recovery" && super::www::active() {
         return Box::pin(reply(r, w, move || {
             core::future::ready(super::www::serve(path))
         }));
@@ -85,15 +102,41 @@ fn route<'a, R: Read + 'a, W: ResponseWriter<Error = R::Error> + 'a>(
         ("GET", "/autotune") => Box::pin(reply(r, w, pages::autotune)),
         ("GET", "/update") => Box::pin(reply(r, w, pages::update)),
         ("POST", "/update/boot") => Box::pin(form(r, w, pages::boot)),
-        ("GET", "/ap") => Box::pin(reply(r, w, pages::ap)),
-        ("POST", "/ap") => Box::pin(form(r, w, pages::save_network)),
         ("GET", "/fragment/top") => Box::pin(reply(r, w, pages::top_live)),
         ("GET", "/fragment/home") => Box::pin(reply(r, w, pages::home_live)),
         ("GET", "/fragment/scoreboard") => Box::pin(reply(r, w, pages::scoreboard_live)),
         ("GET", "/fragment/logs") => Box::pin(query(r, w, pages::logs_live)),
         ("GET", "/fragment/system") => Box::pin(reply(r, w, pages::system_live)),
         ("GET", "/fragment/wifi-scan") => Box::pin(reply(r, w, pages::wifi_scan)),
-        // JSON API
+        // static files
+        ("GET", "/htmx.min.js") => Box::pin(reply(r, w, assets::htmx)),
+        ("GET", "/style.css") => Box::pin(reply(r, w, assets::style)),
+        ("GET", "/app.js") => Box::pin(reply(r, w, assets::app)),
+        ("GET", "/logo.svg") => Box::pin(reply(r, w, assets::logo)),
+        ("GET", "/fonts/Nippo-Regular.woff2") => Box::pin(reply(r, w, assets::font)),
+        ("GET", "/recovery") => Box::pin(reply(r, w, assets::recovery)),
+        // the pools by index
+        ("GET", _) if pool_form.is_some() => {
+            let i = pool_form.unwrap_or_default();
+            Box::pin(reply(r, w, move || pages::pool_form(i)))
+        }
+        ("POST", _) if pool_delete.is_some() => {
+            let i = pool_delete.unwrap_or_default();
+            Box::pin(reply(r, w, move || pages::delete_pool(i)))
+        }
+        _ => Box::pin(not_found(r, w)),
+    }
+}
+
+/// The JSON API, the same on the station and on the setup access point.
+fn api_route<'a, R: Read + 'a, W: ResponseWriter<Error = R::Error> + 'a>(
+    path: &'a str,
+    request: Request<'a, R>,
+    w: W,
+) -> Answer<'a, W::Error> {
+    let r = request;
+    let api_pool = index(path, "/api/system/pools/", "");
+    match (r.parts.method(), path) {
         ("GET", "/api/system/info") => Box::pin(reply(r, w, api::info)),
         ("GET", "/api/system/asic") => Box::pin(reply(r, w, api::asic)),
         ("GET", "/api/system/statistics") => Box::pin(service(r, w, api::Statistics, ())),
@@ -119,35 +162,6 @@ fn route<'a, R: Read + 'a, W: ResponseWriter<Error = R::Error> + 'a>(
         ("GET", "/api/ws") => Box::pin(websocket(r, w, ws::Logs)),
         ("GET", "/api/ws/live") => Box::pin(websocket(r, w, ws::Live)),
         ("POST", "/api/theme") => Box::pin(service(r, w, api::PostTheme, ())),
-        // static files
-        ("GET", "/htmx.min.js") => Box::pin(reply(r, w, assets::htmx)),
-        ("GET", "/style.css") => Box::pin(reply(r, w, assets::style)),
-        ("GET", "/app.js") => Box::pin(reply(r, w, assets::app)),
-        ("GET", "/logo.svg") => Box::pin(reply(r, w, assets::logo)),
-        ("GET", "/fonts/Nippo-Regular.woff2") => Box::pin(reply(r, w, assets::font)),
-        ("GET", "/recovery") => Box::pin(reply(r, w, assets::recovery)),
-        // what operating systems ask to detect a captive portal
-        (
-            "GET",
-            "/generate_204"
-            | "/gen_204"
-            | "/hotspot-detect.html"
-            | "/library/test/success.html"
-            | "/connecttest.txt"
-            | "/ncsi.txt"
-            | "/redirect"
-            | "/canonical.html"
-            | "/success.txt",
-        ) => Box::pin(reply(r, w, pages::not_found)),
-        // the pools by index
-        ("GET", _) if pool_form.is_some() => {
-            let i = pool_form.unwrap_or_default();
-            Box::pin(reply(r, w, move || pages::pool_form(i)))
-        }
-        ("POST", _) if pool_delete.is_some() => {
-            let i = pool_delete.unwrap_or_default();
-            Box::pin(reply(r, w, move || pages::delete_pool(i)))
-        }
         ("PUT", _) if api_pool.is_some() => {
             let i = api_pool.unwrap_or_default();
             Box::pin(service(r, w, api::PutPool, (i,)))
@@ -156,6 +170,27 @@ fn route<'a, R: Read + 'a, W: ResponseWriter<Error = R::Error> + 'a>(
             let i = api_pool.unwrap_or_default();
             Box::pin(reply(r, w, move || api::delete_pool(i)))
         }
+        _ => Box::pin(not_found(r, w)),
+    }
+}
+
+/// The setup access point: its page, the API and the recovery page; any other page leads to the
+/// setup page, as a captive portal does.
+fn setup_route<'a, R: Read + 'a, W: ResponseWriter<Error = R::Error> + 'a>(
+    path: &'a str,
+    request: Request<'a, R>,
+    w: W,
+) -> Answer<'a, W::Error> {
+    let r = request;
+    if path.starts_with("/api/") {
+        return api_route(path, r, w);
+    }
+    match (r.parts.method(), path) {
+        ("GET", "/") => Box::pin(query(r, w, setup::show)),
+        ("POST", "/") => Box::pin(form(r, w, setup::save)),
+        ("GET", "/recovery") => Box::pin(reply(r, w, assets::recovery)),
+        ("GET", "/favicon.ico") => Box::pin(not_found(r, w)),
+        ("GET", _) => Box::pin(reply(r, w, || core::future::ready(setup::to_setup()))),
         _ => Box::pin(not_found(r, w)),
     }
 }

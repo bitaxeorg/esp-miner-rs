@@ -6,6 +6,7 @@ mod http;
 mod pages;
 mod patch;
 mod routes;
+mod setup;
 mod ws;
 pub mod www;
 
@@ -59,6 +60,18 @@ impl AppBuilder for App {
     }
 }
 
+/// The setup access point's web interface: one page with the network settings, the API and the
+/// recovery page.
+pub struct SetupApp;
+
+impl AppBuilder for SetupApp {
+    type PathRouter = impl picoserve::routing::PathRouter;
+
+    fn build_app(self) -> Router<Self::PathRouter> {
+        Router::from_service(routes::SetupRoutes).layer(api::OriginCheck)
+    }
+}
+
 static CONFIG: picoserve::Config = picoserve::Config::new(picoserve::Timeouts {
     start_read_request: picoserve::time::Duration::from_secs(5),
     persistent_start_read_request: picoserve::time::Duration::from_secs(5),
@@ -82,7 +95,12 @@ fn allowed(socket: &TcpSocket, ap: bool) -> bool {
 }
 
 /// Serves one connection at a time on port 80 of `stack`.
-async fn serve(id: usize, stack: Stack<'static>, app: &'static AppRouter<App>, ap: bool) -> ! {
+async fn serve<A: AppBuilder>(
+    id: usize,
+    stack: Stack<'static>,
+    app: &'static AppRouter<A>,
+    ap: bool,
+) -> ! {
     let mut rx_buffer = [0; TCP_BUFFER];
     let mut tx_buffer = [0; TCP_BUFFER];
     let mut http_buffer = [0; HTTP_BUFFER];
@@ -112,10 +130,10 @@ async fn serve(id: usize, stack: Stack<'static>, app: &'static AppRouter<App>, a
 
 #[embassy_executor::task(pool_size = STATION_TASKS)]
 pub async fn station_task(id: usize, stack: Stack<'static>, app: &'static AppRouter<App>) -> ! {
-    serve(id, stack, app, false).await
+    serve::<App>(id, stack, app, false).await
 }
 
 #[embassy_executor::task(pool_size = AP_TASKS)]
-pub async fn ap_task(id: usize, stack: Stack<'static>, app: &'static AppRouter<App>) -> ! {
-    serve(id, stack, app, true).await
+pub async fn ap_task(id: usize, stack: Stack<'static>, app: &'static AppRouter<SetupApp>) -> ! {
+    serve::<SetupApp>(id, stack, app, true).await
 }

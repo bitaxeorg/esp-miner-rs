@@ -319,8 +319,12 @@ async fn main(spawner: Spawner) -> ! {
     for id in 0..web::STATION_TASKS {
         spawner.spawn(web::station_task(id, stack, app).unwrap());
     }
+    let setup = mk_static!(
+        picoserve::AppRouter<web::SetupApp>,
+        web::SetupApp.build_app()
+    );
     for id in 0..web::AP_TASKS {
-        spawner.spawn(web::ap_task(id, ap_stack, app).unwrap());
+        spawner.spawn(web::ap_task(id, ap_stack, setup).unwrap());
     }
 
     // Status screens on the OLED, on the shared I2C bus

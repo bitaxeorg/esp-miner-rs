@@ -49,8 +49,10 @@ This is a proof of concept:
   firmwares keeps the WiFi, pools and tuning. WiFi credentials given at build time are only
   defaults.
 - Without WiFi, or until it connects, the miner opens the setup access point `Bitaxe_XXXX` (open,
-  192.168.4.1, captive portal); a 2 s press of the BOOT button turns it on or off. Once connected,
-  the miner answers as `<hostname>.local`.
+  192.168.4.1, captive portal); a 2 s press of the BOOT button turns it on or off. There it serves
+  one plain page, without scripts, with the network settings (hostname, SSID with a scan, password,
+  time sync), whose Save restarts the miner onto the network; the API and `/recovery` stay, every
+  other page leads to it. Once connected, the miner answers as `<hostname>.local`.
 - The firmware updates itself from the update page (an app image, `.bin`), into the other OTA
   partition of the AxeOS partition table.
 - An auto-tune (Settings, Auto-tune; an esp-miner-rs extension of the API,
@@ -88,7 +90,8 @@ This is a proof of concept:
   - `settings.rs`, `flash.rs`: the settings in the NVS partition, on the shared flash
   - `net.rs`: the WiFi station and setup access point, DHCP server, captive DNS and mDNS
   - `web.rs`: the web interface on [picoserve]: the JSON API (`web/api.rs`, `web/patch.rs`), the
-    pages (`web/pages.rs`) and the static files (`web/assets.rs`, from `firmware/web/`)
+    pages (`web/pages.rs`), the setup access point's page (`web/setup.rs`) and the static files
+    (`web/assets.rs`, from `firmware/web/`)
   - `ota.rs`: the app partitions, the firmware checksum, updates and the boot partition
   - `stats.rs`, `weblog.rs`: the statistics history, the scoreboard and the text log of the web
     interface
