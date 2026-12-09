@@ -137,8 +137,14 @@ fn pool_members(entry: &str, mut f: impl FnMut(&str, &str)) {
     }
 }
 
-/// Writes a pool entry as the API shows it: with its id, the passwords hidden.
-fn write_pool<W: core::fmt::Write>(json: &mut JsonWriter<W>, id: usize, entry: &str) {
+/// Writes a pool entry as the API shows it: with its id, the passwords hidden, and whether its
+/// session goes in the clear outside the local network (`stratumInsecure`).
+fn write_pool<W: core::fmt::Write>(
+    json: &mut JsonWriter<W>,
+    id: usize,
+    entry: &str,
+    pool: &miner_core::pool_config::PoolConfig,
+) {
     json.begin_object().field_num("id", id);
     pool_members(entry, |name, value| {
         if name == "stratumPassword" || name == "datumNodePassword" {
@@ -147,6 +153,7 @@ fn write_pool<W: core::fmt::Write>(json: &mut JsonWriter<W>, id: usize, entry: &
             json.key(name).raw(value);
         }
     });
+    json.field_num("stratumInsecure", u8::from(pool.is_insecure()));
     json.end_object();
 }
 
@@ -355,8 +362,8 @@ pub async fn info_json() -> String {
         .field_num("useFallbackStratum", u8::from(set.use_fallback_stratum));
     j.key("pools").begin_array();
     for (id, entry) in set.pools.iter().enumerate() {
-        if miner_core::pool_config::PoolConfig::parse(entry).is_some() {
-            write_pool(&mut j, id, entry);
+        if let Some(pool) = miner_core::pool_config::PoolConfig::parse(entry) {
+            write_pool(&mut j, id, entry, &pool);
         }
     }
     j.end_array();

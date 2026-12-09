@@ -23,6 +23,10 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   `_axeos._sub._http._tcp` finds it (`edge-mdns` 0.9).
 - The block height of the coinbase is read for heights 1 to 16 too, which BIP 34 writes `OP_1` to
   `OP_16` (the first blocks of a new regtest chain), as ESP-Miner's `master`.
+- Pool page: a Stratum V1 pool without TLS outside the local network shows a warning, and
+  `/api/system/info` gives each pool's `stratumInsecure`, as ESP-Miner's `master`.
+- The API's check of a page's `Origin` refuses a page served from a public IPv6 address, which it
+  took for a local name (no dots), and accepts `*.localhost` names.
 
 ## 0.4.0 - 2026-12-09
 

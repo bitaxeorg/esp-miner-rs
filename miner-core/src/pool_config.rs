@@ -103,6 +103,16 @@ impl PoolConfig {
         self.protocol.eq_ignore_ascii_case(PROTOCOL_DATUM)
     }
 
+    /// A Stratum V1 session in the clear to a host outside the local network: anyone on the way
+    /// can read and change it, and send the hashrate elsewhere. Stratum V2 and DATUM encrypt
+    /// theirs.
+    pub fn is_insecure(&self) -> bool {
+        !self.is_sv2()
+            && !self.is_datum()
+            && self.tls == 0
+            && !crate::web::is_local_host(self.host())
+    }
+
     /// The protocol as the dashboard names it, with the channel type of Stratum V2.
     pub fn mode(&self) -> &'static str {
         if self.is_datum() {
@@ -283,5 +293,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!((pool.host(), pool.effective_port()), ("h.example", 4444));
+    }
+
+    #[test]
+    fn stratum_v1_in_the_clear_to_another_network_is_insecure() {
+        extern crate std;
+        let pool = |protocol: &str, url: &str, tls: u8| {
+            let json = std::format!(
+                r#"{{"stratumProtocol":"{protocol}","stratumURL":"{url}","stratumPort":3333,"stratumTLS":{tls}}}"#
+            );
+            PoolConfig::parse(&json).unwrap()
+        };
+        assert!(pool("SV1", "public-pool.io", 0).is_insecure());
+        assert!(pool("SV1", "stratum+tcp://public-pool.io:21496", 0).is_insecure());
+        assert!(!pool("SV1", "public-pool.io", 1).is_insecure());
+        assert!(!pool("SV1", "public-pool.io", 2).is_insecure());
+        assert!(!pool("SV2", "pool.example", 0).is_insecure());
+        assert!(!pool("DATUM", "datum-beta1.mine.ocean.xyz", 0).is_insecure());
+        assert!(!pool("SV1", "192.168.1.81", 0).is_insecure());
+        assert!(!pool("SV1", "pool.local", 0).is_insecure());
     }
 }

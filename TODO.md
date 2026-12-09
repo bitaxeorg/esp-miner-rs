@@ -14,20 +14,19 @@ the `ESP-Miner compatibility` line of `CHANGELOG.md`). Checked on 2026-12-09 up 
 - **Firmware updates unlocked by BOOT** (#2055, #2154): `POST /api/system/OTA` and `OTAWWW`
   answer 403 unless BOOT was pressed in the last 120 s, when NVS `otabtnreq` (default on) is set;
   `/api/system/info` gives `otaButtonRequired` and `otaUnlockRemaining`.
-- **`/api/system/info`**: `asicDifficulty`, each pool's `stratumInsecure`
-  (Stratum V1 without TLS to a host outside the network, #2132), `display` from the board on
-  i80 displays.
+- **`/api/system/info`**: `display` from the board on i80 displays (`asicDifficulty`,
+  #2036, esp-miner-rs already served).
 - **NVS**: `boardmodel`, a board model given by hand (#2069).
 - **Chips** (for `re/FINDINGS.md` and bm13xx-rs as much as here): BM1373 small cores 6904
   (#2140), its hash counting number computed (#2113), BM1397/BM1373 core ids decoded whole
   (#2139), bulk register reads kept while responses resynchronize (#2021), job rolling and
   timeouts (#2093), the chips' difficulty simplified (#2036).
-- **Stratum**: large SV2 coinbases (#2107), coinbases with very many payouts streamed (#2088),
-  BIP 320 rolled version masking (#2041), SV2
-  certificate dates against an NTP clock (#2061, esp-miner-rs already did).
+- **Stratum**: large SV2 coinbases (#2107), coinbases with very many payouts streamed (#2088);
+  BIP 320 rolled version masking (#2041) and SV2 certificate dates against an NTP clock (#2061),
+  esp-miner-rs already did.
 - **Other**: mining stopped when the ASIC temperature sensor stops answering (#2058, as
   esp-miner-rs since `bb524c8`), SNTP before Wi-Fi for DHCP option 42 (#2134), the swarm
-  leaving out devices that do not hash (#1737), a warning for Stratum V1 without TLS (#2132).
+  leaving out devices that do not hash (#1737).
 
 ## Display: what still differs from AxeOS
 

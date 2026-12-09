@@ -1155,8 +1155,11 @@ async function putPool(form) {
 }
 async function savePool(event) {
   event.preventDefault();
-  const error = await putPool(event.target);
+  const form = event.target;
+  const error = await putPool(form);
   showToast(error ? "error" : "success", error || "Saved pool settings");
+  // the form again from the saved pool, with its warning if it has one
+  if (!error) htmx.ajax("GET", "/fragment/pool/" + form.dataset.pool, { target: form.parentElement, swap: "innerHTML" });
 }
 // every pool form opened on the page, then the active pool selection
 async function savePools() {

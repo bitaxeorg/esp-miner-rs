@@ -9,18 +9,48 @@ pub fn is_private_ipv4(address: [u8; 4]) -> bool {
 }
 
 /// Host suffixes of local networks.
-const LOCAL_SUFFIXES: [&str; 6] = [
+const LOCAL_SUFFIXES: [&str; 7] = [
     ".local",
     ".lan",
     ".internal",
     ".home",
     ".home.arpa",
     ".localdomain",
+    ".localhost",
 ];
 
+/// Whether `host` (an IPv4 address, an IPv6 address with or without its brackets, or a name) is
+/// on the local network: a private, loopback or link-local IPv4 address, a loopback, link-local
+/// or unique local IPv6 address (an IPv4-mapped one by its IPv4 address), `localhost`, a name
+/// without dots, or a name under a local network suffix.
+pub fn is_local_host(host: &str) -> bool {
+    let host = host.trim();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let host = host.trim_end_matches('.');
+    if let Some(address) = parse_ipv4(host) {
+        return is_private_ipv4(address);
+    }
+    if let Ok(address) = host.parse::<core::net::Ipv6Addr>() {
+        if let Some(mapped) = address.to_ipv4_mapped() {
+            return is_private_ipv4(mapped.octets());
+        }
+        let first = address.segments()[0];
+        // fe80::/10 link-local, fc00::/7 unique local
+        return address.is_loopback() || first & 0xffc0 == 0xfe80 || first & 0xfe00 == 0xfc00;
+    }
+    let ends_with = |s: &str, suffix: &str| {
+        s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || (!host.is_empty() && !host.contains('.'))
+        || LOCAL_SUFFIXES.iter().any(|suffix| ends_with(host, suffix))
+}
+
 /// Whether a request with this `Origin` header comes from a page of a private network: no
-/// origin, an origin whose host is a private IPv4 address, `localhost`, a name without dots, or
-/// a name under a local network suffix.
+/// origin, or an origin whose host is local ([`is_local_host`]).
 pub fn is_allowed_origin(origin: Option<&str>) -> bool {
     let Some(origin) = origin else {
         return true;
@@ -35,16 +65,7 @@ pub fn is_allowed_origin(origin: Option<&str>) -> bool {
         Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
         _ => authority,
     };
-    let host = host.trim_end_matches('.');
-    if let Some(address) = parse_ipv4(host) {
-        return is_private_ipv4(address);
-    }
-    let lower = |s: &str, suffix: &str| {
-        s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-    };
-    host.eq_ignore_ascii_case("localhost")
-        || (!host.is_empty() && !host.contains('.'))
-        || LOCAL_SUFFIXES.iter().any(|suffix| lower(host, suffix))
+    is_local_host(host)
 }
 
 fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
@@ -174,6 +195,46 @@ mod tests {
         assert!(!is_allowed_origin(Some("https://evil.example")));
         assert!(!is_allowed_origin(Some("http://8.8.8.8")));
         assert!(!is_allowed_origin(Some("http://local.example.com")));
+        assert!(is_allowed_origin(Some("http://[fe80::1]")));
+        assert!(is_allowed_origin(Some("http://[fe80::1]:8080")));
+        // an IPv6 address has no dots, as a local name: told apart
+        assert!(!is_allowed_origin(Some("http://[2001:db8::1]")));
+    }
+
+    #[test]
+    fn local_hosts() {
+        for host in [
+            "192.168.1.81",
+            "10.0.0.5",
+            "127.0.0.1",
+            "169.254.3.4",
+            "::1",
+            "[fe80::1]",
+            "fe80::8aa6:efff:fed0:9ac4",
+            "fd12:3456::1",
+            "::ffff:192.168.1.81",
+            "bitaxe",
+            "pool.local",
+            "pool.local.",
+            "Pool.LAN",
+            "node.home.arpa",
+            "pool.localhost",
+            "localhost",
+        ] {
+            assert!(is_local_host(host), "{host}");
+        }
+        for host in [
+            "public-pool.io",
+            "8.8.8.8",
+            "100.64.0.1",
+            "2001:db8::1",
+            "[2606:4700::1111]",
+            "::ffff:8.8.8.8",
+            "local.example.com",
+            "",
+        ] {
+            assert!(!is_local_host(host), "{host}");
+        }
     }
 
     #[test]

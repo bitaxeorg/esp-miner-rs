@@ -1769,12 +1769,20 @@ pub async fn pool_form(i: usize) -> Reply {
                     Esc(&crate::pool::stored_certificate(i))
                 );
         }
+        // the saved pool's, so a change shows once saved
+        let insecure = if p.as_ref().is_some_and(|p| p.is_insecure()) {
+            "<div class='message warn'><strong>Unencrypted Stratum V1:</strong> anyone between your miner \
+             and the pool can redirect your hashrate. Switch to TLS or Stratum V2. If your pool supports \
+             neither, ask them to add it.</div>"
+        } else {
+            ""
+        };
         // only the chosen protocol's fields are shown; the others' are kept and saved with them
         let hide = |shown: bool| if shown { "" } else { " class='hidden'" };
         let (hide_sv1, hide_sv2, hide_datum) = (hide(!sv2 && !datum), hide(sv2), hide(datum));
         let _ = write!(
                 out,
-                "<form data-pool='{i}' onsubmit='savePool(event)'><div class='grid grid-2'>\
+                "<form data-pool='{i}' onsubmit='savePool(event)'>{insecure}<div class='grid grid-2'>\
                  <div class='field'><label>Protocol</label><select name='stratumProtocol' onchange='poolProtocol(this)'>\
                  <option value='SV1'{}>Stratum V1</option><option value='SV2'{}>Stratum V2</option><option value='DATUM'{}>DATUM</option></select></div>\
                  <div class='field'><label>Stratum Host</label><input class='input-text' name='stratumURL' required value='{}'></div>\
