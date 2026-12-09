@@ -237,13 +237,34 @@ fn points_go_row_by_row_and_a_failure_skips_the_rest_of_its_row() {
     assert_eq!(run.cells[2].state, CellState::Skipped);
     // the next core voltage, from its lowest frequency
     assert_eq!(run.next_point(), Some((1, 0)));
-    run.finish(1, 0, done());
-    run.finish(1, 1, done());
-    run.finish(1, 2, done());
-    run.finish(2, 0, failed(Reason::Temperature));
-    assert_eq!(run.cells[7].state, CellState::Skipped);
+    run.finish(1, 0, failed(Reason::Temperature));
+    assert_eq!(run.cells[4].state, CellState::Skipped);
+    assert_eq!(run.cells[5].state, CellState::Skipped);
+    assert_eq!(run.next_point(), Some((2, 0)));
+    run.finish(2, 0, done());
+    run.finish(2, 1, failed(Reason::Power));
     assert_eq!(run.cells[8].state, CellState::Skipped);
     assert_eq!(run.next_point(), None);
+}
+
+#[test]
+fn a_frequency_passed_at_two_core_voltages_is_not_tested_higher() {
+    let mut run = Run::new(small_config(), 1150, 525.0);
+    run.finish(0, 0, done());
+    run.finish(0, 1, done());
+    run.finish(0, 2, failed(Reason::Errors));
+    run.finish(1, 0, done());
+    // 490 MHz passed at 1100 and 1150 mV: not tested at 1200 mV
+    assert_eq!(run.cells[6].state, CellState::Skipped);
+    run.finish(1, 1, failed(Reason::Errors));
+    run.finish(1, 2, done());
+    // 525 MHz passed once and failed once, 550 MHz passed once: both tested at 1200 mV
+    assert_eq!(run.next_point(), Some((2, 1)));
+    run.finish(2, 1, done());
+    run.finish(2, 2, done());
+    assert_eq!(run.next_point(), None);
+    assert_eq!(run.cells[7].state, CellState::Done);
+    assert_eq!(run.cells[8].state, CellState::Done);
 }
 
 #[test]

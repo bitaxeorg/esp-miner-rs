@@ -294,7 +294,8 @@ pub enum CellState {
     Done = 2,
     /// Abandoned, for its reason.
     Failed = 3,
-    /// Not tested: a lower frequency of its core voltage failed.
+    /// Not tested: a lower frequency of its core voltage failed, or its frequency passed at two
+    /// lower core voltages.
     Skipped = 4,
     /// Cut short by the end of the test (stopped, or a restart).
     Interrupted = 5,
@@ -564,18 +565,36 @@ impl Run {
         self.cells[i].state = CellState::Running;
     }
 
-    /// Records the result of point (`v`, `f`). A failed point ends its row: the points above it
-    /// are skipped.
+    /// Records the result of point (`v`, `f`). A failed point ends its row: the higher frequencies
+    /// of its core voltage are skipped. A frequency that has passed at two core voltages ends its
+    /// column: a higher core voltage would only cost more power for the same hashrate, so the
+    /// higher core voltages of that frequency are skipped.
     pub fn finish(&mut self, v: usize, f: usize, cell: Cell) {
         let i = self.index(v, f);
         self.cells[i] = cell;
-        if cell.state == CellState::Failed {
-            for above in f + 1..self.config.frequencies.len() {
-                let j = self.index(v, above);
-                if self.cells[j].state == CellState::Pending {
-                    self.cells[j].state = CellState::Skipped;
+        let width = self.config.frequencies.len();
+        let skip = |cells: &mut [Cell], j: usize| {
+            if cells[j].state == CellState::Pending {
+                cells[j].state = CellState::Skipped;
+            }
+        };
+        match cell.state {
+            CellState::Failed => {
+                for above in f + 1..width {
+                    skip(&mut self.cells, v * width + above);
                 }
             }
+            CellState::Done => {
+                let passed = (0..=v)
+                    .filter(|&below| self.cells[below * width + f].state == CellState::Done)
+                    .count();
+                if passed >= 2 {
+                    for above in v + 1..self.config.voltages.len() {
+                        skip(&mut self.cells, above * width + f);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 

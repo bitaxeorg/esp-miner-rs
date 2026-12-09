@@ -538,7 +538,23 @@ async fn test(settings: (u16, f32)) -> End {
                     );
                 }
                 if let Some(run) = RUN.lock().await.as_mut() {
+                    let skipped = |run: &Run| {
+                        run.grid()
+                            .iter()
+                            .filter(|c| c.state == CellState::Skipped)
+                            .count()
+                    };
+                    let before = skipped(run);
                     run.finish(v, f, cell);
+                    if cell.state == CellState::Done && skipped(run) > before {
+                        wlog!(
+                            Info,
+                            "autotune",
+                            "{} MHz passed at two core voltages: not tested above {} mV",
+                            frequency,
+                            voltage
+                        );
+                    }
                 }
                 save().await;
             }

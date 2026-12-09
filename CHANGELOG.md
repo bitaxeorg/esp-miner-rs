@@ -24,6 +24,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   `firmwareUpdatePercent`, `firmwareUpdateStatus`, as ESP-Miner's `master`).
 - When the handling of a panic panics in turn, the next start still reports the first panic's
   location and backtrace, instead of the second panic's.
+- Auto-tune: a frequency that passed at two core voltages is not tested at the higher ones, which
+  would only cost more power for the same hashrate.
 
 ## 0.3.0 - 2026-12-09
 
