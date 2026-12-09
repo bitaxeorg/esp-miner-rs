@@ -164,6 +164,12 @@ CI builds every board number and keeps its firmware as the artifact `esp-miner-r
 the ELF, for probe-rs or espflash, and the app image `.bin`, for the update page. These builds have
 no WiFi credentials: they start the setup access point.
 
+## License
+
+Licensed under the GNU General Public License, version 3 or (at your option) any later version
+(`GPL-3.0-or-later`); see `LICENSE`. [htmx] (`firmware/web/htmx.min.js`) is under the BSD Zero Clause
+License (`firmware/web/htmx.LICENSE`).
+
 [esp-hal]:https://github.com/esp-rs/esp-hal
 [embassy]:https://github.com/embassy-rs/embassy
 [bm13xx-rs]:https://github.com/GPTechinno/bm13xx-rs

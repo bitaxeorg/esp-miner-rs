@@ -5,7 +5,7 @@ authors = ["Georges Palauqui <g.palauqui@gptechinno.com>"]
 edition = "2021"
 description = "Hardware independent mining logic of esp-miner-rs"
 repository = "https://github.com/bitaxeorg/esp-miner-rs"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]

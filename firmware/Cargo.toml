@@ -5,7 +5,7 @@ authors = ["Georges Palauqui <g.palauqui@gptechinno.com>"]
 edition = "2021"
 description = "Rust based firmware for the Bitaxe boards"
 repository = "https://github.com/bitaxeorg/esp-miner-rs"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-or-later"
 
 keywords = ["embedded", "embedded-hal", "esp", "esp32s3", "no-std"]
 categories = ["embedded", "no-std", "bitcoin"]
