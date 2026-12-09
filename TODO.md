@@ -14,8 +14,7 @@ the `ESP-Miner compatibility` line of `CHANGELOG.md`). Checked on 2026-12-09 up 
 - **Firmware updates unlocked by BOOT** (#2055, #2154): `POST /api/system/OTA` and `OTAWWW`
   answer 403 unless BOOT was pressed in the last 120 s, when NVS `otabtnreq` (default on) is set;
   `/api/system/info` gives `otaButtonRequired` and `otaUnlockRemaining`.
-- **`/api/system/info`**: `asicDifficulty`, `isFirmwareUpdate`, `firmwareUpdatePercent`,
-  `firmwareUpdateStatus` (#1861, the update shown from RAM first), each pool's `stratumInsecure`
+- **`/api/system/info`**: `asicDifficulty`, each pool's `stratumInsecure`
   (Stratum V1 without TLS to a host outside the network, #2132), `display` from the board on
   i80 displays.
 - **NVS**: `boardmodel`, a board model given by hand (#2069).

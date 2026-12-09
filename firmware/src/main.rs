@@ -25,6 +25,7 @@ mod net;
 mod ota;
 mod pool;
 mod power;
+mod release;
 mod selftest;
 mod settings;
 mod stats;
@@ -291,8 +292,9 @@ async fn main(spawner: Spawner) -> ! {
     let (stack, runner) = embassy_net::new(
         station_interface,
         config,
-        // web tasks, pool, Bitcoin node (DATUM), primary pool check, DHCP, DNS, mDNS, SNTP
-        mk_static!(StackResources<11>, StackResources::<11>::new()),
+        // web tasks, pool, Bitcoin node (DATUM), primary pool check, DHCP, DNS, mDNS, SNTP, debug
+        // report, release download
+        mk_static!(StackResources<13>, StackResources::<13>::new()),
         seed,
     );
     let ap_config = embassy_net::Config::ipv4_static(embassy_net::StaticConfigV4 {
@@ -315,6 +317,7 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(net::captive_dns_task(ap_stack).unwrap());
     spawner.spawn(net::mdns_task(stack, rng).unwrap());
     spawner.spawn(debug::publish_task(stack).unwrap());
+    spawner.spawn(release::download_task(stack).unwrap());
 
     // web interface, on the station and on the access point
     let app = mk_static!(picoserve::AppRouter<web::App>, web::App.build_app());

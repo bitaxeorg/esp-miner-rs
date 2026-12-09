@@ -54,7 +54,10 @@ This is a proof of concept:
   time sync), whose Save restarts the miner onto the network; the API and `/recovery` stay, every
   other page leads to it. Once connected, the miner answers as `<hostname>.local`.
 - The firmware updates itself from the update page (an app image, `.bin`), into the other OTA
-  partition of the AxeOS partition table.
+  partition of the AxeOS partition table. Once Check finds a newer release on GitHub, its
+  **Update** button has the device download its own image of it from github.com and install it
+  (`POST /api/system/OTA/github`, an esp-miner-rs extension), without the file going through the
+  computer.
 - An auto-tune (Settings, Auto-tune; an esp-miner-rs extension of the API,
   `/api/system/autotune`) tries the ASICs over a grid of core voltages and frequencies while they
   mine: for each core voltage from the lowest, the frequencies from the lowest upward, each point
@@ -105,7 +108,8 @@ This is a proof of concept:
   - `web.rs`: the web interface on [picoserve]: the JSON API (`web/api.rs`, `web/patch.rs`), the
     pages (`web/pages.rs`), the setup access point's page (`web/setup.rs`) and the static files
     (`web/assets.rs`, from `firmware/web/`)
-  - `ota.rs`: the app partitions, the firmware checksum, updates and the boot partition
+  - `ota.rs`: the app partitions, the firmware checksum, updates and the boot partition;
+    `release.rs`: an update the device downloads itself from a release on GitHub
   - `stats.rs`, `weblog.rs`: the statistics history, the scoreboard and the text log of the web
     interface
   - `status.rs`: the status the tasks fill in, and `display.rs`: the screens, drawn on the OLED

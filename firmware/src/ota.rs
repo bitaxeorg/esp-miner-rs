@@ -224,18 +224,70 @@ pub async fn confirm() {
     }
 }
 
+/// Where an image comes from.
+#[derive(Clone, Copy)]
+pub enum Source {
+    /// The body of a request to the device.
+    Upload,
+    /// A file the device downloads itself.
+    Download,
+}
+
+impl Source {
+    /// What the update shows while the image comes.
+    fn progress(self) -> &'static str {
+        match self {
+            Source::Upload => "Working",
+            Source::Download => "Downloading",
+        }
+    }
+
+    /// Why the update failed when the image stopped coming.
+    fn read_error(self) -> &'static str {
+        match self {
+            Source::Upload => "Protocol Error",
+            Source::Download => "Download interrupted",
+        }
+    }
+}
+
+/// Whether an image is being written.
+pub fn updating() -> bool {
+    UPDATING.load(Ordering::Acquire)
+}
+
+/// Shows that a firmware update starts, before its image comes.
+pub fn begin() {
+    update_file(FIRMWARE_FILE);
+    update_state("Starting...", 0, false);
+}
+
+/// Shows that a firmware update failed, and why.
+pub fn failed(reason: &str) {
+    update_state(reason, 0, true);
+}
+
 /// Writes the image read from `body` to the next OTA partition and makes it the one to boot.
 pub async fn update<R: Read>(body: &mut R, total: usize) -> Result<(), &'static str> {
-    update_file(FIRMWARE_FILE);
-    update_state("Starting...", false);
-    let result = write_update(body, total).await;
+    install(body, total, Source::Upload).await
+}
+
+/// Writes the image of `total` bytes read from `body`, which comes from `source`, to the next
+/// OTA partition and makes it the one to boot.
+pub async fn install<R: Read>(
+    body: &mut R,
+    total: usize,
+    source: Source,
+) -> Result<(), &'static str> {
+    begin();
+    let result = write_update(body, total, source).await;
     match result {
         Ok(()) => {
-            update_state("Rebooting...", false);
+            update_state("Rebooting...", 100, false);
             // the new firmware's own web interface
             let _ = crate::settings::update(|s| s.use_custom_www = false).await;
         }
-        Err(e) => update_state(e, true),
+        Err(e) => update_state(e, 0, true),
     }
     result
 }
@@ -252,14 +304,14 @@ fn update_file(name: &'static str) {
 /// custom web interface on.
 pub async fn update_www<R: Read>(body: &mut R, total: usize) -> Result<(), &'static str> {
     update_file(WWW_FILE);
-    update_state("Starting...", false);
+    update_state("Starting...", 0, false);
     let result = write_www(body, total).await;
     match result {
         Ok(()) => {
-            update_state("Rebooting...", false);
+            update_state("Rebooting...", 100, false);
             let _ = crate::settings::update(|s| s.use_custom_www = true).await;
         }
-        Err(e) => update_state(e, true),
+        Err(e) => update_state(e, 0, true),
     }
     result
 }
@@ -313,9 +365,7 @@ async fn write_www<R: Read>(body: &mut R, total: usize) -> Result<(), &'static s
         }
         written += filled;
         if let Some(percent) = (written * 100).checked_div(total) {
-            let mut state = heapless::String::<20>::new();
-            let _ = core::fmt::write(&mut state, format_args!("Working ({}%)", percent.min(100)));
-            update_state(&state, false);
+            update_progress(Source::Upload, percent.min(100) as u8);
         }
         if filled < SECTOR {
             break;
@@ -328,8 +378,9 @@ async fn write_www<R: Read>(body: &mut R, total: usize) -> Result<(), &'static s
     Ok(())
 }
 
-/// Shows the state of the update on the display; the state of a failed one for a while.
-fn update_state(state: &str, failed: bool) {
+/// Shows the state of the update and how much of its image came (%) on the display and in the
+/// API; the state of a failed one for a while.
+fn update_state(state: &str, percent: u8, failed: bool) {
     let until = if failed {
         embassy_time::Instant::now().as_millis() + FAILED_UPDATE_SHOWN_MS
     } else {
@@ -340,7 +391,18 @@ fn update_state(state: &str, failed: bool) {
         crate::status::set_str(&mut text, state);
         s.firmware_update = Some(text);
         s.firmware_update_until_ms = until;
+        s.firmware_update_percent = percent;
     });
+}
+
+/// Shows how much of the image came.
+fn update_progress(source: Source, percent: u8) {
+    let mut state = heapless::String::<24>::new();
+    let _ = core::fmt::write(
+        &mut state,
+        format_args!("{} ({percent}%)", source.progress()),
+    );
+    update_state(&state, percent, false);
 }
 
 /// How long the display shows that an update failed (ms).
@@ -367,7 +429,11 @@ impl Drop for Updating {
     }
 }
 
-async fn write_update<R: Read>(body: &mut R, total: usize) -> Result<(), &'static str> {
+async fn write_update<R: Read>(
+    body: &mut R,
+    total: usize,
+    source: Source,
+) -> Result<(), &'static str> {
     let _updating = Updating::start()?;
     let (slot, offset, capacity) = next_partition().await?;
     wlog!(
@@ -376,7 +442,7 @@ async fn write_update<R: Read>(body: &mut R, total: usize) -> Result<(), &'stati
         "writing the update to {:?}",
         defmt::Debug2Format(&slot)
     );
-    let written = write_image(body, total, offset, capacity).await?;
+    let written = write_image(body, total, offset, capacity, source).await?;
     let mut guard = flash::lock().await;
     let storage = guard.as_mut().ok_or("Flash unavailable")?;
     let mut table = [0u8; PARTITION_TABLE_MAX_LEN];
@@ -417,6 +483,7 @@ async fn write_image<R: Read>(
     total: usize,
     offset: u32,
     capacity: u32,
+    source: Source,
 ) -> Result<usize, &'static str> {
     let mut sector = alloc::vec![0xFFu8; SECTOR];
     let mut written = 0usize;
@@ -427,7 +494,7 @@ async fn write_image<R: Read>(
             let n = body
                 .read(&mut sector[filled..])
                 .await
-                .map_err(|_| "Protocol Error")?;
+                .map_err(|_| source.read_error())?;
             if n == 0 {
                 break;
             }
@@ -457,17 +524,14 @@ async fn write_image<R: Read>(
         }
         written += filled;
         if let Some(percent) = (written * 100).checked_div(total) {
-            let percent = percent.min(100);
-            let mut state = heapless::String::<20>::new();
-            let _ = core::fmt::write(&mut state, format_args!("Working ({percent}%)"));
-            update_state(&state, false);
+            update_progress(source, percent.min(100) as u8);
         }
         if filled < SECTOR {
             break;
         }
     }
     if written == 0 {
-        return Err("Protocol Error");
+        return Err(source.read_error());
     }
     // a connection closed early ends the body before its announced length
     if total > 0 && written != total {

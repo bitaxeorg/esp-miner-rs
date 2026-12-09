@@ -18,6 +18,7 @@ pub mod debug;
 pub mod failover;
 pub mod hashrate;
 pub mod header;
+pub mod http;
 pub mod job;
 pub mod json;
 pub mod json_diff;

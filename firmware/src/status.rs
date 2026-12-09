@@ -86,11 +86,13 @@ pub struct Status {
     pub chip_hashrates_at_ms: u64,
     /// The state of a firmware update ("Working (42%)"), while one is written and a little after
     /// it failed.
-    pub firmware_update: Option<String<20>>,
+    pub firmware_update: Option<String<48>>,
     /// When a failed update's state stops showing (ms since boot; 0 while it runs).
     pub firmware_update_until_ms: u64,
     /// The file an update writes: the firmware, or the custom web interface.
     pub firmware_update_file: &'static str,
+    /// How much of the update's image came (%).
+    pub firmware_update_percent: u8,
     /// Fan duty (%).
     pub fan_percent: f32,
     /// Power (W) as the board measures it.
@@ -180,6 +182,7 @@ impl Status {
             firmware_update: None,
             firmware_update_until_ms: 0,
             firmware_update_file: "",
+            firmware_update_percent: 0,
             fan_percent: 0.0,
             power_w: None,
             vin_v: None,

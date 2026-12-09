@@ -18,7 +18,7 @@ use embassy_time::Duration;
 use miner_core::web::is_private_ipv4;
 use picoserve::{AppBuilder, AppRouter, Router};
 
-pub use api::restart_task;
+pub use api::{restart_soon, restart_task};
 
 /// Connections served at once on the station, and on the setup access point.
 pub const STATION_TASKS: usize = 4;

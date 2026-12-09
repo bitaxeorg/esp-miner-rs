@@ -590,15 +590,99 @@ async function checkRelease() {
     }
     const latest = releases[0];
     const asset = (latest.assets || []).find((a) => a.name === box.dataset.asset);
+    const name = latest.name || latest.tag_name;
+    // the device downloads a newer release itself, when its build can
+    const update = asset && box.dataset.download === "1" && isNewerVersion(latest.tag_name, box.dataset.version)
+      ? " <button class='btn btn-small' data-tag='" + escapeHtml(latest.tag_name) + "' data-name='" +
+        escapeHtml(name) + "' onclick='updateFromRelease(this)'>Update</button>"
+      : "";
     out.innerHTML =
-      "<p>" + githubLink(latest.html_url, latest.name || latest.tag_name) + "</p>" +
+      "<p>" + githubLink(latest.html_url, name) + "</p>" +
       (asset
-        ? "<p>" + githubLink(asset.browser_download_url, asset.name) + "</p>"
+        ? "<p>" + githubLink(asset.browser_download_url, asset.name) + update + "</p>"
         : "<p class='text-warn'>Firmware binary is not yet available for this release. Please check back shortly.</p>") +
       "<details><summary>Release Notes</summary><pre class='notes'>" + escapeHtml(latest.body || "") + "</pre></details>";
   } catch (e) {
     out.textContent = "Could not look up the releases: " + e.message;
   }
+}
+// The numbers of a version or a tag ("v0.3.0", "0.3.0-rc1": [0, 3, 0]); null without them.
+function versionNumbers(version) {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(version || "");
+  return m ? m.slice(1).map(Number) : null;
+}
+function compareVersions(a, b) {
+  const x = versionNumbers(a), y = versionNumbers(b);
+  if (!x || !y) return null;
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i];
+  return 0;
+}
+function isNewerVersion(tag, current) {
+  const order = compareVersions(tag, current);
+  return order !== null && order > 0;
+}
+// Update: the device downloads the release's firmware from github.com itself, installs it and
+// restarts; the page follows it through /api/system/info.
+async function updateFromRelease(button) {
+  const box = document.getElementById("github");
+  if (!confirm("Update to " + button.dataset.name + "? The device downloads " + box.dataset.asset +
+      " from github.com itself, installs it and restarts.")) return;
+  button.disabled = true;
+  const modal = document.getElementById("update-modal");
+  document.getElementById("update-text").textContent = "Starting...";
+  document.getElementById("update-bar").style.width = "0";
+  modal.classList.remove("hidden");
+  try {
+    const r = await fetch("/api/system/OTA/github", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ tag: button.dataset.tag }),
+    });
+    const answer = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(answer.message || "HTTP " + r.status);
+  } catch (e) {
+    modal.classList.add("hidden");
+    button.disabled = false;
+    showToast("error", "Update failed: " + e.message);
+    return;
+  }
+  followDownload(button);
+}
+// `uptime`: the device's uptime at the last answer, which a restart brings down.
+function followDownload(button, uptime) {
+  setTimeout(async () => {
+    let info;
+    try {
+      const r = await fetch("/api/system/info", { cache: "no-store" });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      info = await r.json();
+    } catch (_) {
+      // restarting, or a request lost: asked again
+      followDownload(button, uptime);
+      return;
+    }
+    const text = document.getElementById("update-text");
+    const bar = document.getElementById("update-bar");
+    const restarted = uptime !== undefined && info.uptimeSeconds < uptime;
+    if (info.firmwareUpdateStatus === "Rebooting..." ||
+        (restarted && compareVersions(info.version, button.dataset.tag) === 0)) {
+      text.textContent = "Firmware updated. The page will reload when the device comes back online.";
+      bar.style.width = "100%";
+      waitForDevice();
+      return;
+    }
+    if (info.isFirmwareUpdate && !restarted) {
+      text.textContent = info.firmwareUpdateStatus || "Starting...";
+      bar.style.width = (info.firmwareUpdatePercent || 0) + "%";
+      followDownload(button, info.uptimeSeconds);
+      return;
+    }
+    document.getElementById("update-modal").classList.add("hidden");
+    button.disabled = false;
+    showToast("error", "Update failed: " + (restarted
+      ? "the device restarted before the update was installed"
+      : info.firmwareUpdateStatus || "unknown error"));
+  }, 1000);
 }
 // The release of `version`, tagged with or without a leading "v"; null when there is none.
 async function releaseOf(repo, version) {

@@ -165,6 +165,7 @@ fn api_route<'a, R: Read + 'a, W: ResponseWriter<Error = R::Error> + 'a>(
         }
         ("POST", "/api/system/OTA") => Box::pin(service(r, w, api::Ota, ())),
         ("POST", "/api/system/OTAWWW") => Box::pin(service(r, w, api::OtaWww, ())),
+        ("POST", "/api/system/OTA/github") => Box::pin(service(r, w, api::OtaGithub, ())),
         ("GET", "/api/theme") => Box::pin(reply(r, w, api::theme)),
         ("GET", "/api/ws") => Box::pin(websocket(r, w, ws::Logs)),
         ("GET", "/api/ws/live") => Box::pin(websocket(r, w, ws::Live)),

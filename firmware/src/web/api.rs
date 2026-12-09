@@ -323,6 +323,15 @@ pub async fn info_json() -> String {
                 .find(|p| p.current)
                 .map_or("factory", |p| p.label.as_str()),
         )
+        .field_num(
+            "isFirmwareUpdate",
+            u8::from(ota::updating() || crate::release::pending()),
+        )
+        .field_num("firmwareUpdatePercent", s.firmware_update_percent)
+        .field_str(
+            "firmwareUpdateStatus",
+            s.firmware_update.as_deref().unwrap_or(""),
+        )
         .field_str("macAddr", &super::mac_address())
         .field_str("hostname", &set.hostname)
         .field_str("ssid", &set.ssid)
@@ -897,6 +906,46 @@ impl RequestHandlerService for Ota {
                     Reply::text(StatusCode::OK, "Firmware update complete, rebooting now!\n")
                 }
                 Err(e) => Reply::text(StatusCode::INTERNAL_SERVER_ERROR, e),
+            }
+        };
+        let connection = request.body_connection.finalize().await?;
+        reply.write_to(connection, response_writer).await
+    }
+}
+
+/// `POST /api/system/OTA/github` with `{"tag":"vX.Y.Z"}` (an esp-miner-rs extension): the device
+/// downloads this board's image of that release of esp-miner-rs from github.com itself, installs
+/// it and restarts. Answers once the download starts (202); `/api/system/info`'s
+/// `isFirmwareUpdate`, `firmwareUpdatePercent` and `firmwareUpdateStatus` follow it.
+pub struct OtaGithub;
+
+impl RequestHandlerService for OtaGithub {
+    async fn call_request_handler_service<R: Read, W: ResponseWriter<Error = R::Error>>(
+        &self,
+        _state: &(),
+        _path_parameters: (),
+        mut request: Request<'_, R>,
+        response_writer: W,
+    ) -> Result<ResponseSent, W::Error> {
+        let reply = match read_body(&mut request).await {
+            Err(()) => Reply::message(
+                StatusCode::BAD_REQUEST,
+                "Content length invalid or too large",
+            ),
+            Ok(body) => {
+                let mut tag = String::new();
+                for (key, value) in members(&body).filter_map(Result::ok) {
+                    if key_is(key, "tag") {
+                        let _ = string_into(value, &mut tag);
+                    }
+                }
+                match crate::release::start(&tag) {
+                    Ok(()) => Reply::message(
+                        StatusCode::ACCEPTED,
+                        "Downloading the firmware from github.com",
+                    ),
+                    Err(e) => Reply::message(StatusCode::BAD_REQUEST, e),
+                }
             }
         };
         let connection = request.body_connection.finalize().await?;

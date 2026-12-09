@@ -1995,20 +1995,17 @@ pub async fn save_design(Form(f): Form<ThemeForm>) -> Reply {
     Reply::html(String::new()).header("HX-Refresh", format_args!("true"))
 }
 
-/// The GitHub repository whose releases the Update page looks up.
-const RELEASES_REPO: &str = "bitaxeorg/esp-miner-rs";
-
 pub async fn update() -> Reply {
     let partitions = ota::partitions().await;
     layout(Page::Update, "AxeOS Update", |out| {
         let _ = write!(
             out,
             "<div class='card'><h2>Update</h2><p>Current Version: {}</p>\
-             <div id='github' data-repo='{RELEASES_REPO}' data-asset='esp-miner-rs-bitaxe-{}.bin'>\
+             <div id='github' data-repo='{repo}' data-asset='{asset}' data-version='{0}' data-download='{download}'>\
              <h3>Latest Release: <button class='btn btn-small' onclick='githubAccess(checkRelease)'>Check</button></h3>\
              <div id='release'></div>\
              <h3>Firmware Integrity: <button id='verify-button' class='btn btn-small' onclick='githubAccess(verifyFirmware)'>Verify</button></h3>\
-             <p class='help'>Compares the SHA-256 of the running firmware with the official esp-miner-rs-bitaxe-{1}.bin of the same release.</p>\
+             <p class='help'>Compares the SHA-256 of the running firmware with the official {asset} of the same release.</p>\
              <div id='verify'></div></div></div>\
              <div id='github-modal' class='modal hidden'><div class='card'><h3>Privacy Warning</h3>\
              <p>Please note, this will connect to <strong>github.com</strong> to look up official releases.</p>\
@@ -2027,13 +2024,15 @@ pub async fn update() -> Reply {
              <div class='card'><h3>Installed Firmware</h3><table class='data'><tr><th>Partition</th><th>Version</th>\
              <th>Build time</th><th>Space</th><th>Actions</th></tr>",
             api::VERSION,
-            env!("BOARD_VERSION"),
             checked(settings::with(|s| s.use_custom_www)),
             if super::www::has_files() {
                 ""
             } else {
                 " The www partition holds no web interface yet."
             },
+            repo = crate::release::RELEASES_REPO,
+            asset = crate::release::ASSET,
+            download = u8::from(crate::release::AVAILABLE),
         );
         for p in &partitions {
             let _ = write!(out, "<tr><td>{}", Esc(&p.label));

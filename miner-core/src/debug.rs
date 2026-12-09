@@ -65,18 +65,7 @@ pub fn request_head(server: &Server, length: usize, out: &mut String) {
 }
 
 /// The status code of an HTTP response's status line.
-pub fn status_code(line: &[u8]) -> Option<u16> {
-    let line = core::str::from_utf8(line).ok()?;
-    let mut parts = line.split(' ');
-    if !parts.next()?.starts_with("HTTP/1.") {
-        return None;
-    }
-    let code = parts.next()?;
-    if code.len() != 3 {
-        return None;
-    }
-    code.parse().ok()
-}
+pub use crate::http::status_code;
 
 #[cfg(test)]
 mod tests {
@@ -134,14 +123,5 @@ mod tests {
             "POST /v1/reports HTTP/1.1\r\nHost: debug.example\r\nUser-Agent: esp-miner-rs\r\n\
              Content-Type: application/json\r\nContent-Length: 1234\r\nConnection: close\r\n\r\n"
         );
-    }
-
-    #[test]
-    fn the_status_code_is_read_from_the_status_line() {
-        assert_eq!(status_code(b"HTTP/1.1 201 Created"), Some(201));
-        assert_eq!(status_code(b"HTTP/1.0 429 Too Many Requests"), Some(429));
-        assert_eq!(status_code(b"HTTP/1.1 2010 Created"), None);
-        assert_eq!(status_code(b"SSH-2.0-OpenSSH"), None);
-        assert_eq!(status_code(b""), None);
     }
 }
