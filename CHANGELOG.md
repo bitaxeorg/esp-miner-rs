@@ -35,6 +35,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   by default, also on a board updated to this version. The Update page shows whether updates are
   open and turns it off (its "Require a button press for updates", which needs a press itself);
   `/api/system/info` gives `otaButtonRequired` and `otaUnlockRemaining`.
+- DATUM: the coinbase writes the block heights 1 to 16 as BIP 34 wants them, `OP_1` to `OP_16`,
+  so that the first blocks of a new regtest chain are valid (`datum-client` 0.1.1).
 
 ## 0.4.0 - 2026-12-09
 

@@ -804,9 +804,9 @@ checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "datum-client"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97f38725b11567397cb40c73194449184c1ffe04f0d172320ad4ae5dc3781226"
+checksum = "bc4e0e592a53d781b9d8898020b4338ba3ae68975704d883d6aade29e7d8151e"
 dependencies = [
  "bitcoin_hashes 1.2.0",
  "blake2",
