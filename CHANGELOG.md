@@ -17,6 +17,9 @@ and the clients of the API (AxeOS, the swarm, apps) work with both.
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
 
+- Self-test: the GammaTurbo 801 passes with up to 10 W above its 36 W power target instead of 3 W,
+  as ESP-Miner's `master`.
+
 ## 0.4.0 - 2026-12-09
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).

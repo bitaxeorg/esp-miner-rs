@@ -547,11 +547,15 @@ pub const POWER_TARGET_W: u16 = 50;
 pub const POWER_TARGET_W: u16 = 140;
 #[cfg(feature = "devkit")]
 pub const POWER_TARGET_W: u16 = 0;
-#[cfg(feature = "bitaxe-1201")]
+#[cfg(any(feature = "bitaxe-801", feature = "bitaxe-1201"))]
 pub const POWER_MARGIN_W: u16 = 10;
 #[cfg(feature = "bitaxe-1300")]
 pub const POWER_MARGIN_W: u16 = 21;
-#[cfg(not(any(feature = "bitaxe-1201", feature = "bitaxe-1300")))]
+#[cfg(not(any(
+    feature = "bitaxe-801",
+    feature = "bitaxe-1201",
+    feature = "bitaxe-1300"
+)))]
 pub const POWER_MARGIN_W: u16 = 3;
 
 /// The least fan speed the self-test accepts (RPM), when the board sets one (else the
