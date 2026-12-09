@@ -109,6 +109,7 @@ fn route<'a, R: Read + 'a, W: ResponseWriter<Error = R::Error> + 'a>(
         ("GET", "/fragment/system") => Box::pin(reply(r, w, pages::system_live)),
         ("GET", "/fragment/wifi-scan") => Box::pin(reply(r, w, pages::wifi_scan)),
         ("GET", "/fragment/debug") => Box::pin(reply(r, w, pages::debug_live)),
+        ("GET", "/fragment/ota-lock") => Box::pin(reply(r, w, pages::ota_lock)),
         // the Logs page's Debug button: htmx's request header, which another site's page cannot
         // send without a preflight this server does not answer
         ("POST", "/debug") => {

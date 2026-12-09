@@ -231,7 +231,7 @@ pub async fn save(Form(f): Form<SetupForm>) -> Reply {
                 );
             })
         }
-        Err(()) => {
+        Err(_) => {
             let set = settings::get();
             let values = Values {
                 hostname,

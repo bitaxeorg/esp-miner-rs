@@ -30,6 +30,11 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - Swarm: the total hashrate and power count only the devices that hash, the total of devices
   tells how many hash, are idle, paused or offline, and the others are dimmed, as ESP-Miner's
   `master`.
+- Firmware and web interface updates, uploaded or downloaded from a release, and boot partition
+  changes need a short press of the BOOT button in the 120 s before, as ESP-Miner's `master`; on
+  by default, also on a board updated to this version. The Update page shows whether updates are
+  open and turns it off (its "Require a button press for updates", which needs a press itself);
+  `/api/system/info` gives `otaButtonRequired` and `otaUnlockRemaining`.
 
 ## 0.4.0 - 2026-12-09
 

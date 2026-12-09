@@ -264,7 +264,8 @@ input[type=range] { width: 100%; accent-color: var(--color-primary); }
 }
 
 .btn:hover { filter: brightness(.9); }
-.btn:disabled { opacity: .5; cursor: default; }
+.btn:disabled, .btn.disabled { opacity: .5; cursor: default; }
+.btn.disabled { pointer-events: none; }
 .btn-secondary { background: transparent; border-color: var(--color-border-content); color: var(--color-text-main); }
 .btn-danger { background: #ef4444; border-color: #ef4444; }
 .btn-danger:hover { background: #dc2626; filter: none; }

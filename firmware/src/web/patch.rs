@@ -250,6 +250,7 @@ pub fn apply(s: &mut Settings, body: &str) -> Result<Changed, ()> {
                 new.overheat_mode = false;
             }
             "useCustomWWW" => new.use_custom_www = flag(value)?,
+            "otaButtonRequired" => new.ota_button_required = flag(value)?,
             "statsFrequency" => new.stats_frequency = integer(value, 0, 65535)? as u16,
             "pools" => {
                 for element in elements(value).ok_or(())? {

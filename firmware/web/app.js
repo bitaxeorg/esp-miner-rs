@@ -613,7 +613,7 @@ async function checkRelease() {
     const name = latest.name || latest.tag_name;
     // the device downloads a newer release itself, when its build can
     const update = asset && box.dataset.download === "1" && isNewerVersion(latest.tag_name, box.dataset.version)
-      ? " <button class='btn btn-small' data-tag='" + escapeHtml(latest.tag_name) + "' data-name='" +
+      ? " <button class='btn btn-small' data-ota data-tag='" + escapeHtml(latest.tag_name) + "' data-name='" +
         escapeHtml(name) + "' onclick='updateFromRelease(this)'>Update</button>"
       : "";
     out.innerHTML =
@@ -622,6 +622,7 @@ async function checkRelease() {
         ? "<p>" + githubLink(asset.browser_download_url, asset.name) + update + "</p>"
         : "<p class='text-warn'>Firmware binary is not yet available for this release. Please check back shortly.</p>") +
       "<details><summary>Release Notes</summary><pre class='notes'>" + escapeHtml(latest.body || "") + "</pre></details>";
+    otaLockApply();
   } catch (e) {
     out.textContent = "Could not look up the releases: " + e.message;
   }
@@ -1204,6 +1205,39 @@ async function savePools() {
 }
 
 // The custom web interface, from the www partition: on or off at once.
+// Updates locked until the BOOT button is pressed: the controls that update or activate a
+// firmware (`data-ota`) follow the state the Update page polls.
+function otaLockApply() {
+  const state = document.getElementById("ota-state");
+  if (!state) return;
+  const locked = state.dataset.locked === "1";
+  document.querySelectorAll("[data-ota]").forEach((el) => {
+    if (el.tagName !== "LABEL") el.disabled = locked;
+    el.classList.toggle("disabled", locked);
+  });
+}
+document.addEventListener("DOMContentLoaded", otaLockApply);
+document.addEventListener("htmx:afterSettle", otaLockApply);
+// the button protection of updates, on or off; off needs them unlocked
+async function setOtaButtonRequired(input) {
+  const on = input.checked;
+  try {
+    const r = await fetch("/api/system", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ otaButtonRequired: on ? 1 : 0 }),
+    });
+    if (!r.ok) {
+      const answer = await r.json().catch(() => ({}));
+      throw new Error(answer.message || "HTTP " + r.status);
+    }
+    showToast("success", on ? "Updates need a BOOT button press" : "Updates no longer need a BOOT button press");
+  } catch (e) {
+    input.checked = !on;
+    showToast("error", e.message);
+  }
+  htmx.trigger("#ota-lock", "refresh");
+}
 async function setCustomWww(on) {
   try {
     const r = await fetch("/api/system", {

@@ -20,6 +20,7 @@ use miner_core::{
 };
 
 use crate::{
+    button::{DEBOUNCE, LONG_PRESS},
     settings,
     status::{self, Status},
 };
@@ -44,12 +45,8 @@ type Text = String<128>;
 const REFRESH_PERIOD: Duration = Duration::from_millis(200);
 /// How long a notification shows.
 const NOTIFICATION_MS: u64 = 500;
-/// Presses of the button closer than this count once.
-const DEBOUNCE: Duration = Duration::from_millis(50);
-/// How long the button keeps a sleeping display on, and how long a press that toggles the setup
-/// access point lasts.
+/// How long the button keeps a sleeping display on.
 const WAKE_TIME: Duration = Duration::from_secs(5);
-const LONG_PRESS: Duration = Duration::from_secs(2);
 /// Shown while the core power is cut.
 const OVERHEAT_MESSAGE: &str =
     "Power, frequency and fan settings have been changed. Go to the web interface to check them.";
@@ -393,14 +390,18 @@ async fn run<P: Panel>(panel: &mut P, stack: Stack<'static>, mut button: Input<'
                         crate::net::TOGGLE_AP.signal(());
                     }
                     button.wait_for_high().await;
-                } else if identify {
-                    status::update(|s| s.identify_until_ms = 0);
-                } else if on {
-                    let next = carousel.button();
-                    info!("button: next screen");
-                    if next != screen {
-                        screen = next;
-                        screen_start = Instant::now();
+                } else {
+                    // every short press opens updates, whatever else it does
+                    crate::ota::unlock_from_button();
+                    if identify {
+                        status::update(|s| s.identify_until_ms = 0);
+                    } else if on {
+                        let next = carousel.button();
+                        info!("button: next screen");
+                        if next != screen {
+                            screen = next;
+                            screen_start = Instant::now();
+                        }
                     }
                 }
             }

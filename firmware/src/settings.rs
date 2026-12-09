@@ -70,6 +70,9 @@ pub struct Settings {
     pub self_test: bool,
     /// The web interface comes from the `www` partition's files instead of the firmware.
     pub use_custom_www: bool,
+    /// Updates and boot partition changes need a short press of the BOOT button in the
+    /// [`crate::ota::UNLOCK_S`] seconds before.
+    pub ota_button_required: bool,
     /// The self-test's chip temperatures (°C): held by the fan, reached before measuring, and
     /// the most it accepts; and the least fan speed it accepts (RPM).
     pub self_test_temp: u16,
@@ -136,6 +139,7 @@ impl Settings {
             scoreboard: Default::default(),
             self_test: false,
             use_custom_www: false,
+            ota_button_required: true,
             self_test_temp: 65,
             self_test_warmup: 55,
             self_test_max_temp: 70,
@@ -224,6 +228,7 @@ fn for_each(s: &Settings, mut f: impl FnMut(&str, Value)) {
     }
     f("selftest", Value::Bool(s.self_test));
     f("use_custom_www", Value::Bool(s.use_custom_www));
+    f("otabtnreq", Value::Bool(s.ota_button_required));
     f("selftest_temp", Value::U16(s.self_test_temp));
     f("selftest_warm", Value::U16(s.self_test_warmup));
     f("selftest_max", Value::U16(s.self_test_max_temp));
@@ -486,6 +491,7 @@ fn set_u16(s: &mut Settings, key: &str, v: u16) {
         "statsFrequency" => s.stats_frequency = v,
         "selftest" => s.self_test = v != 0,
         "use_custom_www" => s.use_custom_www = v != 0,
+        "otabtnreq" => s.ota_button_required = v != 0,
         "selftest_temp" => s.self_test_temp = v,
         "selftest_warm" => s.self_test_warmup = v,
         "selftest_max" => s.self_test_max_temp = v,

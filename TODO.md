@@ -11,9 +11,6 @@ the `ESP-Miner compatibility` line of `CHANGELOG.md`). Checked on 2026-12-09 up 
   `primaryPoolIndex`/`secondaryPoolIndex` any more (AxeOS moves pool cards up and down). A board
   coming from it reads no index here, so 0 and 1: the same order. esp-miner-rs still writes and
   serves the indexes, which ESP-Miner then migrates.
-- **Firmware updates unlocked by BOOT** (#2055, #2154): `POST /api/system/OTA` and `OTAWWW`
-  answer 403 unless BOOT was pressed in the last 120 s, when NVS `otabtnreq` (default on) is set;
-  `/api/system/info` gives `otaButtonRequired` and `otaUnlockRemaining`.
 - **`/api/system/info`**: `display` from the board on i80 displays (`asicDifficulty`,
   #2036, esp-miner-rs already served).
 - **NVS**: `boardmodel`, a board model given by hand (#2069).

@@ -14,6 +14,7 @@ mod bap;
 #[cfg(feature = "ble")]
 mod ble;
 mod board;
+mod button;
 mod clock;
 mod cooling;
 mod cpu;
@@ -389,6 +390,10 @@ async fn main(spawner: Spawner) -> ! {
         );
         spawner.spawn(display::display_task(lcd, stack, button).unwrap());
     }
+
+    // Without a display, the BOOT button has a task of its own
+    #[cfg(not(any(feature = "display-oled", feature = "display-st7789")))]
+    spawner.spawn(button::button_task(button).unwrap());
 
     // The Bitaxe Accessory Port: UART2, TX GPIO39, RX GPIO40 (boards with the original pins)
     #[cfg(not(any(feature = "pins-color", feature = "devkit")))]

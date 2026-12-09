@@ -371,6 +371,8 @@ pub async fn info_json() -> String {
     write_legacy_pool(&mut j, "", slot(set.primary_pool_index));
     write_legacy_pool(&mut j, "fallbackStratum", slot(set.secondary_pool_index));
     j.field_num("useCustomWWW", u8::from(set.use_custom_www))
+        .field_num("otaButtonRequired", u8::from(set.ota_button_required))
+        .field_num("otaUnlockRemaining", ota::unlock_remaining_s())
         .field_num("overclockEnabled", u8::from(set.overclock_enabled))
         .field_str("display", &set.display)
         .field_num("rotation", set.rotation)
@@ -655,11 +657,30 @@ async fn read_body<R: Read>(request: &mut Request<'_, R>) -> Result<String, ()> 
     String::from_utf8(bytes).map_err(|_| ())
 }
 
-/// Applies a settings change, saves it and reconnects the pool when it changed.
-pub async fn apply_settings(body: &str) -> Result<patch::Changed, ()> {
-    let mut outcome = Err(());
+/// Why a settings change was refused.
+pub enum Refused {
+    /// A value is invalid, or the settings could not be saved.
+    Invalid,
+    /// It turns the button protection of updates off while updates are locked.
+    Locked,
+}
+
+/// Why turning the button protection off is refused while updates are locked.
+pub const PROTECTION_LOCKED: &str = "Press the BOOT button before disabling OTA protection";
+
+/// Applies a settings change, saves it and reconnects the pool when it changed. Turning the
+/// button protection of updates off needs them unlocked; turning it on locks them at once.
+pub async fn apply_settings(body: &str) -> Result<patch::Changed, Refused> {
+    let mut outcome = Err(Refused::Invalid);
     let mut copy = settings::get();
+    let protected = copy.ota_button_required;
     if let Ok(changed) = patch::apply(&mut copy, body) {
+        if protected && !copy.ota_button_required && !ota::update_allowed() {
+            return Err(Refused::Locked);
+        }
+        if !protected && copy.ota_button_required {
+            ota::lock();
+        }
         let saved = settings::update(|s| *s = copy.clone()).await;
         if changed.pools {
             crate::pool::RECONNECT.signal(());
@@ -667,7 +688,7 @@ pub async fn apply_settings(body: &str) -> Result<patch::Changed, ()> {
         if changed.hostname {
             crate::net::HOSTNAME_CHANGED.signal(());
         }
-        outcome = saved.map(|()| changed);
+        outcome = saved.map(|()| changed).map_err(|()| Refused::Invalid);
     }
     outcome
 }
@@ -694,7 +715,8 @@ impl RequestHandlerService for PatchSettings {
                     let response = patch::response(&changed, &hostname);
                     Reply::json(response)
                 }
-                Err(()) => Reply::text(StatusCode::BAD_REQUEST, "Wrong API input"),
+                Err(Refused::Locked) => Reply::message(StatusCode::FORBIDDEN, PROTECTION_LOCKED),
+                Err(Refused::Invalid) => Reply::text(StatusCode::BAD_REQUEST, "Wrong API input"),
             },
         };
         let connection = request.body_connection.finalize().await?;
@@ -872,7 +894,9 @@ impl RequestHandlerService for Boot {
                 let _ = string_into(value, &mut label);
             }
         }
-        let reply = if label.is_empty() {
+        let reply = if !ota::update_allowed() {
+            Reply::message(StatusCode::FORBIDDEN, ota::ACTIVATION_LOCKED)
+        } else if label.is_empty() {
             Reply::text(StatusCode::BAD_REQUEST, "Missing partition label")
         } else {
             match ota::set_boot(&label).await {
@@ -902,7 +926,9 @@ impl RequestHandlerService for Ota {
         mut request: Request<'_, R>,
         response_writer: W,
     ) -> Result<ResponseSent, W::Error> {
-        let reply = if status::with(|s| s.ap_enabled) {
+        let reply = if !ota::update_allowed() {
+            Reply::message(StatusCode::FORBIDDEN, ota::LOCKED)
+        } else if status::with(|s| s.ap_enabled) {
             Reply::message(StatusCode::INTERNAL_SERVER_ERROR, "Not allowed in AP mode")
         } else {
             let mut body = request.body_connection.body().reader();
@@ -935,6 +961,7 @@ impl RequestHandlerService for OtaGithub {
         response_writer: W,
     ) -> Result<ResponseSent, W::Error> {
         let reply = match read_body(&mut request).await {
+            _ if !ota::update_allowed() => Reply::message(StatusCode::FORBIDDEN, ota::LOCKED),
             Err(()) => Reply::message(
                 StatusCode::BAD_REQUEST,
                 "Content length invalid or too large",
@@ -971,7 +998,9 @@ impl RequestHandlerService for OtaWww {
         mut request: Request<'_, R>,
         response_writer: W,
     ) -> Result<ResponseSent, W::Error> {
-        let reply = if status::with(|s| s.ap_enabled) {
+        let reply = if !ota::update_allowed() {
+            Reply::message(StatusCode::FORBIDDEN, ota::LOCKED)
+        } else if status::with(|s| s.ap_enabled) {
             Reply::message(StatusCode::INTERNAL_SERVER_ERROR, "Not allowed in AP mode")
         } else {
             let mut body = request.body_connection.body().reader();

@@ -1112,7 +1112,7 @@ async fn save(
     match api::apply_settings(&body).await {
         Ok(_) if restart => Reply::html(String::new()).toast("warning", RESTART_NEEDED),
         Ok(_) => Reply::html(String::new()).toast("success", saved),
-        Err(()) => Reply::html(String::new())
+        Err(_) => Reply::html(String::new())
             .with_status(StatusCode::BAD_REQUEST)
             .toast("error", "Invalid settings"),
     }
@@ -2003,8 +2003,46 @@ pub async fn save_design(Form(f): Form<ThemeForm>) -> Reply {
     Reply::html(String::new()).header("HX-Refresh", format_args!("true"))
 }
 
+/// The update lock for the Update page: whether updates are open, and a marker by which the
+/// page's script disables the controls that update or activate a firmware.
+fn ota_lock_state(out: &mut String) {
+    let required = settings::with(|s| s.ota_button_required);
+    let remaining = ota::unlock_remaining_s();
+    if !required {
+        out.push_str(
+            "<p class='orange'>Button protection is disabled. Remote updates are allowed.</p>",
+        );
+    } else if remaining > 0 {
+        let _ = write!(
+            out,
+            "<p class='green'>Updates are unlocked for {remaining} seconds.</p>"
+        );
+    } else {
+        let _ = write!(
+            out,
+            "<p class='muted'>Updates are locked. Briefly press the BOOT button to unlock updates \
+             for {} seconds.</p>",
+            ota::UNLOCK_S
+        );
+    }
+    let _ = write!(
+        out,
+        "<span id='ota-state' data-locked='{}' hidden></span>",
+        u8::from(required && remaining == 0)
+    );
+}
+
+/// `GET /fragment/ota-lock`: the update lock, polled by the Update page.
+pub async fn ota_lock() -> Reply {
+    let mut out = String::new();
+    ota_lock_state(&mut out);
+    Reply::html(out)
+}
+
 pub async fn update() -> Reply {
     let partitions = ota::partitions().await;
+    let mut lock = String::new();
+    ota_lock_state(&mut lock);
     layout(Page::Update, "AxeOS Update", |out| {
         let _ = write!(
             out,
@@ -2021,13 +2059,18 @@ pub async fn update() -> Reply {
              <div class='buttons'><button class='btn' onclick='githubContinue()'>Continue</button>\
              <button class='btn btn-secondary' onclick='githubCancel()'>Cancel</button></div></div></div>\
              <div class='card'><h3>Update Firmware</h3>\
-             <label class='btn'>Browse<input type='file' accept='.bin' class='hidden' onchange='uploadFirmware(this, false)'></label>\
-             <span class='muted'> (esp-miner-rs firmware image, .bin)</span></div>\
+             <div id='ota-lock' hx-get='/fragment/ota-lock' hx-trigger='every 2s, refresh' hx-swap='innerHTML'>{lock}</div>\
+             <label class='btn' data-ota>Browse<input type='file' accept='.bin' class='hidden' data-ota onchange='uploadFirmware(this, false)'></label>\
+             <span class='muted'> (esp-miner-rs firmware image, .bin)</span>\
+             <label class='checkbox'><input type='checkbox' id='ota-button-required' data-ota onchange='setOtaButtonRequired(this)'{protect}>\
+             Require a button press for updates</label>\
+             <p class='help'>Also protects custom UI uploads and firmware activation. Disabling requires a BOOT button press. \
+             The setting is saved across restarts; enabling locks immediately.</p></div>\
              <div class='card'><h3>Custom Frontend</h3>\
              <label class='checkbox'><input type='checkbox' onchange='setCustomWww(this.checked)'{}>Enable custom web UI</label>\
              <p class='help'>The pages come from the files of the www partition (a SPIFFS image, www.bin) instead of the firmware; \
              the API stays, and /recovery stays the firmware's. A firmware update turns it off.{}</p>\
-             <label class='btn'>Browse<input type='file' accept='.bin' class='hidden' onchange='uploadFirmware(this, true)'></label>\
+             <label class='btn' data-ota>Browse<input type='file' accept='.bin' class='hidden' data-ota onchange='uploadFirmware(this, true)'></label>\
              <span class='muted'> (www.bin)</span></div>\
              <div class='card'><h3>Installed Firmware</h3><table class='data'><tr><th>Partition</th><th>Version</th>\
              <th>Build time</th><th>Space</th><th>Actions</th></tr>",
@@ -2038,6 +2081,7 @@ pub async fn update() -> Reply {
             } else {
                 " The www partition holds no web interface yet."
             },
+            protect = checked(settings::with(|s| s.ota_button_required)),
             repo = crate::release::RELEASES_REPO,
             asset = crate::release::ASSET,
             download = u8::from(crate::release::AVAILABLE),
@@ -2063,7 +2107,7 @@ pub async fn update() -> Reply {
                 let _ = write!(
                     out,
                     "<form hx-post='/update/boot' hx-swap='none' hx-confirm='Set {0} as the next boot partition? The device will restart to apply this change.'>\
-                     <input type='hidden' name='partition' value='{0}'><button class='btn btn-secondary' type='submit'>Activate</button></form>",
+                     <input type='hidden' name='partition' value='{0}'><button class='btn btn-secondary' type='submit' data-ota>Activate</button></form>",
                     Esc(&p.label)
                 );
             }
@@ -2085,6 +2129,11 @@ pub struct BootForm {
 }
 
 pub async fn boot(Form(f): Form<BootForm>) -> Reply {
+    if !ota::update_allowed() {
+        return Reply::html(String::new())
+            .with_status(StatusCode::FORBIDDEN)
+            .toast("error", ota::ACTIVATION_LOCKED);
+    }
     match ota::set_boot(&f.partition).await {
         Ok(()) => {
             api::restart_soon();

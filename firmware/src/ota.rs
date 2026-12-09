@@ -1,7 +1,7 @@
 //! Firmware images: the app partitions and what they hold, the running image's checksum, updates
 //! written to the next OTA partition, and the choice of the partition to boot.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use bitcoin_hashes::{sha256, HashEngine};
 use embedded_storage::nor_flash::{NorFlash, ReadNorFlash};
@@ -249,6 +249,45 @@ impl Source {
             Source::Download => "Download interrupted",
         }
     }
+}
+
+/// How long a short press of the BOOT button opens updates, in seconds.
+pub const UNLOCK_S: u32 = 120;
+/// Why an update is refused while they are locked.
+pub const LOCKED: &str = "Press the BOOT button to unlock OTA for 120 seconds";
+/// Why a boot partition change is refused while updates are locked.
+pub const ACTIVATION_LOCKED: &str =
+    "Press the BOOT button to unlock firmware activation for 120 seconds";
+
+/// Until when updates are open, in seconds since boot; 0 when they are not.
+static UNLOCKED_UNTIL: AtomicU32 = AtomicU32::new(0);
+
+fn now_s() -> u32 {
+    embassy_time::Instant::now().as_secs() as u32
+}
+
+/// A short press of the BOOT button: updates open for [`UNLOCK_S`].
+pub fn unlock_from_button() {
+    UNLOCKED_UNTIL.store(now_s() + UNLOCK_S, Ordering::Relaxed);
+    wlog!(Info, "ota", "updates unlocked for {} seconds", UNLOCK_S);
+}
+
+/// Closes updates at once (the button protection turned on).
+pub fn lock() {
+    UNLOCKED_UNTIL.store(0, Ordering::Relaxed);
+}
+
+/// Seconds before updates close again, 0 when they are closed.
+pub fn unlock_remaining_s() -> u32 {
+    UNLOCKED_UNTIL
+        .load(Ordering::Relaxed)
+        .saturating_sub(now_s())
+}
+
+/// Whether a firmware or web interface update, or a boot partition change, may start: the
+/// button protection is off, or the BOOT button was pressed in the last [`UNLOCK_S`] seconds.
+pub fn update_allowed() -> bool {
+    !crate::settings::with(|s| s.ota_button_required) || unlock_remaining_s() > 0
 }
 
 /// Whether an image is being written.
