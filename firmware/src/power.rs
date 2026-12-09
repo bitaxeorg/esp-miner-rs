@@ -97,6 +97,11 @@ const MIN_FREQUENCY_MHZ: f32 = 400.0;
 const PAUSED_FAN_PERCENT: f32 = 30.0;
 /// Periods without a chip temperature, the chips mining, after which the core power is cut.
 const TEMP_UNREADABLE_PERIODS: u32 = 10;
+/// Periods in a row the chips are above [`thermal::OVERHEAT_C`], mining, after which the core
+/// power is cut. A chip's temperature counts only once its bring-up is done: a BM1370's diode
+/// reaches the sensor only then, and the sensor reads anything while the chip is reset and
+/// brought up.
+const OVERHEAT_PERIODS: u32 = 3;
 
 enum State {
     Mining,
@@ -146,6 +151,7 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
     let mut reading = Default::default();
     let mut periods: u32 = 0;
     let mut unreadable: u32 = 0;
+    let mut overheated: u32 = 0;
     let mut last = Instant::now();
     loop {
         let event = select3(Timer::after(PERIOD), COMMAND.wait(), selftest::CHECK.wait()).await;
@@ -208,13 +214,20 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
 
         match state {
             State::Mining => {
-                let hot = temp > thermal::OVERHEAT_C || vr_temp.is_some_and(|t| t > VR_OVERHEAT_C);
+                overheated = if asic::chips_running() && temp > thermal::OVERHEAT_C {
+                    overheated + 1
+                } else {
+                    0
+                };
+                let hot =
+                    overheated >= OVERHEAT_PERIODS || vr_temp.is_some_and(|t| t > VR_OVERHEAT_C);
                 unreadable = if temp.is_nan() && asic::chips_running() {
                     unreadable + 1
                 } else {
                     0
                 };
                 if hot {
+                    overheated = 0;
                     // no test point survives an overheat: the cooled restart takes the settings
                     set_override(None);
                     power_off(&mut vcore).await;

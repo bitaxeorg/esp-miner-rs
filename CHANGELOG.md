@@ -27,6 +27,10 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - Auto-tune: a frequency both less efficient and slower at a core voltage than at the one below
   that passed is not tested at the higher ones; while its efficiency or its hashrate improves,
   they are still tested.
+- No false overheat when the chain is brought up again (by the auto-tune, or after a stopped hash
+  domain): the chips' temperature counts only once they run, and above 75 °C three seconds in a
+  row. A Gamma read up to 95.9 °C for an instant, which cut its power and saved its settings
+  lower, the fan in manual.
 - More room on the stack, 47 KiB instead of 39 KiB on a Gamma (the Debug publication and the
   self-test run from PSRAM), and a Stratum V1 session over TLS needs 39 KiB of it instead of 53:
   0.3.0 overflowed it there, and had 2 KiB to spare when the setup page saved the settings.
