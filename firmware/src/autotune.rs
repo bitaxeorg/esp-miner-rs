@@ -550,7 +550,7 @@ async fn test(settings: (u16, f32)) -> End {
                         wlog!(
                             Info,
                             "autotune",
-                            "{} MHz passed at two core voltages: not tested above {} mV",
+                            "{} MHz less efficient and slower at {} mV than below: not tested higher",
                             frequency,
                             voltage
                         );

@@ -247,24 +247,51 @@ fn points_go_row_by_row_and_a_failure_skips_the_rest_of_its_row() {
     assert_eq!(run.next_point(), None);
 }
 
+/// A point measured at `hashrate_ghs` and `power_w`.
+fn measured(hashrate_ghs: f32, power_w: f32) -> Cell {
+    Cell {
+        hashrate_ghs,
+        power_w,
+        ..done()
+    }
+}
+
 #[test]
-fn a_frequency_passed_at_two_core_voltages_is_not_tested_higher() {
+fn a_frequency_less_efficient_and_slower_at_a_higher_core_voltage_is_not_tested_higher() {
     let mut run = Run::new(small_config(), 1150, 525.0);
-    run.finish(0, 0, done());
-    run.finish(0, 1, done());
-    run.finish(0, 2, failed(Reason::Errors));
-    run.finish(1, 0, done());
-    // 490 MHz passed at 1100 and 1150 mV: not tested at 1200 mV
+    run.finish(0, 0, measured(1000.0, 18.0));
+    run.finish(0, 1, measured(1000.0, 19.0));
+    run.finish(0, 2, measured(1000.0, 18.0));
+    // 490 MHz less efficient and slower at 1150 mV than at 1100 mV: not tested at 1200 mV
+    run.finish(1, 0, measured(990.0, 18.5));
     assert_eq!(run.cells[6].state, CellState::Skipped);
-    run.finish(1, 1, failed(Reason::Errors));
-    run.finish(1, 2, done());
-    // 525 MHz passed once and failed once, 550 MHz passed once: both tested at 1200 mV
+    // 525 MHz less efficient but faster at 1150 mV: tested at 1200 mV
+    run.finish(1, 1, measured(1010.0, 19.5));
+    // 550 MHz more efficient at 1150 mV: tested at 1200 mV
+    run.finish(1, 2, measured(1000.0, 17.5));
     assert_eq!(run.next_point(), Some((2, 1)));
-    run.finish(2, 1, done());
-    run.finish(2, 2, done());
+    run.finish(2, 1, measured(1000.0, 19.4));
+    run.finish(2, 2, measured(1000.0, 18.1));
     assert_eq!(run.next_point(), None);
     assert_eq!(run.cells[7].state, CellState::Done);
     assert_eq!(run.cells[8].state, CellState::Done);
+}
+
+#[test]
+fn the_point_is_compared_with_the_nearest_core_voltage_below_that_passed() {
+    let mut config = small_config();
+    config.voltages = Vec::from_slice(&[1100, 1150, 1200, 1250]).unwrap();
+    let run_with = |last: Cell| {
+        let mut run = Run::new(config.clone(), 1150, 525.0);
+        run.finish(0, 0, measured(1000.0, 18.0));
+        run.finish(1, 0, failed(Reason::Errors));
+        run.finish(2, 0, last);
+        run.cells[9].state
+    };
+    // against 1100 mV, the failed 1150 mV left out
+    assert_eq!(run_with(measured(990.0, 18.5)), CellState::Skipped);
+    assert_eq!(run_with(measured(1005.0, 18.5)), CellState::Pending);
+    assert_eq!(run_with(measured(1000.0, 17.5)), CellState::Pending);
 }
 
 #[test]

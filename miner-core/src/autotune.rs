@@ -294,8 +294,8 @@ pub enum CellState {
     Done = 2,
     /// Abandoned, for its reason.
     Failed = 3,
-    /// Not tested: a lower frequency of its core voltage failed, or its frequency passed at two
-    /// lower core voltages.
+    /// Not tested: a lower frequency of its core voltage failed, or its frequency got less
+    /// efficient and slower between two lower core voltages.
     Skipped = 4,
     /// Cut short by the end of the test (stopped, or a restart).
     Interrupted = 5,
@@ -566,9 +566,10 @@ impl Run {
     }
 
     /// Records the result of point (`v`, `f`). A failed point ends its row: the higher frequencies
-    /// of its core voltage are skipped. A frequency that has passed at two core voltages ends its
-    /// column: a higher core voltage would only cost more power for the same hashrate, so the
-    /// higher core voltages of that frequency are skipped.
+    /// of its core voltage are skipped. A point both less efficient (more J/TH) and slower (fewer
+    /// GH/s) than the nearest core voltage below that passed at its frequency ends its column: the
+    /// higher core voltages of that frequency are skipped. While either improves, they are still
+    /// tested: a best point may lie above.
     pub fn finish(&mut self, v: usize, f: usize, cell: Cell) {
         let i = self.index(v, f);
         self.cells[i] = cell;
@@ -585,10 +586,15 @@ impl Run {
                 }
             }
             CellState::Done => {
-                let passed = (0..=v)
-                    .filter(|&below| self.cells[below * width + f].state == CellState::Done)
-                    .count();
-                if passed >= 2 {
+                let below = (0..v)
+                    .rev()
+                    .find(|&b| self.cells[b * width + f].state == CellState::Done);
+                let worse = below.is_some_and(|b| {
+                    let below = &self.cells[b * width + f];
+                    cell.efficiency_j_th() > below.efficiency_j_th()
+                        && cell.hashrate_ghs < below.hashrate_ghs
+                });
+                if worse {
                     for above in v + 1..self.config.voltages.len() {
                         skip(&mut self.cells, above * width + f);
                     }
