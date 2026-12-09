@@ -7,6 +7,8 @@ use serde::Deserialize;
 pub const PROTOCOL_V1: &str = "SV1";
 pub const PROTOCOL_V2: &str = "SV2";
 pub const PROTOCOL_DATUM: &str = "DATUM";
+/// Stratum Local, a Bitcoin node's server on the local network.
+pub const PROTOCOL_SL: &str = "SL";
 
 /// The DATUM pool's public key when the settings have none: OCEAN's.
 pub const DATUM_DEFAULT_POOL_KEY: &str = "f21f2f0ef0aa1970468f22bad9bb7f4535146f8e4a8f646bebc93da3d89b1406f40d032f09a417d94dc068055df654937922d2c89522e3e8f6f0e649de473003";
@@ -62,6 +64,12 @@ pub struct PoolConfig {
     /// DATUM: the miner's coinbase tag; empty for [`DATUM_DEFAULT_TAG`].
     #[serde(rename = "datumCoinbaseTag", default)]
     pub datum_coinbase_tag: String<64>,
+    /// Stratum Local: the miner's text in the coinbases that have room for it.
+    #[serde(rename = "graffiti", default)]
+    pub graffiti: String<100>,
+    /// Stratum Local: the address the coinbase pays what the template leaves to the miner.
+    #[serde(rename = "payoutAddress", default)]
+    pub payout_address: String<128>,
 }
 
 fn yes() -> bool {
@@ -103,13 +111,19 @@ impl PoolConfig {
         self.protocol.eq_ignore_ascii_case(PROTOCOL_DATUM)
     }
 
-    /// A Stratum V1 session in the clear to a host outside the local network: anyone on the way
-    /// can read and change it, and send the hashrate elsewhere. Stratum V2 and DATUM encrypt
-    /// theirs.
+    /// The pool is a Stratum Local server.
+    pub fn is_sl(&self) -> bool {
+        self.protocol.eq_ignore_ascii_case(PROTOCOL_SL)
+    }
+
+    /// A Stratum V1 or Stratum Local session in the clear to a host outside the local network:
+    /// anyone on the way can read and change it, and send the hashrate elsewhere. Stratum V2 and
+    /// DATUM encrypt theirs; Stratum Local, made for the local network, always runs in the
+    /// clear.
     pub fn is_insecure(&self) -> bool {
         !self.is_sv2()
             && !self.is_datum()
-            && self.tls == 0
+            && (self.tls == 0 || self.is_sl())
             && !crate::web::is_local_host(self.host())
     }
 
@@ -117,6 +131,8 @@ impl PoolConfig {
     pub fn mode(&self) -> &'static str {
         if self.is_datum() {
             PROTOCOL_DATUM
+        } else if self.is_sl() {
+            "Stratum Local"
         } else if !self.is_sv2() {
             PROTOCOL_V1
         } else if self.sv2_channel_type.eq_ignore_ascii_case("standard") {
@@ -312,5 +328,8 @@ mod tests {
         assert!(!pool("DATUM", "datum-beta1.mine.ocean.xyz", 0).is_insecure());
         assert!(!pool("SV1", "192.168.1.81", 0).is_insecure());
         assert!(!pool("SV1", "pool.local", 0).is_insecure());
+        // Stratum Local always runs in the clear, its TLS setting aside
+        assert!(pool("SL", "sl.example", 1).is_insecure());
+        assert!(!pool("SL", "192.168.1.81", 0).is_insecure());
     }
 }

@@ -103,6 +103,16 @@ async fn main(spawner: Spawner) -> ! {
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
     flash::init(peripherals.FLASH).await;
+    // The SHA accelerator, through the work queue that hashes for `esp_hal::sha::Sha256Context`
+    // (the merkle roots of Stratum Local)
+    let sha = mk_static!(
+        esp_hal::sha::ShaBackend<'static>,
+        esp_hal::sha::ShaBackend::new(peripherals.SHA)
+    );
+    mk_static!(
+        esp_hal::sha::ShaWorkQueueDriver<'static, 'static>,
+        sha.start()
+    );
     settings::load().await;
     autotune::load().await;
     web::www::init().await;

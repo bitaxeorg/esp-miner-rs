@@ -104,7 +104,7 @@ impl<State, PathParameters> Layer<State, PathParameters> for OriginCheck {
 }
 
 /// The members of a pool entry the API shows, with their values when the entry lacks them.
-const POOL_DEFAULTS: [(&str, &str); 14] = [
+const POOL_DEFAULTS: [(&str, &str); 16] = [
     ("stratumProtocol", "\"SV1\""),
     ("stratumURL", "\"\""),
     ("stratumPort", "3333"),
@@ -119,6 +119,8 @@ const POOL_DEFAULTS: [(&str, &str); 14] = [
     ("stratumV2ChannelType", "\"extended\""),
     ("stratumV2AuthorityPubkey", "\"\""),
     ("stratumV2RequireAuth", "false"),
+    ("graffiti", "\"\""),
+    ("payoutAddress", "\"\""),
 ];
 
 /// Calls `f` with each member of a pool entry, (name, raw value): those it has, then the
@@ -158,7 +160,8 @@ fn write_pool<W: core::fmt::Write>(
 }
 
 /// The legacy fields of the primary and fallback pools: `prefix` + member name, e.g.
-/// `fallbackStratumURL`. An empty slot gives the defaults.
+/// `fallbackStratumURL`, and `fallback` + a member not named `stratum…`, e.g.
+/// `fallbackGraffiti`. An empty slot gives the defaults.
 fn write_legacy_pool<W: core::fmt::Write>(json: &mut JsonWriter<W>, prefix: &str, entry: &str) {
     pool_members(entry, |name, value| {
         if name == "stratumPassword" || name == "stratumV2RequireAuth" || name.starts_with("datum")
@@ -166,16 +169,17 @@ fn write_legacy_pool<W: core::fmt::Write>(json: &mut JsonWriter<W>, prefix: &str
             return;
         }
         let mut full = heapless::String::<48>::new();
-        match prefix {
-            "" => {
+        match (prefix, name.strip_prefix("stratum")) {
+            ("", _) => {
                 let _ = full.push_str(name);
             }
-            _ => {
-                let _ = write!(
-                    full,
-                    "{prefix}{}",
-                    name.strip_prefix("stratum").unwrap_or(name)
-                );
+            (_, Some(rest)) => {
+                let _ = write!(full, "{prefix}{rest}");
+            }
+            (_, None) => {
+                let mut chars = name.chars();
+                let first = chars.next().map_or(' ', |c| c.to_ascii_uppercase());
+                let _ = write!(full, "fallback{first}{}", chars.as_str());
             }
         }
         json.key(&full).raw(value);

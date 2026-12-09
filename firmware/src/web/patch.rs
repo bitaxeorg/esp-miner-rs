@@ -76,6 +76,8 @@ pub fn pool_entry(
     let mut node_user = String::new();
     let mut node_password: Option<String> = None;
     let mut datum_tag = String::new();
+    let mut graffiti = String::new();
+    let mut payout_address = String::new();
     for member in members(raw) {
         let (key, value) = member.map_err(|_| ())?;
         let name = &key[1..key.len() - 1];
@@ -85,8 +87,8 @@ pub fn pool_entry(
             "stratumPort" => port = Some(integer(value, 1, 65535)?),
             "stratumUser" => user = Some(string(value, 1, 255)?),
             "stratumProtocol" => {
-                protocol = string(value, 3, 5)?;
-                if !["SV1", "SV2", "DATUM"].contains(&protocol.as_str()) {
+                protocol = string(value, 2, 5)?;
+                if !["SV1", "SV2", "DATUM", "SL"].contains(&protocol.as_str()) {
                     return Err(());
                 }
             }
@@ -123,6 +125,8 @@ pub fn pool_entry(
             "datumNodeUser" => node_user = string(value, 0, 64)?,
             "datumNodePassword" => node_password = Some(string(value, 0, 64)?),
             "datumCoinbaseTag" => datum_tag = string(value, 0, 64)?,
+            "graffiti" => graffiti = string(value, 0, 100)?,
+            "payoutAddress" => payout_address = string(value, 0, 128)?,
             _ => {}
         }
     }
@@ -163,6 +167,8 @@ pub fn pool_entry(
         .field_str("datumNodeUser", &node_user)
         .field_str("datumNodePassword", &node_password)
         .field_str("datumCoinbaseTag", &datum_tag)
+        .field_str("graffiti", &graffiti)
+        .field_str("payoutAddress", payout_address.trim())
         .end_object();
     json.finish().map_err(|_| ())?;
     Ok((id, out))

@@ -35,6 +35,7 @@ pub mod sntp;
 pub mod spiffs;
 pub mod stats;
 pub mod stratum_line;
+pub mod stratum_local;
 pub mod sv2;
 pub mod thermal;
 pub mod timing;

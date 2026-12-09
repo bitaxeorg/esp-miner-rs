@@ -126,6 +126,7 @@ smoltcp = { version = "0.13.0", default-features = false, features = [
 ] }
 static_cell = { version = "2.1.1", features = ["nightly"] }
 stratum-v1 = { version = "0.6.0", features = ["defmt", "alloc"] }
+stratum-local = { git = "https://github.com/GPTechinno/stratum-local-rs", branch = "hardware-sha256", default-features = false, features = ["miner", "embedded-io-async", "defmt"] }
 tmp1075 = { version = "0.2.0", default-features = false, optional = true, features = [
     "async",
 ] }

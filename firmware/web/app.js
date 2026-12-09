@@ -1132,7 +1132,7 @@ function poolEntry(form) {
   const data = new FormData(form);
   const text = (name) => String(data.get(name) ?? "").trim();
   const number = (name) => Number(text(name) || 0);
-  let url = text("stratumURL").replace(/^[a-z+]+:\/\//i, "");
+  let url = text("stratumURL").replace(/^[a-z0-9+.-]+:\/\//i, "");
   let port = number("stratumPort");
   const match = url.match(/^(.*):(\d+)$/);
   if (match) { url = match[1]; port = Number(match[2]); }
@@ -1156,6 +1156,8 @@ function poolEntry(form) {
     datumNodeUser: String(data.get("datumNodeUser") ?? ""),
     datumNodePassword: String(data.get("datumNodePassword") ?? ""),
     datumCoinbaseTag: text("datumCoinbaseTag"),
+    payoutAddress: text("payoutAddress"),
+    graffiti: String(data.get("graffiti") ?? ""),
   };
 }
 // saves a pool form; its error, or null

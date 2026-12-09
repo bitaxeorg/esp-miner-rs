@@ -3,6 +3,7 @@
 
 #[cfg(feature = "datum")]
 mod datum;
+mod local;
 mod sv2;
 #[cfg(feature = "tls")]
 pub(crate) mod tls;
@@ -125,6 +126,12 @@ pub(crate) enum SessionError {
     NoCertificate,
     /// A TLS pool, on a firmware without TLS.
     NoTls,
+    /// A Stratum Local server broke the protocol, or the connection was lost: what went wrong.
+    Local(&'static str),
+    /// The Stratum Local server refused the session, and why.
+    Refused(String<64>),
+    /// The Stratum Local payout address is not an address.
+    PayoutAddress,
 }
 
 impl defmt::Format for SessionError {
@@ -154,6 +161,9 @@ impl defmt::Format for SessionError {
             Self::Tls(e) => defmt::write!(fmt, "TLS error: {}", e),
             Self::NoCertificate => defmt::write!(fmt, "no valid TLS certificate"),
             Self::NoTls => defmt::write!(fmt, "this firmware has no TLS"),
+            Self::Local(what) => defmt::write!(fmt, "stratum local: {}", what),
+            Self::Refused(why) => defmt::write!(fmt, "session refused: {}", why.as_str()),
+            Self::PayoutAddress => defmt::write!(fmt, "invalid payout address"),
         }
     }
 }
@@ -183,6 +193,9 @@ impl core::fmt::Display for SessionError {
             Self::Tls(e) => write!(f, "TLS error: {e:?}"),
             Self::NoCertificate => f.write_str("no valid TLS certificate"),
             Self::NoTls => f.write_str("this firmware has no TLS"),
+            Self::Local(what) => write!(f, "stratum local: {what}"),
+            Self::Refused(why) => write!(f, "session refused: {why}"),
+            Self::PayoutAddress => f.write_str("invalid payout address"),
         }
     }
 }
@@ -345,6 +358,8 @@ pub async fn pool_task(
                 #[cfg(not(feature = "datum"))]
                 let ended = Err::<Infallible, _>(SessionError::NoDatum);
                 ended
+            } else if pool.is_sl() {
+                local::session(stack, rx, tx, pool, &mut authorized).await
             } else if pool.is_sv2() {
                 sv2::session(stack, rx, tx, pool, &mut authorized).await
             } else {

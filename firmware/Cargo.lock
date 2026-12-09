@@ -1854,6 +1854,7 @@ dependencies = [
  "smoltcp",
  "ssd1306",
  "static_cell",
+ "stratum-local",
  "stratum-v1",
  "tmp1075",
  "tps546",
@@ -2841,6 +2842,7 @@ dependencies = [
  "common_messages_sv2",
  "datum-client",
  "defmt 1.2.0",
+ "digest 0.11.3",
  "embedded-bitcoin-rpc",
  "embedded-io-async 0.7.0",
  "framing_sv2",
@@ -2853,6 +2855,7 @@ dependencies = [
  "rand_core 0.6.4",
  "serde",
  "serde-json-core 0.7.0",
+ "stratum-local",
 ]
 
 [[package]]
@@ -3829,6 +3832,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0530892bb4fa575ee0da4b86f86c667132a94b74bb72160f58ee5a4afec74c23"
 dependencies = [
  "portable-atomic",
+]
+
+[[package]]
+name = "stratum-local"
+version = "0.3.0"
+source = "git+https://github.com/GPTechinno/stratum-local-rs?branch=hardware-sha256#4f83d90e755fab7f85df6b976e8b11e526f30f9c"
+dependencies = [
+ "defmt 1.2.0",
+ "digest 0.11.3",
+ "embedded-io-async 0.7.0",
+ "sha2 0.11.1",
 ]
 
 [[package]]
