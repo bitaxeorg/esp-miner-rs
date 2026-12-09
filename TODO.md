@@ -74,8 +74,8 @@ labels and formats, not its exact look.
 - **Update**: the release check and the integrity check look up `bitaxeorg/esp-miner-rs` on
   GitHub, asset `esp-miner-rs-bitaxe-<board>.bin`, tag `<version>` or `v<version>`; the Update
   button beside a newer release (an esp-miner-rs extension, `POST /api/system/OTA/github`) has the
-  device download it itself, checked in bitaxe-emu only so far (the boards got 0.4.0, the first
-  release with it, by upload). The custom web interface (`useCustomWWW`, `OTAWWW`) serves a SPIFFS image of
+  device download it itself, checked in bitaxe-emu and on a board (2026-12-09, by the
+  maintainer). The custom web interface (`useCustomWWW`, `OTAWWW`) serves a SPIFFS image of
   ESP-Miner's layout (64-byte names); checked with AxeOS 2.14.2's `www.bin`, which runs on the
   API.
 - **Swarm**: AxeOS's list and grid views, refresh interval (5–30 s) and edit modal's settings;
@@ -144,10 +144,9 @@ labels and formats, not its exact look.
 - **mDNS**: on the LAN (2026-12-09, the four boards on 0.4.0) `<hostname>.local` resolves and
   `avahi-browse` finds the `_http._tcp` service with its TXT records (IPv4). The `_axeos` subtype
   was found by none: edge-mdns 0.8 pointed its PTR at `_axeos.<instance>._http._tcp.local`
-  instead of the instance; edge-mdns 0.9 points it at the instance (checked on the host, not yet
-  on a board). The name check before answering
-  (a one-shot query, then `-xxxx` from the MAC on a conflict, as AxeOS) has not met a conflict
-  yet.
+  instead of the instance; edge-mdns 0.9 points it at the instance, and `avahi-browse` finds
+  the Ultra 202 on `main` through it (2026-12-09). The name check before answering (a one-shot
+  query, then `-xxxx` from the MAC on a conflict, as AxeOS) has not met a conflict yet.
 
 ### Before a release
 
