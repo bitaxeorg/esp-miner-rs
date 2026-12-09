@@ -31,7 +31,7 @@ ds4432 = { version = "0.3.1", default-features = false, optional = true, feature
 ] }
 edge-captive = { version = "0.8.0", default-features = false, features = ["io"] }
 edge-dhcp = { version = "0.8.0", default-features = false, features = ["defmt", "io"] }
-edge-mdns = { version = "0.8.0", default-features = false, features = ["defmt", "io"] }
+edge-mdns = { version = "0.9.0", default-features = false, features = ["defmt", "io"] }
 edge-nal = "0.7.0"
 edge-nal-embassy = { version = "0.9.0", default-features = false, features = [
     "defmt",

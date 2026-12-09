@@ -148,8 +148,9 @@ labels and formats, not its exact look.
 
 - **mDNS**: on the LAN (2026-12-09, the four boards on 0.4.0) `<hostname>.local` resolves and
   `avahi-browse` finds the `_http._tcp` service with its TXT records (IPv4). The `_axeos` subtype
-  is found by none: edge-mdns 0.8 points its PTR at `_axeos.<instance>._http._tcp.local` instead
-  of the instance (fixed in edge-mdns 0.9, see **Dependencies**). The name check before answering
+  was found by none: edge-mdns 0.8 pointed its PTR at `_axeos.<instance>._http._tcp.local`
+  instead of the instance; edge-mdns 0.9 points it at the instance (checked on the host, not yet
+  on a board). The name check before answering
   (a one-shot query, then `-xxxx` from the MAC on a conflict, as AxeOS) has not met a conflict
   yet.
 
@@ -169,7 +170,3 @@ labels and formats, not its exact look.
   to 0.10.0 on 2026-11-10 (`055707693`), its crypto since on `embassy-crypto` by git. Once a
   release carries it, bump embedded-tls and our `rsa` together (the handshake's RSA-PSS check in
   `pool/tls.rs` then follows 0.10's API); ours alone would leave embedded-tls's 0.9 in the lock.
-- **edge-mdns 0.9**: 0.8 answers a subtype's PTR (`_axeos._sub._http._tcp.local`) with
-  `_axeos.<instance>._http._tcp.local`, a name of its own, where DNS-SD wants the instance, so
-  service browsers ignore it; sysgrok/edge-net #116 (`39dc032`, "emit standard subtype PTR",
-  with an API simplification) fixed it, released in edge-mdns 0.9.0 (2026-11-28).

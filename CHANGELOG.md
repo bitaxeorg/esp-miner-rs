@@ -19,6 +19,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 
 - Self-test: the GammaTurbo 801 passes with up to 10 W above its 36 W power target instead of 3 W,
   as ESP-Miner's `master`.
+- mDNS: the `_axeos` service subtype points at the board's web interface, so that a browser of
+  `_axeos._sub._http._tcp` finds it (`edge-mdns` 0.9).
 
 ## 0.4.0 - 2026-12-09
 
