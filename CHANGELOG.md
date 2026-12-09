@@ -26,6 +26,9 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - The setup access point serves one plain page with the network settings, without scripts; the
   API and `/recovery` stay there.
 - Licensed under GPL-3.0-or-later instead of MIT OR Apache-2.0.
+- Debug (Logs page): the ASIC hard reset and all its registers read, then published by the board
+  itself, anonymously, to esp-miner-rs-debug, once for each version of the debug report (1: the
+  register dump).
 
 ## 0.2.0 - 2026-12-07
 

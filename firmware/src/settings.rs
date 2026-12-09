@@ -47,6 +47,9 @@ pub struct Settings {
     pub temp_target: u16,
     /// Set when the core power was cut on overheat: the chips stay off until it is cleared.
     pub overheat_mode: bool,
+    /// The version of the last debug report the device published, 0 for none: each version is
+    /// published once (`debug`). Not in the API.
+    pub debug_report: u16,
     /// Seconds between statistics samples, 0 for none.
     pub stats_frequency: u16,
     /// Best share difficulty ever.
@@ -120,6 +123,7 @@ impl Settings {
             min_fan_speed: 25,
             temp_target: 60,
             overheat_mode: false,
+            debug_report: 0,
             stats_frequency: 0,
             best_diff: 0,
             total_uptime: 0,
@@ -206,6 +210,7 @@ fn for_each(s: &Settings, mut f: impl FnMut(&str, Value)) {
     f("minfanspeed", Value::U16(s.min_fan_speed));
     f("temptarget", Value::U16(s.temp_target));
     f("overheat_mode", Value::Bool(s.overheat_mode));
+    f("debug_report", Value::U16(s.debug_report));
     f("statsFrequency", Value::U16(s.stats_frequency));
     f("bestdiff", Value::U64(s.best_diff));
     f("total_uptime", Value::U64(s.total_uptime));
@@ -477,6 +482,7 @@ fn set_u16(s: &mut Settings, key: &str, v: u16) {
         "minfanspeed" => s.min_fan_speed = v,
         "temptarget" => s.temp_target = v,
         "overheat_mode" => s.overheat_mode = v != 0,
+        "debug_report" => s.debug_report = v,
         "statsFrequency" => s.stats_frequency = v,
         "selftest" => s.self_test = v != 0,
         "use_custom_www" => s.use_custom_www = v != 0,

@@ -41,6 +41,8 @@ pub const ROOTS: [&[u8]; 15] = [
 const READ_RECORD: usize = 16_640;
 /// The records the miner sends: its messages are short.
 const WRITE_RECORD: usize = 4096;
+/// The memory a session's record buffers take.
+pub const BUFFERS: usize = READ_RECORD + WRITE_RECORD;
 
 /// The wall clock, for the certificates' validity.
 struct WallClock;

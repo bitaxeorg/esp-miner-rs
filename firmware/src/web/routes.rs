@@ -108,6 +108,13 @@ fn route<'a, R: Read + 'a, W: ResponseWriter<Error = R::Error> + 'a>(
         ("GET", "/fragment/logs") => Box::pin(query(r, w, pages::logs_live)),
         ("GET", "/fragment/system") => Box::pin(reply(r, w, pages::system_live)),
         ("GET", "/fragment/wifi-scan") => Box::pin(reply(r, w, pages::wifi_scan)),
+        ("GET", "/fragment/debug") => Box::pin(reply(r, w, pages::debug_live)),
+        // the Logs page's Debug button: htmx's request header, which another site's page cannot
+        // send without a preflight this server does not answer
+        ("POST", "/debug") => {
+            let button = r.parts.headers().get("HX-Request").is_some();
+            Box::pin(reply(r, w, move || pages::debug_start(button)))
+        }
         // static files
         ("GET", "/htmx.min.js") => Box::pin(reply(r, w, assets::htmx)),
         ("GET", "/style.css") => Box::pin(reply(r, w, assets::style)),

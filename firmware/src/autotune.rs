@@ -140,6 +140,9 @@ pub fn start(body: &str) -> Result<(), StartError> {
     if chips == 0 {
         return Err(refused("No ASIC found yet"));
     }
+    if crate::debug::running() {
+        return Err(refused("A debug report is being made"));
+    }
     if BUSY
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()

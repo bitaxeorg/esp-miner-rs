@@ -18,7 +18,7 @@ use bm13xx_protocol::{
 };
 use defmt::{debug, error, info, warn};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, mutex::Mutex};
-use embassy_time::{Delay, Duration, Instant, Timer};
+use embassy_time::{with_deadline, with_timeout, Delay, Duration, Instant, Timer};
 use esp_hal::{
     gpio::Output,
     uart::{self, Uart},
@@ -30,13 +30,14 @@ use miner_core::{
     hashrate::{DomainWatch, HashCounters, HashrateMeter},
     job::{JobBook, MiningJob},
     midstate::{self, MAX_MIDSTATES},
+    regdump::{Dump, TxLog, PASSES, RX_MAX},
     scoreboard::Entry,
     share::{check_nonce, Share},
     timing::{asic_difficulty, job_interval_ms},
 };
 
 use crate::{
-    board,
+    board, debug,
     pool::{CLEAN_JOBS, JOBS, POOL_DIFFICULTY, SHARES, VERSION_MASK_REQUEST},
     power::{self, NEW_FREQUENCY, POWER_READY, RESTART_CHAIN},
     stats,
@@ -50,6 +51,11 @@ const RETRY_DELAY: Duration = Duration::from_secs(5);
 const RESET_DURATION: Duration = Duration::from_millis(100);
 /// Baudrate of the chips after a reset.
 const DEFAULT_BAUDRATE: u32 = 115_200;
+/// A register dump: how long the UART is left alone after the chips leave reset, how long the
+/// answer to a register read is waited for, and the quiet that ends it.
+const UART_SETTLE: Duration = Duration::from_millis(20);
+const ANSWER_TIMEOUT: Duration = Duration::from_millis(30);
+const ANSWER_GAP: Duration = Duration::from_millis(5);
 /// Enough for the 16 or 32 job ids the chain cycles through.
 const JOB_IDS: usize = 32;
 /// The hashrate is measured over 1 minute (6 buckets of 10 s), 10 minutes (60 of 10 s) and 1
@@ -79,12 +85,31 @@ type ChainError = bm13xx_chain::Error<UartError, Infallible, Infallible>;
 pub struct AsicUart {
     uart: Uart<'static, Async>,
     config: uart::Config,
+    /// The frames written, while a register dump records them.
+    frames: Option<TxLog>,
 }
 
 impl AsicUart {
     /// `config` must be the configuration `uart` was created with.
     pub fn new(uart: Uart<'static, Async>, config: uart::Config) -> Self {
-        Self { uart, config }
+        Self {
+            uart,
+            config,
+            frames: None,
+        }
+    }
+
+    fn baudrate(&self) -> u32 {
+        self.config.baudrate()
+    }
+
+    /// Records the frames written from now on into `frames`, until `stop_recording`.
+    fn record(&mut self, frames: TxLog) {
+        self.frames = Some(frames);
+    }
+
+    fn stop_recording(&mut self) -> Option<TxLog> {
+        self.frames.take()
     }
 
     fn set_baudrate(&mut self, baudrate: u32) {
@@ -113,7 +138,12 @@ impl embedded_io::ReadReady for AsicUart {
 
 impl embedded_io_async::Write for AsicUart {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        embedded_io_async::Write::write(&mut self.uart, buf).await
+        let written = embedded_io_async::Write::write(&mut self.uart, buf).await?;
+        let baudrate = self.baudrate();
+        if let Some(frames) = self.frames.as_mut() {
+            frames.record(Instant::now().as_millis(), baudrate, &buf[..written]);
+        }
+        Ok(written)
     }
 
     async fn flush(&mut self) -> Result<(), Self::Error> {
@@ -259,6 +289,10 @@ pub async fn asic_task(mut uart: AsicUart, mut reset: Output<'static>) {
         POWER_READY.wait().await;
         while power::mining() {
             RESTART_CHAIN.reset();
+            if debug::take_dump_request() {
+                run_dump(&mut uart, &mut reset).await;
+                continue;
+            }
             let result = run_chain(&mut uart, &mut reset).await;
             CHIPS_RUNNING.store(false, Ordering::Relaxed);
             if result.is_err() || power::mining() {
@@ -271,6 +305,7 @@ pub async fn asic_task(mut uart: AsicUart, mut reset: Output<'static>) {
                 Timer::after(RETRY_DELAY).await;
             }
         }
+        debug::drop_request();
         reset.set_low();
         status::update(|s| {
             s.hashrate_ghs = 0.0;
@@ -279,6 +314,180 @@ pub async fn asic_task(mut uart: AsicUart, mut reset: Output<'static>) {
             s.asic_status = None;
         });
     }
+}
+
+/// A chain on the shared UART, the chips' NRST its reset.
+type AsicChain<'a, 'u, 'r> =
+    Chain<board::Asic, SharedUart<'a, 'u>, NoBusy, &'r mut Output<'static>, Delay>;
+
+/// Brings an enumerated chain up to mine at `frequency`, the chips' difficulty at `difficulty`.
+async fn configure(
+    chain: &mut AsicChain<'_, '_, '_>,
+    frequency: f32,
+    difficulty: u32,
+) -> Result<(), ChainError> {
+    chain.set_domain_cnt(board::VOLTAGE_DOMAINS);
+    chain.init(difficulty).await?;
+    chain.change_baudrate(board::ASIC_BAUDRATE).await?;
+    chain.reset_all_cores().await?;
+    chain.set_hash_freq(hertz(frequency)).await?;
+    if board::HW_VERSION_ROLLING {
+        chain.enable_version_rolling(VERSION_MASK_REQUEST).await?;
+    }
+    Ok(())
+}
+
+/// The register dump the Logs page asks for: the chips hard reset and every register address read
+/// twice, then the chain brought up as for mining with the frames it is sent recorded, and every
+/// address read twice again. Mining starts over after it.
+async fn run_dump(uart: &mut AsicUart, reset: &mut Output<'static>) {
+    CHIPS_RUNNING.store(false, Ordering::Relaxed);
+    let Some(mut dump) = debug::new_dump() else {
+        wlog!(Error, "asic", "register dump: no memory left for it");
+        debug::dumped(Err("no memory left for the register dump"));
+        return;
+    };
+    wlog!(Info, "asic", "register dump: hard resetting the ASIC");
+    reset.set_low();
+    uart.set_baudrate(DEFAULT_BAUDRATE);
+    Timer::after(RESET_DURATION).await;
+    reset.set_high();
+    Timer::after(RESET_DURATION + UART_SETTLE).await;
+    let reset_frequency = board::Asic::default().hash_freq().to_raw() as f32 / 1e6;
+    let mut ok = true;
+    for pass in 0..PASSES {
+        ok = ok && scan(uart, &mut dump, "reset", pass, reset_frequency).await;
+    }
+    if ok {
+        let frequency = power::target().1;
+        if let Some(frames) = dump.take_tx() {
+            uart.record(frames);
+        }
+        let init = {
+            let shared = Mutex::<NoopRawMutex, _>::new(&mut *uart);
+            match Chain::enumerate(
+                board::Asic::default(),
+                SharedUart(&shared),
+                NoBusy,
+                &mut *reset,
+                Delay,
+            )
+            .await
+            {
+                Ok(mut chain) => {
+                    let difficulty = difficulty_for(frequency, chain.asic_cnt);
+                    configure(&mut chain, frequency, difficulty)
+                        .await
+                        .map(|()| chain.asic_cnt)
+                }
+                Err(e) => Err(e),
+            }
+        };
+        if let Some(frames) = uart.stop_recording() {
+            dump.put_tx(frames);
+        }
+        match init {
+            Ok(chips) => {
+                dump.set_init("ok", chips as u8);
+                for pass in 0..PASSES {
+                    ok = ok && scan(uart, &mut dump, "init", pass, frequency).await;
+                }
+            }
+            Err(e) => {
+                wlog!(
+                    Warn,
+                    "asic",
+                    "register dump: the chain did not come up: {:?}",
+                    e
+                );
+                dump.set_init(&status_text(format_args!("Chain error: {e:?}")), 0);
+            }
+        }
+    }
+    if ok {
+        dump.state = miner_core::regdump::State::Done;
+        wlog!(Info, "asic", "register dump done");
+        debug::dumped(Ok(dump));
+    } else {
+        wlog!(Warn, "asic", "register dump failed: {}", dump.error);
+        debug::dumped(Err("the register dump failed"));
+    }
+}
+
+/// Reads every register address on the whole chain into a new scan of `dump`, the chips at
+/// `frequency` MHz; false when it has no room for one.
+async fn scan(
+    uart: &mut AsicUart,
+    dump: &mut Dump,
+    stage: &'static str,
+    pass: u8,
+    frequency: f32,
+) -> bool {
+    let core_voltage_mv = status::with(|s| s.vcore_v).map_or(0, |v| (v * 1000.0 + 0.5) as i32);
+    if !dump.begin_scan(stage, pass, uart.baudrate(), core_voltage_mv, frequency) {
+        dump.error = "no room for another scan";
+        return false;
+    }
+    let mut rx = [0u8; RX_MAX];
+    for reg in 0..=255u8 {
+        let received = read_register(uart, reg, dump.expected(), &mut rx).await;
+        dump.record(reg, &rx[..received]);
+    }
+    if let Some(found) = dump.summary() {
+        wlog!(
+            Info,
+            "asic",
+            "register dump: {} pass {}: {} baud, {} chip(s), chip id {:04x}, {}-byte frames, {} of 256 addresses answered",
+            stage,
+            pass,
+            found.baud,
+            found.chip_count,
+            found.chip_id,
+            found.frame_length,
+            found.answered
+        );
+    }
+    true
+}
+
+/// Reads register `reg` on every chip: the bytes the chain answers, `expected` of them waited for
+/// at first, then whatever follows without a gap.
+async fn read_register(
+    uart: &mut AsicUart,
+    reg: u8,
+    expected: usize,
+    rx: &mut [u8; RX_MAX],
+) -> usize {
+    use embedded_io_async::{Read, Write};
+    // what came before
+    while let Ok(true) = embedded_io::ReadReady::read_ready(uart) {
+        if !matches!(uart.read(rx).await, Ok(n) if n > 0) {
+            break;
+        }
+    }
+    let command = miner_core::regdump::read_command(reg);
+    if uart.write_all(&command).await.is_err() || uart.flush().await.is_err() {
+        return 0;
+    }
+    let mut received = 0;
+    let deadline = Instant::now() + ANSWER_TIMEOUT;
+    let expected = expected.min(RX_MAX);
+    while received < expected {
+        match with_deadline(deadline, uart.read(&mut rx[received..expected])).await {
+            Ok(Ok(n)) if n > 0 => received += n,
+            _ => break,
+        }
+    }
+    if received == 0 {
+        return 0;
+    }
+    while received < RX_MAX {
+        match with_timeout(ANSWER_GAP, uart.read(&mut rx[received..])).await {
+            Ok(Ok(n)) if n > 0 => received += n,
+            _ => break,
+        }
+    }
+    received
 }
 
 async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(), ChainError> {
@@ -299,18 +508,11 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
         Timer::after(RETRY_DELAY).await;
         return Ok(());
     }
-    chain.set_domain_cnt(board::VOLTAGE_DOMAINS);
     // a nonce every 1.5 to 3 seconds at the hashrate the chain will have
     let difficulty = difficulty_for(frequency, chain.asic_cnt);
     ASIC_DIFFICULTY.store(difficulty, Ordering::Relaxed);
     wlog!(Info, "asic", "ASIC difficulty {}", difficulty);
-    chain.init(difficulty).await?;
-    chain.change_baudrate(board::ASIC_BAUDRATE).await?;
-    chain.reset_all_cores().await?;
-    chain.set_hash_freq(hertz(frequency)).await?;
-    if board::HW_VERSION_ROLLING {
-        chain.enable_version_rolling(VERSION_MASK_REQUEST).await?;
-    }
+    configure(&mut chain, frequency, difficulty).await?;
     let mut expected = chain.theoretical_hashrate_ghs() as f32;
     wlog!(
         Info,

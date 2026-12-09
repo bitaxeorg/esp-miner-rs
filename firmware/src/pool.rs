@@ -5,7 +5,7 @@
 mod datum;
 mod sv2;
 #[cfg(feature = "tls")]
-mod tls;
+pub(crate) mod tls;
 
 use core::{cell::Cell, convert::Infallible, fmt::Write, net::Ipv4Addr, str::FromStr};
 
@@ -78,7 +78,7 @@ const SOCKET_KEEP_ALIVE: Duration = Duration::from_secs(60);
 /// heap, in the PSRAM's part of it when there is one.
 type StratumClient<C> = Client<C, { 16 * 1024 }, 512>;
 
-enum SessionError {
+pub(crate) enum SessionError {
     Dns(DnsError),
     NoAddress,
     Connect(ConnectError),
@@ -425,7 +425,7 @@ async fn connect<'a>(
 }
 
 /// Resolves `host` and opens a TCP connection to it.
-async fn open<'a>(
+pub(crate) async fn open<'a>(
     stack: Stack<'a>,
     rx_buf: &'a mut [u8],
     tx_buf: &'a mut [u8],

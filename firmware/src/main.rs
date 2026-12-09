@@ -17,6 +17,7 @@ mod board;
 mod clock;
 mod cooling;
 mod cpu;
+mod debug;
 #[cfg(any(feature = "display-oled", feature = "display-st7789"))]
 mod display;
 mod flash;
@@ -313,6 +314,7 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(net::dhcp_task(ap_stack).unwrap());
     spawner.spawn(net::captive_dns_task(ap_stack).unwrap());
     spawner.spawn(net::mdns_task(stack, rng).unwrap());
+    spawner.spawn(debug::publish_task(stack).unwrap());
 
     // web interface, on the station and on the access point
     let app = mk_static!(picoserve::AppRouter<web::App>, web::App.build_app());

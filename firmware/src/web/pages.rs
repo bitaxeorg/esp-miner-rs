@@ -830,17 +830,84 @@ pub async fn swarm() -> Reply {
 }
 
 pub async fn logs() -> Reply {
+    let host = miner_core::debug::Server::parse(crate::debug::SERVER_URL).map_or("", |s| s.host);
     layout(Page::Logs, "AxeOS Logs", |out| {
-        out.push_str(
+        let _ = write!(
+            out,
             "<div class='card'><h2>Realtime Logs</h2><div class='field-row' style='margin-bottom:1rem'>\
              <input class='input-text' id='log-filter' placeholder='Case-sensitive filter'>\
              <button class='btn btn-secondary' onclick='toggleLogScroll(this)'>Stop Scrolling</button>\
              <a class='btn btn-secondary' href='/api/system/logs' download='bitaxe-logs.txt'>Download Logs</a>\
-             <button class='btn btn-secondary' onclick='clearLogs()'>Clear Logs</button></div>\
+             <button class='btn btn-secondary' onclick='clearLogs()'>Clear Logs</button>\
+             <span id='debug' class='field-row' hx-get='/fragment/debug' hx-trigger='load, every 2s' hx-swap='innerHTML'></span></div>\
              <div class='logs' id='logs' hx-get='/fragment/logs' hx-trigger='load, every 1s' \
-             hx-vals='js:{after: lastLogId()}' hx-swap='beforeend'></div></div>",
+             hx-vals='js:{{after: lastLogId()}}' hx-swap='beforeend'></div></div>\
+             <div id='debug-modal' class='modal hidden'><div class='card'><h3>Privacy Warning</h3>\
+             <p>Debug hard resets the ASIC and reads all its registers: mining stops for about a minute. \
+             The device then publishes this debug report itself to <strong>{host}</strong>, where anyone can \
+             read it. Nothing links the report to this device, here or there.</p>\
+             <p>It holds the board, ASIC and firmware versions, the core voltage and frequency settings and the \
+             registers' values: nothing about you, your network or your pool.</p>\
+             <p class='help'>A device publishes each version of the debug report once; this is version {}.</p>\
+             <div class='buttons'><button class='btn' hx-post='/debug' hx-target='#debug' hx-swap='innerHTML' \
+             onclick=\"document.getElementById('debug-modal').classList.add('hidden')\">Continue</button>\
+             <button class='btn btn-secondary' onclick=\"document.getElementById('debug-modal').classList.add('hidden')\">Cancel</button>\
+             </div></div></div>",
+            miner_core::debug::REPORT_VERSION
         );
     })
+}
+
+/// The Logs page's Debug: its button while it may start, and where it stands.
+fn debug_part(out: &mut String) {
+    use crate::debug::Phase;
+    match crate::debug::phase() {
+        Phase::Idle => {}
+        Phase::Asked | Phase::Dumping => out.push_str(
+            "<span class='muted'>Debug: the ASIC is hard reset and its registers read...</span>",
+        ),
+        Phase::Publishing => {
+            out.push_str("<span class='muted'>Debug: publishing the report...</span>")
+        }
+        Phase::Published => out
+            .push_str("<span class='text-ok'>&#10004; Debug report published, anonymously</span>"),
+        Phase::Failed(reason) => {
+            let _ = write!(
+                out,
+                "<span class='text-error'>Debug failed: {}</span>",
+                Esc(reason)
+            );
+        }
+    }
+    if crate::debug::refusal().is_none() {
+        out.push_str(
+            "<button class='btn btn-secondary' title='Hard reset the ASIC, read all its registers and publish them' \
+             onclick=\"document.getElementById('debug-modal').classList.remove('hidden')\">Debug</button>",
+        );
+    }
+}
+
+pub async fn debug_live() -> Reply {
+    let mut out = String::new();
+    debug_part(&mut out);
+    Reply::html(out)
+}
+
+/// `POST /debug`: the Logs page's Debug button, its htmx request alone (`button`).
+pub async fn debug_start(button: bool) -> Reply {
+    if !button {
+        return Reply::text(
+            StatusCode::FORBIDDEN,
+            "Debug starts from its button on the Logs page\r\n",
+        );
+    }
+    let started = crate::debug::start();
+    let mut out = String::new();
+    debug_part(&mut out);
+    match started {
+        Ok(()) => Reply::html(out),
+        Err(reason) => Reply::html(out).toast("error", reason),
+    }
 }
 
 #[derive(Deserialize)]
