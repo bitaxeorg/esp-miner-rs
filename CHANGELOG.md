@@ -26,6 +26,9 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   location and backtrace, instead of the second panic's.
 - Auto-tune: a frequency that passed at two core voltages is not tested at the higher ones, which
   would only cost more power for the same hashrate.
+- More room on the stack, 47 KiB instead of 39 KiB on a Gamma (the Debug publication and the
+  self-test run from PSRAM), and a Stratum V1 session over TLS needs 39 KiB of it instead of 53:
+  0.3.0 overflowed it there, and had 2 KiB to spare when the setup page saved the settings.
 
 ## 0.3.0 - 2026-12-09
 

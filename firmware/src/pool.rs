@@ -78,6 +78,17 @@ const SOCKET_KEEP_ALIVE: Duration = Duration::from_secs(60);
 /// heap, in the PSRAM's part of it when there is one.
 type StratumClient<C> = Client<C, { 16 * 1024 }, 512>;
 
+/// A Stratum client in PSRAM. It is built on the stack before it is moved there, 16 KiB and more
+/// with its line buffer: in a frame of its own, so that the pool task's frame, under which a TLS
+/// handshake and its certificate check run, does not keep them.
+#[inline(never)]
+fn new_client<C>(connection: Sniff<C>) -> alloc::boxed::Box<StratumClient<Sniff<C>>>
+where
+    C: embedded_io_async::Read + embedded_io_async::ReadReady + embedded_io_async::Write,
+{
+    crate::system::boxed_external(|| StratumClient::new(connection))
+}
+
 pub(crate) enum SessionError {
     Dns(DnsError),
     NoAddress,
@@ -507,7 +518,7 @@ async fn session(
     let socket = connect(stack, rx_buf, tx_buf, pool).await?;
     if pool.tls == 0 {
         return run(
-            crate::system::boxed_external(|| StratumClient::new(Sniff::new(socket))),
+            new_client(Sniff::new(socket)),
             pool,
             &credentials,
             authorized,
@@ -547,7 +558,7 @@ async fn tls_session(
         .map_err(SessionError::Tls)?;
     wlog!(Info, "pool", "TLS session open");
     run(
-        crate::system::boxed_external(|| StratumClient::new(Sniff::new(stream))),
+        new_client(Sniff::new(stream)),
         pool,
         credentials,
         authorized,

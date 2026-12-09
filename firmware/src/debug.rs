@@ -4,7 +4,7 @@
 //! report to the debug server itself and keeps its version in the settings. Nothing of the report
 //! stays on the device: not the dump once sent, not where the server keeps it.
 
-use alloc::string::String;
+use alloc::{boxed::Box, string::String};
 use core::{
     cell::{Cell, RefCell},
     fmt::Write as _,
@@ -65,7 +65,7 @@ pub enum Phase {
 
 static PHASE: Mutex<CriticalSectionRawMutex, Cell<Phase>> = Mutex::new(Cell::new(Phase::Idle));
 static ASKED: AtomicBool = AtomicBool::new(false);
-static DUMPED: Signal<CriticalSectionRawMutex, Dump> = Signal::new();
+static DUMPED: Signal<CriticalSectionRawMutex, Box<Dump>> = Signal::new();
 
 pub fn phase() -> Phase {
     PHASE.lock(Cell::get)
@@ -161,7 +161,7 @@ pub fn dumped(dump: Result<Dump, &'static str>) {
     match dump {
         Ok(dump) => {
             set_phase(Phase::Publishing);
-            DUMPED.signal(dump);
+            DUMPED.signal(system::boxed_external(|| dump));
         }
         Err(reason) => set_phase(Phase::Failed(reason)),
     }
@@ -173,36 +173,43 @@ pub fn dumped(dump: Result<Dump, &'static str>) {
 pub async fn publish_task(stack: Stack<'static>) {
     loop {
         let dump = DUMPED.wait().await;
-        let outcome = match with_timeout(PUBLISH_TIMEOUT, publish(stack, &dump)).await {
-            Ok(outcome) => outcome,
-            Err(_) => Err("the debug server did not answer in time"),
-        };
-        drop(dump);
-        match outcome {
-            Ok(()) => {
-                if settings::update(|s| s.debug_report = REPORT_VERSION)
-                    .await
-                    .is_err()
-                {
-                    wlog!(Warn, "debug", "saving the debug report's version failed");
-                }
-                set_phase(Phase::Published);
-                wlog!(
-                    Info,
-                    "debug",
-                    "debug report v{} published, anonymously",
-                    REPORT_VERSION
-                );
+        // in PSRAM, its TLS session and the settings saved: the task's own future, in the
+        // internal RAM, stays a few bytes, which the stack keeps
+        Box::into_pin(system::boxed_external(|| publish_report(stack, dump))).await;
+    }
+}
+
+/// Publishes the report of `dump`, then keeps its version in the settings.
+async fn publish_report(stack: Stack<'static>, dump: Box<Dump>) {
+    let outcome = match with_timeout(PUBLISH_TIMEOUT, publish(stack, &dump)).await {
+        Ok(outcome) => outcome,
+        Err(_) => Err("the debug server did not answer in time"),
+    };
+    drop(dump);
+    match outcome {
+        Ok(()) => {
+            if settings::update(|s| s.debug_report = REPORT_VERSION)
+                .await
+                .is_err()
+            {
+                wlog!(Warn, "debug", "saving the debug report's version failed");
             }
-            Err(reason) => {
-                set_phase(Phase::Failed(reason));
-                wlog!(
-                    Warn,
-                    "debug",
-                    "the debug report was not published: {}",
-                    reason
-                );
-            }
+            set_phase(Phase::Published);
+            wlog!(
+                Info,
+                "debug",
+                "debug report v{} published, anonymously",
+                REPORT_VERSION
+            );
+        }
+        Err(reason) => {
+            set_phase(Phase::Failed(reason));
+            wlog!(
+                Warn,
+                "debug",
+                "the debug report was not published: {}",
+                reason
+            );
         }
     }
 }

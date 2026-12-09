@@ -124,6 +124,12 @@ fn show_fmt(args: core::fmt::Arguments) {
 /// Runs the self-test, then waits for a restart.
 #[embassy_executor::task]
 pub async fn self_test_task(mode: Mode) {
+    // in PSRAM: the task's own future, in the internal RAM, stays a few bytes, which the stack
+    // keeps
+    alloc::boxed::Box::into_pin(crate::system::boxed_external(|| self_test(mode))).await
+}
+
+async fn self_test(mode: Mode) {
     wlog!(
         Info,
         "self_test",
