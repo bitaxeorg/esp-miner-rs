@@ -440,6 +440,10 @@ function swarmAgo(seconds) {
   }
   return Math.floor(seconds || 0) + " seconds";
 }
+// a device that answers, mining and hashing: the totals count only those
+function swarmHashing(info) {
+  return !!info && !info.miningPaused && info.hashRate > 0;
+}
 function swarmNotes(info) {
   const notes = [];
   if (info.miningPaused) notes.push("Paused");
@@ -459,13 +463,13 @@ function swarmButtons(address, info) {
 }
 function swarmRow(address, info) {
   if (!info) {
-    return "<tr><td>" + escapeHtml(address) + '</td><td colspan="8" class="muted">Offline</td><td class="buttons" style="margin:0">' + swarmButtons(address, null) + "</td></tr>";
+    return '<tr class="not-hashing"><td>' + escapeHtml(address) + '</td><td colspan="8" class="muted">Offline</td><td class="buttons" style="margin:0">' + swarmButtons(address, null) + "</td></tr>";
   }
   const temps = [info.temp, info.temp2, info.vrTemp].filter((t) => t > 0).map((t) => t.toFixed(1)).join(" / ");
   const notes = swarmNotes(info);
   const here = address === location.host ? " ★" : "";
   return (
-    "<tr><td>" + swarmDot(info.swarmColor) + "<a href=\"http://" + escapeHtml(address) + '/" target="_blank">' + escapeHtml(info.hostname || address) + "</a>" + here +
+    "<tr" + (swarmHashing(info) ? "" : ' class="not-hashing"') + "><td>" + swarmDot(info.swarmColor) + "<a href=\"http://" + escapeHtml(address) + '/" target="_blank">' + escapeHtml(info.hostname || address) + "</a>" + here +
     '<div class="muted">' + escapeHtml(info.ipv4 || address) + " • " + escapeHtml(info.version || "") + "</div>" +
     (notes.length ? '<div class="yellow">' + escapeHtml(notes.join(", ")) + "</div>" : "") + "</td>" +
     "<td>" + hashSuffix(info.hashRate) + "</td>" +
@@ -485,7 +489,7 @@ function swarmTemp(t, hot, title) {
 }
 function swarmCard(address, info) {
   if (!info) {
-    return '<div class="card swarm-card"><div><div>' + escapeHtml(address) + '</div><div class="muted">Offline</div>' +
+    return '<div class="card swarm-card not-hashing"><div><div>' + escapeHtml(address) + '</div><div class="muted">Offline</div>' +
       '<div class="buttons">' + swarmButtons(address, null) + "</div></div></div>";
   }
   const notes = swarmNotes(info);
@@ -495,7 +499,7 @@ function swarmCard(address, info) {
   if (info.temp2 > 0) temps.push(swarmTemp(info.temp2, 70, "ASIC Temperature 2"));
   temps.push(info.temp > 0 ? swarmTemp(info.temp, 70, "ASIC Temperature") : "--");
   return (
-    '<div class="card swarm-card"><div class="swarm-card-left">' +
+    '<div class="card swarm-card' + (swarmHashing(info) ? "" : " not-hashing") + '"><div class="swarm-card-left">' +
     '<div><a href="http://' + escapeHtml(address) + '/" target="_blank" title="Hostname">' + escapeHtml(info.hostname || address) + "</a> " +
     swarmDot(info.swarmColor) + here + "</div>" +
     '<div class="muted swarm-small">' + escapeHtml(info.ipv4 || address) + "</div>" +
@@ -514,23 +518,39 @@ function swarmCard(address, info) {
   );
 }
 function swarmRender() {
-  let hashrate = 0, power = 0, best = 0, online = 0;
+  let hashrate = 0, power = 0, best = 0;
+  const states = { hashing: 0, idle: 0, paused: 0, offline: 0 };
   const filter = (document.getElementById("swarm-filter") || {}).value || "";
   const shown = swarmLast
     .filter(({ address, info }) => !filter || address.includes(filter) || (info && (info.hostname || "").includes(filter)))
     .sort(swarmCompare);
   shown.forEach(({ info }) => {
-    if (!info) return;
-    online++;
-    hashrate += info.hashRate || 0;
-    power += info.power || 0;
+    if (!info) {
+      states.offline++;
+      return;
+    }
     best = Math.max(best, info.bestDiff || 0);
+    if (info.miningPaused) states.paused++;
+    else if (!swarmHashing(info)) states.idle++;
+    else {
+      states.hashing++;
+      hashrate += info.hashRate || 0;
+      power += info.power || 0;
+    }
   });
   document.querySelectorAll("#swarm th.sortable").forEach((th) => {
     th.classList.toggle("asc", th.dataset.sort === swarmSort.sortField && swarmSort.sortDirection === "asc");
     th.classList.toggle("desc", th.dataset.sort === swarmSort.sortField && swarmSort.sortDirection === "desc");
   });
-  document.getElementById("swarm-total-devices").textContent = online;
+  document.getElementById("swarm-total-devices").textContent = shown.length;
+  const lines = [];
+  if (states.hashing < shown.length) lines.push(["green", states.hashing, "hashing"]);
+  if (states.idle) lines.push(["orange", states.idle, "idle"]);
+  if (states.paused) lines.push(["yellow", states.paused, "paused"]);
+  if (states.offline) lines.push(["red", states.offline, "offline"]);
+  document.getElementById("swarm-device-states").innerHTML = lines
+    .map(([color, n, state]) => '<div><span class="' + color + '">' + n + '</span> <span class="muted">' + state + "</span></div>")
+    .join("");
   document.getElementById("swarm-total-hashrate").textContent = hashSuffix(hashrate);
   document.getElementById("swarm-total-power").textContent = power.toFixed(1) + " W";
   document.getElementById("swarm-best").textContent = diffSuffix(best);

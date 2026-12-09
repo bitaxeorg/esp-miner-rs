@@ -25,8 +25,7 @@ the `ESP-Miner compatibility` line of `CHANGELOG.md`). Checked on 2026-12-09 up 
   BIP 320 rolled version masking (#2041) and SV2 certificate dates against an NTP clock (#2061),
   esp-miner-rs already did.
 - **Other**: mining stopped when the ASIC temperature sensor stops answering (#2058, as
-  esp-miner-rs since `bb524c8`), SNTP before Wi-Fi for DHCP option 42 (#2134), the swarm
-  leaving out devices that do not hash (#1737).
+  esp-miner-rs since `bb524c8`), SNTP before Wi-Fi for DHCP option 42 (#2134).
 
 ## Display: what still differs from AxeOS
 

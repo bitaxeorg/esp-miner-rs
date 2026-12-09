@@ -761,7 +761,7 @@ pub async fn swarm() -> Reply {
         let _ = write!(
             out,
             "<div id='swarm' data-ip='{}'><div class='grid grid-4'>\
-             <div class='card'><div class='muted'>Total Devices</div><div class='big' id='swarm-total-devices'>0</div></div>\
+             <div class='card'><div class='muted'>Total Devices</div><div class='big' id='swarm-total-devices'>0</div><div id='swarm-device-states'></div></div>\
              <div class='card'><div class='muted'>Total Hashrate</div><div class='big' id='swarm-total-hashrate'>0 H/s</div></div>\
              <div class='card'><div class='muted'>Total Power</div><div class='big' id='swarm-total-power'>0 W</div></div>\
              <div class='card'><div class='muted'>Best Diff</div><div class='big' id='swarm-best'>0</div></div></div>\

@@ -27,6 +27,9 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   `/api/system/info` gives each pool's `stratumInsecure`, as ESP-Miner's `master`.
 - The API's check of a page's `Origin` refuses a page served from a public IPv6 address, which it
   took for a local name (no dots), and accepts `*.localhost` names.
+- Swarm: the total hashrate and power count only the devices that hash, the total of devices
+  tells how many hash, are idle, paused or offline, and the others are dimmed, as ESP-Miner's
+  `master`.
 
 ## 0.4.0 - 2026-12-09
 

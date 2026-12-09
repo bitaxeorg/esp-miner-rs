@@ -377,6 +377,8 @@ th.sortable.desc::after { content: " ▼"; }
 .swarm-card-left { flex: 1; min-width: 0; }
 .swarm-card .buttons { margin-top: .75rem; gap: .4rem; }
 .swarm-card .buttons .btn { padding: .35rem .6rem; font-size: .8rem; }
+/* a device that does not hash: paused, idle or offline */
+.not-hashing { opacity: .6; }
 #swarm-refresh, #swarm-refresh-time { white-space: nowrap; flex: none; }
 #swarm-refresh-slider { width: 6rem; flex: none; accent-color: var(--color-primary); }
 .big-ish { font-size: 1.125rem; font-weight: 500; }
