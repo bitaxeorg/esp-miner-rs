@@ -7,12 +7,14 @@
 
 extern crate alloc;
 
+pub mod activity;
 pub mod address;
 pub mod autotune;
 pub mod bap;
 pub mod ble_setup;
 pub mod carousel;
 pub mod coinbase;
+pub mod coredump;
 pub mod datum;
 pub mod debug;
 pub mod failover;
@@ -23,6 +25,7 @@ pub mod job;
 pub mod json;
 pub mod json_diff;
 pub mod json_read;
+mod json_text;
 pub mod mdns;
 pub mod midstate;
 pub mod nerdos;

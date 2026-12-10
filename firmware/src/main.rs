@@ -285,8 +285,12 @@ async fn main(spawner: Spawner) -> ! {
             spawner.spawn(power::power_task(vcore, cooling).unwrap());
         }
 
-        // ASIC chain: UART1 (TX GPIO17, RX GPIO18), NRST on GPIO1 (active low).
-        let uart_config = uart::Config::default().with_baudrate(115_200);
+        // ASIC chain: UART1 (TX GPIO17, RX GPIO18), NRST on GPIO1 (active low). The receiver
+        // wakes its reader at 32 bytes of its 128-byte FIFO, not 120: about 1 ms to empty it at
+        // 1 Mbaud before it overflows, which a burst of answers needs.
+        let uart_config = uart::Config::default()
+            .with_baudrate(115_200)
+            .with_rx(uart::RxConfig::default().with_fifo_full_threshold(32));
         let uart = Uart::new(peripherals.UART1, uart_config)
             .unwrap()
             .with_tx(peripherals.GPIO17)

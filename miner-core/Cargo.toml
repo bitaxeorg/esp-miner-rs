@@ -36,6 +36,7 @@ hex-literal = "1.0"
 key-utils = "1.2"
 noise_sv2 = "2.1"
 rand = "0.8"
+serde_json = "1"
 sha2 = { version = "0.11", default-features = false }
 stratum-local = { git = "https://github.com/GPTechinno/stratum-local-rs", branch = "hardware-sha256", features = ["server"] }
 

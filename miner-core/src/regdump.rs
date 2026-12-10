@@ -5,6 +5,8 @@
 use alloc::{boxed::Box, string::String};
 use core::fmt::Write;
 
+use crate::json_text::{Number, Plain};
+
 /// Register addresses read: all of them.
 pub const REGISTERS: usize = 256;
 /// Bytes read at most in answer to one register read: those of every chip of the chain.
@@ -342,37 +344,6 @@ impl Dump {
     }
 }
 
-/// A JSON number of a measure, 0 when not finite.
-struct Number(f32);
-
-impl core::fmt::Display for Number {
-    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        if self.0.is_finite() {
-            write!(f, "{}", self.0)
-        } else {
-            f.write_str("0")
-        }
-    }
-}
-
-/// A JSON string of text that holds no quote, backslash nor control character but those it
-/// drops.
-struct Plain<'a>(&'a str);
-
-impl core::fmt::Display for Plain<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        f.write_char('"')?;
-        for c in self
-            .0
-            .chars()
-            .filter(|&c| c != '"' && c != '\\' && !c.is_control())
-        {
-            f.write_char(c)?;
-        }
-        f.write_char('"')
-    }
-}
-
 fn write_header(
     out: &mut String,
     header: &Header,
@@ -515,4 +486,4 @@ impl Pieces<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

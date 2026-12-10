@@ -253,8 +253,9 @@ fn indexed_key(name: &str, i: usize, width: usize) -> heapless::String<16> {
 /// pool slots (see [`take_legacy`]), and saves them as its own.
 pub async fn load() {
     let mut s = Settings::defaults();
-    // the settings as read, before NerdOS's were taken
-    let mut before_nerdos = None;
+    // the settings as read, before NerdOS's were taken; on the heap, as what this future holds
+    // across its awaits stays in main's, whose room the main stack loses
+    let mut before_nerdos: Option<alloc::boxed::Box<Settings>> = None;
     if let Some(region) = flash::nvs_partition() {
         let mut guard = flash::lock().await;
         let storage = guard.as_mut().expect("flash not initialized");
@@ -313,7 +314,7 @@ pub async fn load() {
                             "settings: NerdOS's taken ({})",
                             miner_core::nerdos::summary(&nerdos).as_str()
                         );
-                        before_nerdos = Some(s.clone());
+                        before_nerdos = Some(alloc::boxed::Box::new(s.clone()));
                         take_nerdos(&mut s, &nerdos);
                     } else if let Some(legacy) = legacy_document(&mut nvs)
                         .as_deref()
@@ -325,7 +326,7 @@ pub async fn load() {
                             legacy.pools.iter().filter(|p| !p.is_empty()).count(),
                             legacy.frequency_mhz.unwrap_or(0)
                         );
-                        before_nerdos = Some(s.clone());
+                        before_nerdos = Some(alloc::boxed::Box::new(s.clone()));
                         take_legacy(&mut s, &legacy, !frequency_found);
                     }
                 }
@@ -335,10 +336,10 @@ pub async fn load() {
     } else {
         warn!("no NVS partition, default settings");
     }
-    let taken = before_nerdos.map(|before| (before, s.clone()));
+    let taken = before_nerdos.map(|before| (before, alloc::boxed::Box::new(s.clone())));
     SETTINGS.lock(|cell| *cell.borrow_mut() = Some(s));
     if let Some((before, after)) = taken {
-        if save(&before, &after).await.is_err() {
+        if alloc::boxed::Box::pin(save(&before, &after)).await.is_err() {
             warn!("settings: the former firmware's taken but not saved");
         }
     }

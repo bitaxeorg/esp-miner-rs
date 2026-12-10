@@ -1,8 +1,9 @@
 //! The Logs page's Debug: a debug report, made and published once for each version of it
-//! (`miner_core::debug::REPORT_VERSION`, version 1 the register dump), and started by that page's
-//! button alone. The ASIC task makes the register dump (`asic::run_dump`), `publish_task` sends the
-//! report to the debug server itself and keeps its version in the settings. Nothing of the report
-//! stays on the device: not the dump once sent, not where the server keeps it.
+//! (`miner_core::debug::REPORT_VERSION`: 1 the register dump, 2 with the cores' activity and
+//! registers), and started by that page's button alone. The ASIC task makes the report
+//! (`asic::run_dump`), `publish_task` sends it to the debug server itself and keeps its version in
+//! the settings. Nothing of the report stays on the device: not the report once sent, not where
+//! the server keeps it.
 
 use alloc::{boxed::Box, string::String};
 use core::{
@@ -19,7 +20,9 @@ use embassy_sync::{
 use embassy_time::{with_timeout, Duration, Instant};
 use embedded_io_async::{Read, Write};
 use miner_core::{
-    debug::{self as report, Server, REPORT_VERSION},
+    activity::Activity,
+    coredump::{self, CoreScan},
+    debug::{self as report, Report, Server, REPORT_VERSION},
     regdump::{Dump, Header, TxLog, REGISTERS, RX_MAX, SCANS},
 };
 
@@ -45,11 +48,15 @@ const PER_REGISTER: usize = {
 const RX_BYTES: usize = SCANS * REGISTERS * PER_REGISTER;
 /// The frames sent while the chain is brought up.
 const TX_BYTES: usize = 16 * 1024;
+/// The core register reads' answers at most.
+const CORE_SCAN_BYTES: usize = 256 * 1024;
+/// The server takes reports of 1 MiB at most.
+const MAX_REPORT: usize = 1 << 20;
 /// The socket's buffers, and what the report is written by.
 const SOCKET_BUFFER: usize = 2048;
 const CHUNK: usize = 1024;
 /// The whole publication, connection included.
-const PUBLISH_TIMEOUT: Duration = Duration::from_secs(90);
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Where the debug stands, for the Logs page.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +65,10 @@ pub enum Phase {
     /// Asked for, until the ASIC task takes it.
     Asked,
     Dumping,
+    /// The chips mine fixed jobs, their nonces counted by core.
+    Mining,
+    /// Their cores' registers are read.
+    ReadingCores,
     Publishing,
     Published,
     Failed(&'static str),
@@ -65,7 +76,7 @@ pub enum Phase {
 
 static PHASE: Mutex<CriticalSectionRawMutex, Cell<Phase>> = Mutex::new(Cell::new(Phase::Idle));
 static ASKED: AtomicBool = AtomicBool::new(false);
-static DUMPED: Signal<CriticalSectionRawMutex, Box<Dump>> = Signal::new();
+static DUMPED: Signal<CriticalSectionRawMutex, Box<Report>> = Signal::new();
 
 pub fn phase() -> Phase {
     PHASE.lock(Cell::get)
@@ -77,7 +88,15 @@ fn set_phase(phase: Phase) {
 
 /// Whether a debug report is being made or published.
 pub fn running() -> bool {
-    matches!(phase(), Phase::Asked | Phase::Dumping | Phase::Publishing)
+    matches!(
+        phase(),
+        Phase::Asked | Phase::Dumping | Phase::Mining | Phase::ReadingCores | Phase::Publishing
+    )
+}
+
+/// The report's making has reached `phase`: `Mining` or `ReadingCores`.
+pub fn making(phase: Phase) {
+    set_phase(phase);
 }
 
 /// Why the debug may not start now, None when it may: the Logs page shows its button then.
@@ -156,36 +175,48 @@ pub fn new_dump() -> Option<Dump> {
     Some(Dump::new(header(), rx, frames))
 }
 
-/// The register dump made, which `publish_task` publishes; or not made, and why.
-pub fn dumped(dump: Result<Dump, &'static str>) {
-    match dump {
-        Ok(dump) => {
+/// The cores' activity of `chips` chips whose cores have `small_cores` small cores, in PSRAM.
+pub fn new_activity(chips: usize, small_cores: usize) -> Option<Activity> {
+    let buffer = system::zeroed_bytes(Activity::buffer_len(chips))?;
+    Some(Activity::new(buffer, chips, small_cores))
+}
+
+/// The core register reads of `chips` chips of `cores` cores, in PSRAM.
+pub fn new_core_scan(chips: usize, cores: u16) -> Option<CoreScan> {
+    let buffer = system::zeroed_bytes(coredump::buffer_len(chips, cores, CORE_SCAN_BYTES))?;
+    Some(CoreScan::new(buffer))
+}
+
+/// The report made, which `publish_task` publishes; or not made, and why.
+pub fn dumped(report: Result<Report, &'static str>) {
+    match report {
+        Ok(report) => {
             set_phase(Phase::Publishing);
-            DUMPED.signal(system::boxed_external(|| dump));
+            DUMPED.signal(system::boxed_external(|| report));
         }
         Err(reason) => set_phase(Phase::Failed(reason)),
     }
 }
 
-/// Publishes each register dump made as a debug report, then forgets it; a report published, its
-/// version is kept in the settings.
+/// Publishes each debug report made, then forgets it; a report published, its version is kept in
+/// the settings.
 #[embassy_executor::task]
 pub async fn publish_task(stack: Stack<'static>) {
     loop {
-        let dump = DUMPED.wait().await;
+        let report = DUMPED.wait().await;
         // in PSRAM, its TLS session and the settings saved: the task's own future, in the
         // internal RAM, stays a few bytes, which the stack keeps
-        Box::into_pin(system::boxed_external(|| publish_report(stack, dump))).await;
+        Box::into_pin(system::boxed_external(|| publish_report(stack, report))).await;
     }
 }
 
-/// Publishes the report of `dump`, then keeps its version in the settings.
-async fn publish_report(stack: Stack<'static>, dump: Box<Dump>) {
-    let outcome = match with_timeout(PUBLISH_TIMEOUT, publish(stack, &dump)).await {
+/// Publishes `report`, then keeps its version in the settings.
+async fn publish_report(stack: Stack<'static>, report: Box<Report>) {
+    let outcome = match with_timeout(PUBLISH_TIMEOUT, publish(stack, &report)).await {
         Ok(outcome) => outcome,
         Err(_) => Err("the debug server did not answer in time"),
     };
-    drop(dump);
+    drop(report);
     match outcome {
         Ok(()) => {
             if settings::update(|s| s.debug_report = REPORT_VERSION)
@@ -214,8 +245,8 @@ async fn publish_report(stack: Stack<'static>, dump: Box<Dump>) {
     }
 }
 
-/// Posts the report of `dump` to the debug server.
-async fn publish(stack: Stack<'static>, dump: &Dump) -> Result<(), &'static str> {
+/// Posts `report` to the debug server.
+async fn publish(stack: Stack<'static>, report: &Report) -> Result<(), &'static str> {
     const NO_MEMORY: &str = "no memory left for the connection";
     let server = Server::parse(SERVER_URL).ok_or("the debug server's address is wrong")?;
     let mut rx = system::zeroed_bytes(SOCKET_BUFFER).ok_or(NO_MEMORY)?;
@@ -245,7 +276,7 @@ async fn publish(stack: Stack<'static>, dump: &Dump) -> Result<(), &'static str>
                 Some(mut memory) => {
                     let mut buffers = tls::Buffers::new(Some(&mut memory));
                     match tls::open(&shared, &mut buffers, server.host, &tls::ROOTS).await {
-                        Ok(mut stream) => exchange(&mut stream, &server, dump).await,
+                        Ok(mut stream) => exchange(&mut stream, &server, report).await,
                         Err(_) => Err("the debug server's TLS failed"),
                     }
                 }
@@ -257,7 +288,7 @@ async fn publish(stack: Stack<'static>, dump: &Dump) -> Result<(), &'static str>
         #[cfg(not(feature = "tls"))]
         Err("this build cannot reach the debug server")
     } else {
-        exchange(&mut socket, &server, dump).await
+        exchange(&mut socket, &server, report).await
     };
     socket.close();
     let _ = socket.flush().await;
@@ -268,16 +299,17 @@ async fn publish(stack: Stack<'static>, dump: &Dump) -> Result<(), &'static str>
 async fn exchange<C: Read + Write>(
     connection: &mut C,
     server: &Server<'_>,
-    dump: &Dump,
+    debug_report: &Report,
 ) -> Result<(), &'static str> {
     const SEND: &str = "sending the report failed";
-    let mut head = String::new();
-    report::report_head(&mut head);
-    let length = head.len() + dump.document_length() + report::REPORT_TAIL.len();
-    let mut chunk = String::with_capacity(CHUNK + 512);
+    let length = debug_report.length();
+    if length > MAX_REPORT {
+        wlog!(Warn, "debug", "the debug report takes {} bytes", length);
+        return Err("the debug report is too large");
+    }
+    let mut chunk = String::with_capacity(CHUNK + 1536);
     report::request_head(server, length, &mut chunk);
-    chunk.push_str(&head);
-    let mut pieces = dump.pieces();
+    let mut pieces = debug_report.pieces();
     while pieces.next_into(&mut chunk) {
         if chunk.len() >= CHUNK {
             connection
@@ -287,7 +319,6 @@ async fn exchange<C: Read + Write>(
             chunk.clear();
         }
     }
-    chunk.push_str(report::REPORT_TAIL);
     connection
         .write_all(chunk.as_bytes())
         .await

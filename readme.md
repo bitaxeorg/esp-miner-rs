@@ -75,12 +75,15 @@ This is a proof of concept:
   The saved settings never change during the test and come back at its end; the results, kept
   across restarts, show as a heat map of efficiency, and a click applies a point.
 - Debug (Logs page) hard resets the ASIC and reads every register address of the chain, twice at
-  reset and twice once the chain is brought up, recording the frames sent in between; mining then
-  starts again. The device then publishes this debug report itself, over TLS, to
+  reset and twice once the chain is brought up, recording the frames sent in between; then the
+  chips mine fixed jobs for a minute at difficulty 1, every nonce counted by chip, core and small
+  core with the hash counters read before and after, and their cores' registers are read; mining
+  then starts again. The device then publishes this debug report itself, over TLS, to
   [esp-miner-rs-debug](https://esp-miner-rs-debug.nebula-miner.workers.dev), where reports are
-  public and anonymous: version 1 is ESP-Miner's register dump document (format 1) with the board,
-  ASIC and firmware versions and the core voltage and frequency settings, nothing of the user, the
-  network or the pool, and nothing links a report to its device. A device publishes each version of
+  public and anonymous: ESP-Miner's register dump document (format 1) with the board, ASIC and
+  firmware versions and the core voltage and frequency settings, and since version 2 the cores'
+  activity and registers; nothing of the user, the network or the pool, and nothing links a
+  report to its device. A device publishes each version of
   the report once (kept in its NVS): its button shows only while the device may make one (this
   version not published yet, the chips mining, the device on the network, no auto-tune or self-test
   running), after a privacy warning, and a firmware with a newer version of the report shows it

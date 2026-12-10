@@ -52,6 +52,11 @@ fn small(start_ms: u64) -> Dump {
     )
 }
 
+/// A dump without scans, for the report's tests.
+pub(crate) fn dump() -> Dump {
+    small(0)
+}
+
 fn document(dump: &Dump) -> String {
     let mut out = String::new();
     let mut pieces = dump.pieces();

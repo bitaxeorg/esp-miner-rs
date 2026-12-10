@@ -1,5 +1,6 @@
 //! ASIC chain: brings the chips up with bm13xx-chain, feeds them jobs and checks their nonces.
 
+use alloc::boxed::Box;
 use core::{
     cell::Cell,
     convert::Infallible,
@@ -27,12 +28,15 @@ use esp_hal::{
 use fugit::HertzU64;
 use heapless::String;
 use miner_core::{
+    activity::{self, Activity, ChipCounters, RX_HEAD},
+    coredump::{self, CoreScan},
+    debug::Report,
     hashrate::{DomainWatch, HashCounters, HashrateMeter},
     job::{JobBook, MiningJob},
     midstate::{self, MAX_MIDSTATES},
     regdump::{Dump, TxLog, PASSES, RX_MAX},
     scoreboard::Entry,
-    share::{check_nonce, Share},
+    share::{check_nonce, CheckedNonce, Share},
     timing::{asic_difficulty, job_interval_ms},
 };
 
@@ -42,7 +46,7 @@ use crate::{
     power::{self, NEW_FREQUENCY, POWER_READY, RESTART_CHAIN},
     stats,
     status::{self, ChipHashrate},
-    wlog,
+    system, wlog,
 };
 
 /// How often to poll the chain for responses.
@@ -56,6 +60,16 @@ const DEFAULT_BAUDRATE: u32 = 115_200;
 const UART_SETTLE: Duration = Duration::from_millis(20);
 const ANSWER_TIMEOUT: Duration = Duration::from_millis(30);
 const ANSWER_GAP: Duration = Duration::from_millis(5);
+/// A core register read's answer: waited for longer, as each core answers, with pauses of more
+/// than 10 ms in the middle at times.
+const CORE_ANSWER_TIMEOUT: Duration = Duration::from_millis(50);
+const CORE_ANSWER_GAP: Duration = Duration::from_millis(30);
+/// The answer to a read of `CORE_RESPONSE` at most.
+const LATCHED_BYTES: usize = 512;
+/// After the write that starts a core register's measurement.
+const CORE_MEASURE_DELAY: Duration = Duration::from_millis(10);
+/// How long the debug report's chips mine fixed jobs.
+const ACTIVITY_WINDOW: Duration = Duration::from_secs(60);
 /// Enough for the 16 or 32 job ids the chain cycles through.
 const JOB_IDS: usize = 32;
 /// The hashrate is measured over 1 minute (6 buckets of 10 s), 10 minutes (60 of 10 s) and 1
@@ -87,6 +101,8 @@ pub struct AsicUart {
     config: uart::Config,
     /// The frames written, while a register dump records them.
     frames: Option<TxLog>,
+    /// The first bytes read, while the debug report's chips mine: the buffer and its length.
+    tap: Option<(Box<[u8]>, usize)>,
 }
 
 impl AsicUart {
@@ -96,6 +112,7 @@ impl AsicUart {
             uart,
             config,
             frames: None,
+            tap: None,
         }
     }
 
@@ -112,6 +129,15 @@ impl AsicUart {
         self.frames.take()
     }
 
+    /// Keeps the bytes read from now on in `buffer`, as many as it holds, until `stop_tap`.
+    fn tap(&mut self, buffer: Box<[u8]>) {
+        self.tap = Some((buffer, 0));
+    }
+
+    fn stop_tap(&mut self) -> Option<(Box<[u8]>, usize)> {
+        self.tap.take()
+    }
+
     fn set_baudrate(&mut self, baudrate: u32) {
         self.config = self.config.with_baudrate(baudrate);
         if let Err(e) = self.uart.apply_config(&self.config) {
@@ -126,7 +152,13 @@ impl embedded_io::ErrorType for AsicUart {
 
 impl embedded_io_async::Read for AsicUart {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        embedded_io_async::Read::read(&mut self.uart, buf).await
+        let read = embedded_io_async::Read::read(&mut self.uart, buf).await?;
+        if let Some((tap, length)) = self.tap.as_mut() {
+            let kept = read.min(tap.len() - *length);
+            tap[*length..*length + kept].copy_from_slice(&buf[..kept]);
+            *length += kept;
+        }
+        Ok(read)
     }
 }
 
@@ -290,7 +322,9 @@ pub async fn asic_task(mut uart: AsicUart, mut reset: Output<'static>) {
         while power::mining() {
             RESTART_CHAIN.reset();
             if debug::take_dump_request() {
-                run_dump(&mut uart, &mut reset).await;
+                // in PSRAM: its chain, jobs and buffers would grow the task's future, in the
+                // internal RAM the main stack would lose
+                Box::into_pin(system::boxed_external(|| run_dump(&mut uart, &mut reset))).await;
                 continue;
             }
             let result = run_chain(&mut uart, &mut reset).await;
@@ -337,9 +371,10 @@ async fn configure(
     Ok(())
 }
 
-/// The register dump the Logs page asks for: the chips hard reset and every register address read
-/// twice, then the chain brought up as for mining with the frames it is sent recorded, and every
-/// address read twice again. Mining starts over after it.
+/// The debug report the Logs page asks for: the chips hard reset and every register address read
+/// twice, then the chain brought up as for mining with the frames it is sent recorded, every
+/// address read twice again, a minute of fixed jobs with every nonce counted by core, and the
+/// cores' registers read. Mining starts over after it.
 async fn run_dump(uart: &mut AsicUart, reset: &mut Output<'static>) {
     CHIPS_RUNNING.store(false, Ordering::Relaxed);
     let Some(mut dump) = debug::new_dump() else {
@@ -358,39 +393,47 @@ async fn run_dump(uart: &mut AsicUart, reset: &mut Output<'static>) {
     for pass in 0..PASSES {
         ok = ok && scan(uart, &mut dump, "reset", pass, reset_frequency).await;
     }
+    let mut activity = None;
+    let mut cores = None;
     if ok {
         let frequency = power::target().1;
         if let Some(frames) = dump.take_tx() {
             uart.record(frames);
         }
-        let init = {
-            let shared = Mutex::<NoopRawMutex, _>::new(&mut *uart);
-            match Chain::enumerate(
-                board::Asic::default(),
-                SharedUart(&shared),
-                NoBusy,
-                &mut *reset,
-                Delay,
-            )
-            .await
-            {
-                Ok(mut chain) => {
-                    let difficulty = difficulty_for(frequency, chain.asic_cnt);
-                    configure(&mut chain, frequency, difficulty)
-                        .await
-                        .map(|()| chain.asic_cnt)
-                }
-                Err(e) => Err(e),
+        let shared_uart = Mutex::<NoopRawMutex, _>::new(&mut *uart);
+        let shared = SharedUart(&shared_uart);
+        let chain = match Chain::enumerate(
+            board::Asic::default(),
+            shared,
+            NoBusy,
+            &mut *reset,
+            Delay,
+        )
+        .await
+        {
+            Ok(mut chain) => {
+                let difficulty = difficulty_for(frequency, chain.asic_cnt);
+                configure(&mut chain, frequency, difficulty)
+                    .await
+                    .map(|()| chain)
             }
+            Err(e) => Err(e),
         };
-        if let Some(frames) = uart.stop_recording() {
+        if let Some(frames) = shared_uart.lock().await.stop_recording() {
             dump.put_tx(frames);
         }
-        match init {
-            Ok(chips) => {
-                dump.set_init("ok", chips as u8);
+        match chain {
+            Ok(mut chain) => {
+                dump.set_init("ok", chain.asic_cnt as u8);
                 for pass in 0..PASSES {
-                    ok = ok && scan(uart, &mut dump, "init", pass, frequency).await;
+                    let mut uart = shared_uart.lock().await;
+                    ok = ok && scan(&mut uart, &mut dump, "init", pass, frequency).await;
+                }
+                if ok {
+                    activity = Some(Box::new(run_activity(&mut chain, shared, frequency).await));
+                    cores = Some(Box::new(
+                        run_core_reads(&mut chain, &shared_uart, frequency).await,
+                    ));
                 }
             }
             Err(e) => {
@@ -406,12 +449,320 @@ async fn run_dump(uart: &mut AsicUart, reset: &mut Output<'static>) {
     }
     if ok {
         dump.state = miner_core::regdump::State::Done;
-        wlog!(Info, "asic", "register dump done");
-        debug::dumped(Ok(dump));
+        wlog!(Info, "asic", "debug report made");
+        debug::dumped(Ok(Report {
+            registers: dump,
+            activity,
+            cores,
+        }));
     } else {
         wlog!(Warn, "asic", "register dump failed: {}", dump.error);
         debug::dumped(Err("the register dump failed"));
     }
+}
+
+/// The debug report's minute of fixed jobs (`miner_core::activity`), the chips at difficulty 1:
+/// what the chain sends kept from its start, the chips' counters read before and after.
+async fn run_activity(
+    chain: &mut AsicChain<'_, '_, '_>,
+    shared: SharedUart<'_, '_>,
+    frequency: f32,
+) -> Activity {
+    debug::making(debug::Phase::Mining);
+    let model = board::Asic::default();
+    let Some(mut activity) = debug::new_activity(chain.asic_cnt, model.core_small_core_count())
+    else {
+        let mut empty = Activity::new(Box::new([]), 0, 1);
+        let _ = empty.status.push_str("no memory left for it");
+        return empty;
+    };
+    if let Some(tap) = system::zeroed_bytes(RX_HEAD) {
+        shared.0.lock().await.tap(tap);
+    }
+    let outcome = measure_activity(chain, shared, frequency, &mut activity).await;
+    if let Some((tap, length)) = shared.0.lock().await.stop_tap() {
+        activity.set_rx(&tap[..length]);
+    }
+    if let Err(e) = outcome {
+        activity.status = status_text(format_args!("Chain error: {e:?}"))
+            .chars()
+            .take(64)
+            .collect();
+    }
+    let (valid, invalid) = activity.nonces();
+    wlog!(
+        Info,
+        "asic",
+        "debug: {} nonces at difficulty 1 in {} ms, {} invalid, {} of unknown jobs",
+        valid,
+        activity.duration_ms,
+        invalid,
+        activity.unknown_job
+    );
+    activity
+}
+
+/// Mines fixed jobs for `ACTIVITY_WINDOW` with the chips at difficulty 1, every nonce counted.
+async fn measure_activity(
+    chain: &mut AsicChain<'_, '_, '_>,
+    shared: SharedUart<'_, '_>,
+    frequency: f32,
+    activity: &mut Activity,
+) -> Result<(), ChainError> {
+    let mut model = chip_model(frequency);
+    activity.frequency = frequency;
+    activity.difficulty = 1;
+    activity.version_mask = if board::HW_VERSION_ROLLING {
+        VERSION_MASK_REQUEST
+    } else {
+        0
+    };
+    shared
+        .send(&Command::write_reg(
+            TicketMask::ADDR,
+            TicketMask::from_difficulty(1).val(),
+            Destination::All,
+        ))
+        .await?;
+    let start = Instant::now();
+    activity.reading(0, read_counters(chain).await?);
+    let mut book = JobBook::<JOB_IDS>::new();
+    let mut chip_mask = activity.version_mask;
+    let mut midstate_job: u8 = 0;
+    let expected = chain.theoretical_hashrate_ghs();
+    let mut next_job = Instant::now();
+    let mut jobs: u64 = 0;
+    let status = loop {
+        if start.elapsed() >= ACTIVITY_WINDOW {
+            break "done";
+        }
+        if !power::mining() {
+            break "mining stopped";
+        }
+        if Instant::now() >= next_job {
+            let job = miner_core::self_test::job(jobs);
+            jobs += 1;
+            let id = send_work(
+                chain,
+                shared,
+                &mut model,
+                &mut chip_mask,
+                &mut midstate_job,
+                &job,
+            )
+            .await?;
+            next_job = Instant::now() + job_interval(expected, job.version_mask);
+            book.insert(id, job);
+            activity.jobs += 1;
+        }
+        while let Some(resp) = chain.poll_response().await? {
+            count_nonce(activity, &book, &model, chain, &resp);
+        }
+        Timer::after(Duration::from_millis(1)).await;
+    };
+    activity.duration_ms = start.elapsed().as_millis();
+    let _ = activity.status.push_str(status);
+    let counters = read_counters(chain).await?;
+    activity.reading(start.elapsed().as_millis(), counters);
+    Ok(())
+}
+
+/// Each chip's hash counters and nonce error counter.
+async fn read_counters(
+    chain: &mut AsicChain<'_, '_, '_>,
+) -> Result<alloc::vec::Vec<ChipCounters>, ChainError> {
+    let mut chips = alloc::vec::Vec::with_capacity(chain.asic_cnt);
+    for i in 0..chain.asic_cnt {
+        let total = chain.read_hash_counter(i).await?;
+        let domains = chain
+            .read_hash_domain_counters(i)
+            .await?
+            .map(|values| values.iter().take(activity::MAX_DOMAINS).copied().collect());
+        let errors = chain.read_register(i, NONCE_ERROR_COUNTER).await?;
+        chips.push(ChipCounters {
+            total,
+            domains,
+            errors,
+        });
+    }
+    Ok(chips)
+}
+
+/// Counts a response of the debug report's minute of fixed jobs.
+fn count_nonce(
+    activity: &mut Activity,
+    book: &JobBook<JOB_IDS>,
+    model: &board::Asic,
+    chain: &AsicChain<'_, '_, '_>,
+    resp: &ResponseType,
+) {
+    let Some(n) = nonce_response(resp) else {
+        activity.other_responses += 1;
+        return;
+    };
+    let Some(job) = book.get(n.job_id as u8) else {
+        activity.unknown_job += 1;
+        return;
+    };
+    let checked = check_job_nonce(job, &n);
+    let chip = if chain.asic_cnt == 1 {
+        Some(0)
+    } else {
+        model.nonce_chip_index(
+            n.nonce,
+            board::HW_VERSION_ROLLING,
+            chain.asic_cnt,
+            chain.asic_addr_interval,
+        )
+    };
+    activity.record(
+        chip,
+        activity::core_of(n.nonce),
+        n.small_core,
+        activity::meets_difficulty_1(&checked.hash),
+    );
+}
+
+/// Reads the chips' core registers (`miner_core::coredump::plan`), the nonces kept away by the
+/// highest ticket mask and the reads' returns let through `MISC_CONTROL`, which is put back after.
+async fn run_core_reads(
+    chain: &mut AsicChain<'_, '_, '_>,
+    uart: &Mutex<NoopRawMutex, &mut AsicUart>,
+    frequency: f32,
+) -> CoreScan {
+    debug::making(debug::Phase::ReadingCores);
+    let cores = board::Asic::default()
+        .core_count()
+        .min(usize::from(u16::MAX)) as u16;
+    let Some(mut scan) = debug::new_core_scan(chain.asic_cnt, cores) else {
+        let mut empty = CoreScan::new(Box::new([]));
+        let _ = empty.status.push_str("no memory left for it");
+        return empty;
+    };
+    let status = match read_cores(chain, uart, frequency, cores, &mut scan).await {
+        Ok(status) => status,
+        Err(e) => status_text(format_args!("Chain error: {e:?}")),
+    };
+    scan.status = status.chars().take(64).collect();
+    wlog!(
+        Info,
+        "asic",
+        "debug: {} core register reads ({} dropped): {}",
+        scan.count(),
+        scan.dropped(),
+        scan.status.as_str()
+    );
+    scan
+}
+
+async fn read_cores(
+    chain: &mut AsicChain<'_, '_, '_>,
+    uart: &Mutex<NoopRawMutex, &mut AsicUart>,
+    frequency: f32,
+    cores: u16,
+    scan: &mut CoreScan,
+) -> Result<String<128>, ChainError> {
+    let chips = chain.asic_cnt;
+    let Some(misc_control) = chain.read_register(0, coredump::MISC_CONTROL).await? else {
+        return Ok(status_text(format_args!("MISC_CONTROL did not answer")));
+    };
+    let frame = 11;
+    let Some(mut rx) = system::zeroed_bytes(frame * chips * (usize::from(cores) + 2)) else {
+        return Ok(status_text(format_args!("no memory left for the answers")));
+    };
+    let Some(mut latched) = system::zeroed_bytes(LATCHED_BYTES) else {
+        return Ok(status_text(format_args!("no memory left for the answers")));
+    };
+    let mut uart = uart.lock().await;
+    scan.set_chain(uart.baudrate(), frequency);
+    let quiet = TicketMask::from_difficulty(1 << 31).val();
+    write_frame(
+        &mut uart,
+        &Command::write_reg(TicketMask::ADDR, quiet, Destination::All),
+    )
+    .await?;
+    scan.set_ticket_mask(quiet);
+    // the nonces found before
+    Timer::after(Duration::from_millis(200)).await;
+    let (n, _) = exchange(
+        &mut uart,
+        &miner_core::regdump::read_command(coredump::CORE_RESPONSE),
+        1,
+        &mut latched,
+        ANSWER_TIMEOUT,
+        ANSWER_GAP,
+    )
+    .await;
+    scan.set_before(&latched[..n]);
+    let written = misc_control | coredump::CORE_READ_RETURNS;
+    write_frame(
+        &mut uart,
+        &Command::write_reg(coredump::MISC_CONTROL, written, Destination::All),
+    )
+    .await?;
+    scan.set_misc_control(misc_control, written);
+    Timer::after(CORE_MEASURE_DELAY).await;
+    let control =
+        |value: u32| Command::write_reg(coredump::CORE_REGISTER_CONTROL, value, Destination::All);
+    let mut status = status_text(format_args!("done"));
+    let mut receive_errors = 0;
+    for read in coredump::plan(cores) {
+        if !power::mining() {
+            status = status_text(format_args!("mining stopped"));
+            break;
+        }
+        if let Some(measure) = read.measure {
+            write_frame(&mut uart, &control(measure.control(measure.value))).await?;
+            Timer::after(CORE_MEASURE_DELAY).await;
+        }
+        let expected = if read.core.is_some() {
+            3
+        } else {
+            usize::from(cores) + 2
+        };
+        let limit = (frame * chips * expected).min(rx.len());
+        let (answered, lost) = exchange(
+            &mut uart,
+            &control(read.control()),
+            1,
+            &mut rx[..limit],
+            CORE_ANSWER_TIMEOUT,
+            CORE_ANSWER_GAP,
+        )
+        .await;
+        let (n, lost_latched) = exchange(
+            &mut uart,
+            &miner_core::regdump::read_command(coredump::CORE_RESPONSE),
+            1,
+            &mut latched,
+            ANSWER_TIMEOUT,
+            ANSWER_GAP,
+        )
+        .await;
+        receive_errors += lost + lost_latched;
+        if let Some(measure) = read.measure {
+            write_frame(&mut uart, &control(measure.control(measure.undo))).await?;
+        }
+        scan.record(&read, &rx[..answered], &latched[..n]);
+    }
+    write_frame(
+        &mut uart,
+        &Command::write_reg(coredump::MISC_CONTROL, misc_control, Destination::All),
+    )
+    .await?;
+    if receive_errors > 0 {
+        status = status_text(format_args!("{status}, {receive_errors} receive errors"));
+    }
+    Ok(status)
+}
+
+/// Writes `frame` to the chips.
+async fn write_frame(uart: &mut AsicUart, frame: &[u8]) -> Result<(), ChainError> {
+    use embedded_io_async::Write;
+    uart.write_all(frame)
+        .await
+        .map_err(bm13xx_chain::Error::Io)?;
+    uart.flush().await.map_err(bm13xx_chain::Error::Io)
 }
 
 /// Reads every register address on the whole chain into a new scan of `dump`, the chips at
@@ -458,36 +809,58 @@ async fn read_register(
     expected: usize,
     rx: &mut [u8; RX_MAX],
 ) -> usize {
+    let command = miner_core::regdump::read_command(reg);
+    exchange(uart, &command, expected, rx, ANSWER_TIMEOUT, ANSWER_GAP)
+        .await
+        .0
+}
+
+/// Receive errors an exchange goes on after: a byte lost to an overflowed FIFO, a framing error.
+const RECEIVE_ERRORS: u32 = 16;
+
+/// Writes `frame` to the chips and reads what the chain answers into `rx`: `expected` bytes
+/// (at least one) waited for until `timeout`, then whatever follows without a gap of `gap`. What
+/// came before is dropped. Returns the bytes read and the receive errors met, after each of which
+/// it reads on.
+async fn exchange(
+    uart: &mut AsicUart,
+    frame: &[u8],
+    expected: usize,
+    rx: &mut [u8],
+    timeout: Duration,
+    gap: Duration,
+) -> (usize, u32) {
     use embedded_io_async::{Read, Write};
-    // what came before
     while let Ok(true) = embedded_io::ReadReady::read_ready(uart) {
         if !matches!(uart.read(rx).await, Ok(n) if n > 0) {
             break;
         }
     }
-    let command = miner_core::regdump::read_command(reg);
-    if uart.write_all(&command).await.is_err() || uart.flush().await.is_err() {
-        return 0;
+    if uart.write_all(frame).await.is_err() || uart.flush().await.is_err() {
+        return (0, 0);
     }
     let mut received = 0;
-    let deadline = Instant::now() + ANSWER_TIMEOUT;
-    let expected = expected.min(RX_MAX);
+    let mut errors = 0;
+    let deadline = Instant::now() + timeout;
+    let expected = expected.clamp(1, rx.len());
     while received < expected {
         match with_deadline(deadline, uart.read(&mut rx[received..expected])).await {
             Ok(Ok(n)) if n > 0 => received += n,
+            Ok(Err(_)) if errors < RECEIVE_ERRORS => errors += 1,
             _ => break,
         }
     }
     if received == 0 {
-        return 0;
+        return (0, errors);
     }
-    while received < RX_MAX {
-        match with_timeout(ANSWER_GAP, uart.read(&mut rx[received..])).await {
+    while received < rx.len() {
+        match with_timeout(gap, uart.read(&mut rx[received..])).await {
             Ok(Ok(n)) if n > 0 => received += n,
+            Ok(Err(_)) if errors < RECEIVE_ERRORS => errors += 1,
             _ => break,
         }
     }
-    received
+    (received, errors)
 }
 
 async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(), ChainError> {
@@ -789,44 +1162,15 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
         }
         if Instant::now() >= next_job {
             if let Ok(job) = JOBS.try_receive() {
-                let id = if board::HW_VERSION_ROLLING {
-                    // the chips roll the bits the job allows
-                    let mask = job.version_mask & VERSION_MASK_REQUEST;
-                    if mask != chip_mask {
-                        wlog!(Info, "asic", "version mask {:#010x}", mask);
-                        while let Some(step) = model.set_version_rolling_next(
-                            mask,
-                            chain.asic_cnt,
-                            chain.asic_addr_interval,
-                        ) {
-                            shared.send(&step.cmd).await?;
-                            Timer::after_millis(u64::from(step.delay_ms)).await;
-                        }
-                        chip_mask = mask;
-                    }
-                    chain
-                        .send_job(
-                            job.version,
-                            job.prev_blockhash_display(),
-                            job.merkle_root_display(),
-                            job.nbits,
-                            job.ntime,
-                        )
-                        .await?
-                } else {
-                    // a midstate for each small core of a core, each of its own version
-                    midstate_job = (midstate_job + 1) % JOB_IDS as u8;
-                    let frame = Command::job_midstate(
-                        midstate_job,
-                        job.nbits,
-                        job.ntime,
-                        midstate::merkle_root_end(&job),
-                        midstate::midstates(&job, job.version_mask, MAX_MIDSTATES),
-                        MAX_MIDSTATES,
-                    );
-                    shared.send(&frame).await?;
-                    midstate_job
-                };
+                let id = send_work(
+                    &mut chain,
+                    shared,
+                    &mut model,
+                    &mut chip_mask,
+                    &mut midstate_job,
+                    &job,
+                )
+                .await?;
                 // a job that rolls fewer versions lasts less
                 next_job = Instant::now() + job_interval(expected, job.version_mask);
                 LAST_JOB_MS.store(Instant::now().as_millis() as u32, Ordering::Relaxed);
@@ -834,6 +1178,53 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
             }
         }
         Timer::after(POLL_PERIOD).await;
+    }
+}
+
+/// Sends `job` to the chips and returns the job id it went with. With hardware version rolling the
+/// chips roll the bits the job allows, their mask (`chip_mask`) changed first when it differs;
+/// without, a midstate goes to each small core of a core, each of its own version.
+async fn send_work(
+    chain: &mut AsicChain<'_, '_, '_>,
+    shared: SharedUart<'_, '_>,
+    model: &mut board::Asic,
+    chip_mask: &mut u32,
+    midstate_job: &mut u8,
+    job: &MiningJob,
+) -> Result<u8, ChainError> {
+    if board::HW_VERSION_ROLLING {
+        let mask = job.version_mask & VERSION_MASK_REQUEST;
+        if mask != *chip_mask {
+            wlog!(Info, "asic", "version mask {:#010x}", mask);
+            while let Some(step) =
+                model.set_version_rolling_next(mask, chain.asic_cnt, chain.asic_addr_interval)
+            {
+                shared.send(&step.cmd).await?;
+                Timer::after_millis(u64::from(step.delay_ms)).await;
+            }
+            *chip_mask = mask;
+        }
+        chain
+            .send_job(
+                job.version,
+                job.prev_blockhash_display(),
+                job.merkle_root_display(),
+                job.nbits,
+                job.ntime,
+            )
+            .await
+    } else {
+        *midstate_job = (*midstate_job + 1) % JOB_IDS as u8;
+        let frame = Command::job_midstate(
+            *midstate_job,
+            job.nbits,
+            job.ntime,
+            midstate::merkle_root_end(job),
+            midstate::midstates(job, job.version_mask, MAX_MIDSTATES),
+            MAX_MIDSTATES,
+        );
+        shared.send(&frame).await?;
+        Ok(*midstate_job)
     }
 }
 
@@ -883,30 +1274,65 @@ pub fn asic_difficulty_now() -> u32 {
 /// The register counting a chip's nonce errors.
 const NONCE_ERROR_COUNTER: u8 = 0x4C;
 
+/// A nonce response's fields.
+struct NonceResponse {
+    job_id: usize,
+    nonce: u32,
+    /// The version bits the chip rolled, with hardware version rolling.
+    version_bits: Option<u32>,
+    /// The midstate it hashed, without.
+    midstate: Option<usize>,
+    small_core: usize,
+}
+
+fn nonce_response(resp: &ResponseType) -> Option<NonceResponse> {
+    match resp {
+        ResponseType::JobVer(r) => Some(NonceResponse {
+            job_id: r.job_id,
+            nonce: r.nonce,
+            version_bits: Some(r.version_bit),
+            midstate: None,
+            small_core: r.small_core_id,
+        }),
+        // a midstate job: the small core that found it hashed its own midstate
+        ResponseType::Job(r) => Some(NonceResponse {
+            job_id: r.job_id,
+            nonce: r.nonce,
+            version_bits: None,
+            midstate: Some(r.small_core_id),
+            small_core: r.small_core_id,
+        }),
+        ResponseType::Reg(_) => None,
+    }
+}
+
+/// Rebuilds the header the chip hashed for `job` and measures it.
+fn check_job_nonce(job: &MiningJob, n: &NonceResponse) -> CheckedNonce {
+    let mask = job.version_mask;
+    let version_bits = n.version_bits.or_else(|| {
+        n.midstate
+            .filter(|_| mask != 0)
+            .map(|i| midstate::version_of(job.version, mask, i))
+    });
+    check_nonce(job, n.nonce, version_bits, mask)
+}
+
 /// Checks a nonce returned by a chip and queues it as a share if the pool wants it. Returns the
 /// nonce difficulty when it is valid, an error when it is not, `None` for other responses.
 fn handle_response(book: &JobBook<JOB_IDS>, resp: ResponseType) -> Option<Result<f64, ()>> {
     let found_us = embassy_time::Instant::now().as_micros();
-    let (job_id, nonce, version_bits, midstate_index) = match resp {
-        ResponseType::JobVer(r) => (r.job_id, r.nonce, Some(r.version_bit), None),
-        // a midstate job: the small core that found it hashed its own midstate
-        ResponseType::Job(r) => (r.job_id, r.nonce, None, Some(r.small_core_id)),
-        ResponseType::Reg(r) => {
+    let Some(n) = nonce_response(&resp) else {
+        if let ResponseType::Reg(r) = resp {
             debug!("register response: {}", r);
-            return None;
         }
-    };
-    let Some(job) = book.get(job_id as u8) else {
-        warn!("nonce {:#010x} for unknown job id {}", nonce, job_id);
         return None;
     };
-    let mask = job.version_mask;
-    let version_bits = version_bits.or_else(|| {
-        midstate_index
-            .filter(|_| mask != 0)
-            .map(|i| midstate::version_of(job.version, mask, i))
-    });
-    let checked = check_nonce(job, nonce, version_bits, mask);
+    let nonce = n.nonce;
+    let Some(job) = book.get(n.job_id as u8) else {
+        warn!("nonce {:#010x} for unknown job id {}", nonce, n.job_id);
+        return None;
+    };
+    let checked = check_job_nonce(job, &n);
     let pool_difficulty = job.share_difficulty(POOL_DIFFICULTY.lock(Cell::get));
     if checked.difficulty < asic_difficulty_now() as f64 {
         // the chips only report nonces above their ticket mask
