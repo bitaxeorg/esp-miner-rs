@@ -432,6 +432,8 @@ pub struct Cell {
     /// Nonces the chips returned, and those in error, while measured.
     pub nonces: u32,
     pub errors: u32,
+    /// Fan: highest duty (%).
+    pub fan_max_pct: f32,
 }
 
 impl Default for Cell {
@@ -449,6 +451,7 @@ impl Default for Cell {
             vcore_mv: f32::NAN,
             nonces: 0,
             errors: 0,
+            fan_max_pct: f32::NAN,
         }
     }
 }
@@ -722,6 +725,8 @@ pub struct Sample {
     /// Hottest chip (°C).
     pub temp_c: f32,
     pub vr_temp_c: Option<f32>,
+    /// Fan duty (%).
+    pub fan_percent: Option<f32>,
     pub power_w: Option<f32>,
     pub input_v: Option<f32>,
     pub vcore_v: Option<f32>,
@@ -808,6 +813,7 @@ struct Readings {
     vr_temp: Stat,
     power: Stat,
     vcore: Stat,
+    fan: Stat,
 }
 
 impl Readings {
@@ -816,6 +822,7 @@ impl Readings {
         self.vr_temp.add(s.vr_temp_c);
         self.power.add(s.power_w);
         self.vcore.add(s.vcore_v);
+        self.fan.add(s.fan_percent);
     }
 }
 
@@ -970,6 +977,7 @@ impl PointMeter {
             vcore_mv: vcore * 1000.0,
             nonces: self.nonces.min(u64::from(u32::MAX)) as u32,
             errors: self.errors.min(u64::from(u32::MAX)) as u32,
+            fan_max_pct: r.fan.max,
         }
     }
 
@@ -1110,7 +1118,7 @@ impl PointMeter {
 // ---- JSON
 
 /// The columns of a cell in the JSON, in order.
-pub const CELL_FIELDS: [&str; 13] = [
+pub const CELL_FIELDS: [&str; 14] = [
     "state",
     "reason",
     "hashrate",
@@ -1124,6 +1132,7 @@ pub const CELL_FIELDS: [&str; 13] = [
     "nonces",
     "errors",
     "seconds",
+    "fanMax",
 ];
 
 /// Bytes the JSON of a test takes, at most: for a buffer sized once.
@@ -1183,6 +1192,7 @@ fn write_cell<W: Write>(j: &mut JsonWriter<W>, c: &Cell) {
     for count in [c.nonces, c.errors, u32::from(c.measured_s)] {
         j.num(count);
     }
+    j.fixed(c.fan_max_pct.into(), 0);
     j.end_array();
 }
 
@@ -1316,9 +1326,10 @@ pub fn write_json<W: Write>(
 
 // ---- storage
 
-/// The first bytes of a stored test, and its format's version.
+/// The first bytes of a stored test, and its format's version: 2 adds the fan to each cell; a
+/// test stored by version 1 is still read, its fan unknown.
 const MAGIC: [u8; 2] = *b"AT";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 /// A stored measurement that is unknown.
 const NONE_U16: u16 = u16::MAX;
 
@@ -1357,7 +1368,7 @@ fn unscaled_opt(v: u16, scale: f32) -> Option<f32> {
 }
 
 /// Bytes a stored cell takes.
-pub const STORED_CELL: usize = 28;
+pub const STORED_CELL: usize = 30;
 
 impl Run {
     /// The test in a compact binary form, to keep across restarts.
@@ -1404,6 +1415,7 @@ impl Run {
             put16(&mut out, scaled(cell.vcore_mv, 10.0));
             put32(&mut out, cell.nonces);
             put32(&mut out, cell.errors);
+            put16(&mut out, scaled(cell.fan_max_pct, 10.0));
         }
         out
     }
@@ -1411,7 +1423,11 @@ impl Run {
     /// A test from [`Run::encode`]'s bytes; `None` when they are not one.
     pub fn decode(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader(bytes);
-        if r.take(2)? != MAGIC || r.u8()? != VERSION {
+        if r.take(2)? != MAGIC {
+            return None;
+        }
+        let version = r.u8()?;
+        if !(1..=VERSION).contains(&version) {
             return None;
         }
         let end = match r.u8()? {
@@ -1472,6 +1488,11 @@ impl Run {
                 vcore_mv: unscaled(r.u16()?, 10.0),
                 nonces: r.u32()?,
                 errors: r.u32()?,
+                fan_max_pct: if version >= 2 {
+                    unscaled(r.u16()?, 10.0)
+                } else {
+                    f32::NAN
+                },
             };
         }
         r.0.is_empty().then_some(run)

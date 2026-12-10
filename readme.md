@@ -62,11 +62,11 @@ This is a proof of concept:
   `/api/system/autotune`) tries the ASICs over a grid of core voltages and frequencies while they
   mine: for each core voltage from the lowest, the frequencies from the lowest upward, each point
   settling a minute and measured ten (hashrate from the chips' counters, board power, J/TH,
-  temperatures, nonces in error). A point with too many errors, beyond a temperature, power or
-  input voltage limit, or with a chip or hash domain failing ends its core voltage; after a chip
-  or hash domain failure the chain starts again at the next core voltage. The saved
-  settings never change during the test and come back at its end; the results, kept across
-  restarts, show as a heat map of efficiency, and a click applies a point.
+  temperatures, the fan's highest duty, nonces in error). A point with too many errors, beyond a
+  temperature, power or input voltage limit, or with a chip or hash domain failing ends its core
+  voltage; after a chip or hash domain failure the chain starts again at the next core voltage.
+  The saved settings never change during the test and come back at its end; the results, kept
+  across restarts, show as a heat map of efficiency, and a click applies a point.
 - Debug (Logs page) hard resets the ASIC and reads every register address of the chain, twice at
   reset and twice once the chain is brought up, recording the frames sent in between; mining then
   starts again. The device then publishes this debug report itself, over TLS, to

@@ -28,6 +28,9 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - Debug and the Update button: when the server cannot be reached, the message tells whether its
   name was not resolved or the connection failed, and the log gives the error and the address;
   a pool's connection error in the log gives the address too.
+- Auto-tune: each point shows the fan's highest duty during its measurement (since the limits
+  applied, for a failed point), in its square and its tooltip, and `/api/system/autotune` gives it
+  as `fanMax`; the results saved before still read, their fan unknown.
 
 ## 0.5.0 - 2026-12-09
 

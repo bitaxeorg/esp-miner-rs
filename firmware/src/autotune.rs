@@ -273,6 +273,7 @@ fn sample() -> Sample {
             invalid_nonces: s.nonces_invalid,
             temp_c: s.asic_temp_c,
             vr_temp_c: s.vr_temp_c,
+            fan_percent: Some(s.fan_percent),
             power_w: s.power_w,
             input_v: s.vin_v,
             vcore_v: s.vcore_v,

@@ -1493,10 +1493,12 @@ function autotuneCell(c, v, f, x, y, w, h, color) {
     }
     lines.push([hashSuffix(c.hashrate), ""]);
     if (c.tempMax !== null) lines.push([c.tempMax.toFixed(1) + " °C", ""]);
+    if (c.fanMax !== null) lines.push(["fan " + c.fanMax + " %", ""]);
   } else if (c.state === "failed") {
     lines.push([AUTOTUNE_REASONS[c.reason] || "Failed", "at-big"]);
     if (c.power !== null) lines.push([c.power.toFixed(1) + " W max", ""]);
     if (c.tempMax !== null) lines.push([c.tempMax.toFixed(1) + " °C max", ""]);
+    if (c.fanMax !== null) lines.push(["fan " + c.fanMax + " % max", ""]);
   } else if (c.state === "running") {
     const p = at.current;
     lines.push(["testing", "at-big"]);
@@ -1518,6 +1520,7 @@ function autotuneCell(c, v, f, x, y, w, h, color) {
     if (c.efficiency !== null) title.push("Efficiency: " + c.efficiency.toFixed(2) + " J/TH");
     if (c.tempAvg !== null) title.push("ASIC: " + c.tempAvg.toFixed(1) + " °C, " + c.tempMax.toFixed(1) + " °C max");
     if (c.vrTempAvg !== null) title.push("VR: " + c.vrTempAvg.toFixed(1) + " °C, " + c.vrTempMax.toFixed(1) + " °C max");
+    if (c.fanMax !== null) title.push("Fan: " + c.fanMax + " % max");
     if (c.coreVoltage !== null) title.push("Core voltage read: " + c.coreVoltage + " mV");
     title.push("Nonces: " + c.nonces + ", in error: " + c.errors);
     title.push("Measured: " + autotuneDuration(c.seconds));

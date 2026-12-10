@@ -364,6 +364,7 @@ fn steady(t_s: u64) -> Sample {
         invalid_nonces: 0,
         temp_c: 60.0,
         vr_temp_c: Some(55.0),
+        fan_percent: Some(40.0),
         power_w: Some(18.0),
         input_v: Some(5.1),
         vcore_v: Some(1.15),
@@ -421,6 +422,48 @@ fn a_steady_point_settles_then_is_measured_to_the_end() {
     assert!((cell.vcore_mv - 1150.0).abs() < 0.01);
     assert_eq!(cell.errors, 0);
     assert_eq!(cell.nonces, 15);
+    assert_eq!(cell.fan_max_pct, 40.0);
+}
+
+#[test]
+fn the_fan_peak_is_the_highest_duty_of_the_readings_kept() {
+    // the fan at 95 % while settling, 85 % for a second while measured
+    let fan = |t: u64| Sample {
+        fan_percent: Some(match t {
+            5 => 95.0,
+            25 => 85.0,
+            _ => 40.0,
+        }),
+        ..steady(t)
+    };
+    let mut meter = started(fan);
+    let (verdict, _) = run_meter(&mut meter, 1, 100, fan);
+    let Verdict::Finished(cell) = verdict else {
+        panic!("not finished")
+    };
+    assert_eq!(cell.fan_max_pct, 85.0);
+    // a point that fails shows the readings since the limits applied, settling included
+    let failing = |t: u64| Sample {
+        temp_c: if t >= 30 { 90.0 } else { 60.0 },
+        ..fan(t)
+    };
+    let mut meter = started(failing);
+    let (verdict, _) = run_meter(&mut meter, 1, 100, failing);
+    let Verdict::Finished(cell) = verdict else {
+        panic!("not finished")
+    };
+    assert_eq!((cell.state, cell.fan_max_pct), (CellState::Failed, 95.0));
+    // without a fan reading, unknown
+    let none = |t: u64| Sample {
+        fan_percent: None,
+        ..steady(t)
+    };
+    let mut meter = started(none);
+    let (verdict, _) = run_meter(&mut meter, 1, 100, none);
+    let Verdict::Finished(cell) = verdict else {
+        panic!("not finished")
+    };
+    assert!(cell.fan_max_pct.is_nan());
 }
 
 #[test]
@@ -730,6 +773,7 @@ fn finished_run() -> Run {
             vcore_mv: 1098.4,
             nonces: 512,
             errors: 3,
+            fan_max_pct: 72.0,
         },
     );
     run.finish(
@@ -769,6 +813,8 @@ fn a_test_survives_its_storage() {
     assert!((c.temp_avg_c - 55.2).abs() < 0.05);
     assert!((c.vcore_mv - 1098.4).abs() < 0.05);
     assert!(c.vr_temp_avg_c.is_nan() && c.vr_temp_max_c.is_nan());
+    assert_eq!(c.fan_max_pct, 72.0);
+    assert!(back.cells[1].fan_max_pct.is_nan());
     assert_eq!(back.cells[1].reason, Reason::Errors);
     assert_eq!(back.cells[2].state, CellState::Skipped);
     assert_eq!(back.cells[3].state, CellState::Running);
@@ -776,7 +822,7 @@ fn a_test_survives_its_storage() {
     let restored = back.restored();
     assert_eq!(restored.end, Some(End::Interrupted));
     assert_eq!(restored.cells[3].state, CellState::Interrupted);
-    // a 10 × 10 test fits an NVS blob of a few kB
+    // a 10 × 10 test fits one chunk of an NVS blob, 4000 bytes
     let mut full = Run::new(
         Config {
             voltages: Vec::from_slice(&[
@@ -792,8 +838,30 @@ fn a_test_survives_its_storage() {
     );
     full.stop(End::Completed);
     let bytes = full.encode();
-    assert!(bytes.len() < 3000, "{}", bytes.len());
+    assert!(bytes.len() < 4000, "{}", bytes.len());
     assert_eq!(Run::decode(&bytes).unwrap().encode(), bytes);
+}
+
+#[test]
+fn a_test_stored_by_the_first_format_is_read_without_its_fan() {
+    let run = finished_run();
+    let bytes = run.encode();
+    let cells = run.grid().len();
+    let header = bytes.len() - cells * STORED_CELL;
+    // the first format: version 1, cells without their last two bytes
+    let mut v1 = bytes[..header].to_vec();
+    v1[2] = 1;
+    for cell in bytes[header..].chunks(STORED_CELL) {
+        v1.extend_from_slice(&cell[..STORED_CELL - 2]);
+    }
+    let back = Run::decode(&v1).unwrap();
+    let c = back.cells[0];
+    assert_eq!((c.state, c.nonces, c.errors), (CellState::Done, 512, 3));
+    assert!((c.hashrate_ghs - 812.34).abs() < 0.01);
+    assert!(c.fan_max_pct.is_nan());
+    assert_eq!(back.cells[3].state, CellState::Running);
+    // written again, in the current format
+    assert_eq!(back.encode()[2], 2);
 }
 
 #[test]
@@ -837,7 +905,7 @@ fn the_json_of_a_running_test_has_every_cell() {
     };
     let out = json(Some(&run), Some(&progress));
     assert!(out.starts_with(
-        r#"{"state":"running","running":true,"settings":{"coreVoltage":1150,"frequency":525},"voltages":[1100,1150,1200],"frequencies":[490,525,550],"settle":10,"measure":30,"limits":{"maxTemp":70.0,"maxVrTemp":90.0,"maxPower":40.0,"maxCurrent":22.5,"minInputVoltage":4.50},"before":{"coreVoltage":1150,"frequency":525},"current":{"coreVoltage":1150,"frequency":490,"phase":"measuring","waiting":false,"elapsed":12,"duration":30},"remaining":368,"best":[0,0],"fields":["state","reason","hashrate","power","efficiency","tempAvg","tempMax","vrTempAvg","vrTempMax","coreVoltage","nonces","errors","seconds"],"cells":[["done",null,812.3,14.56,17.92,55.2,57.9,null,null,1098,512,3,600],["failed","errors",901.0,null,null,null,null,null,null,null,40,21,12],["skipped",null,"#
+        r#"{"state":"running","running":true,"settings":{"coreVoltage":1150,"frequency":525},"voltages":[1100,1150,1200],"frequencies":[490,525,550],"settle":10,"measure":30,"limits":{"maxTemp":70.0,"maxVrTemp":90.0,"maxPower":40.0,"maxCurrent":22.5,"minInputVoltage":4.50},"before":{"coreVoltage":1150,"frequency":525},"current":{"coreVoltage":1150,"frequency":490,"phase":"measuring","waiting":false,"elapsed":12,"duration":30},"remaining":368,"best":[0,0],"fields":["state","reason","hashrate","power","efficiency","tempAvg","tempMax","vrTempAvg","vrTempMax","coreVoltage","nonces","errors","seconds","fanMax"],"cells":[["done",null,812.3,14.56,17.92,55.2,57.9,null,null,1098,512,3,600,72],["failed","errors",901.0,null,null,null,null,null,null,null,40,21,12,null],["skipped",null,"#
     ), "{out}");
     assert_eq!(out.matches(r#"["pending""#).count(), 5);
     assert!(out.len() < json_capacity(9), "{}", out.len());
@@ -896,6 +964,7 @@ fn the_json_of_a_full_grid_fits_its_capacity() {
                     vcore_mv: 1234.5,
                     nonces: 4_000_000_000,
                     errors: 4_000_000_000,
+                    fan_max_pct: 100.0,
                 },
             );
         }
