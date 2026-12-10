@@ -82,8 +82,8 @@ fn job(job_id: u32, prev: u8, script_sig_len: u8) -> Job {
 
 fn work() -> Work {
     let mut work = Work::new(&SESSION, Some(&PAYOUT), b"esp-miner-rs");
-    work.set_difficulty(512.0);
-    assert!(work.new_job(job(7, 0x33, 0)));
+    work.set_target(512.0, 2);
+    assert!(work.new_job(job(7, 0x33, 0)).unwrap());
     work
 }
 
@@ -104,7 +104,7 @@ fn each_roll_has_its_own_extranonce_and_merkle_root() {
     let mut work = work();
     let a = work.roll::<Sha256>().unwrap().unwrap();
     let b = work.roll::<Sha256>().unwrap().unwrap();
-    assert_eq!(a.pool_job_id, "7");
+    assert_eq!(a.pool_job_id, "7:2");
     assert_eq!(a.extranonce2, [0xab, 0xcd, 0, 0, 0, 0]);
     assert_eq!(b.extranonce2, [0xab, 0xcd, 1, 0, 0, 0]);
     assert_ne!(a.merkle_root, b.merkle_root);
@@ -121,7 +121,7 @@ fn a_share_passes_the_servers_checks() {
     let job = work.roll::<Sha256>().unwrap().unwrap();
     let share = share_of(&job, 42);
     let mut buf = [0u8; 1024];
-    let len = work.submission(&share, 5, 2, &mut buf).unwrap();
+    let len = work.submission(&share, 5, &mut buf).unwrap();
     let StratumMessage::SubmitShare(submit) = decode_frame(&buf[..len]).unwrap() else {
         panic!("not a share");
     };
@@ -157,31 +157,27 @@ fn a_new_block_makes_the_jobs_stale() {
     let mut work = work();
     let first = work.roll::<Sha256>().unwrap().unwrap();
     // a new template of the same block: the job before stays, for its shares
-    assert!(!work.new_job(job(8, 0x33, 0)));
+    assert!(!work.new_job(job(8, 0x33, 0)).unwrap());
     let mut buf = [0u8; 1024];
-    assert!(work
-        .submission(&share_of(&first, 1), 1, 0, &mut buf)
-        .is_some());
+    assert!(work.submission(&share_of(&first, 1), 1, &mut buf).is_some());
     // the extranonce starts again on the new job
     assert_eq!(work.roll::<Sha256>().unwrap().unwrap().extranonce2[2], 0);
     // a new block: the jobs before are gone
-    assert!(work.new_job(job(9, 0x44, 0)));
-    assert!(work
-        .submission(&share_of(&first, 1), 2, 0, &mut buf)
-        .is_none());
+    assert!(work.new_job(job(9, 0x44, 0)).unwrap());
+    assert!(work.submission(&share_of(&first, 1), 2, &mut buf).is_none());
 }
 
 #[test]
 fn a_scriptsig_length_set_by_the_server_leaves_out_the_graffiti() {
     let mut work = Work::new(&SESSION, Some(&PAYOUT), b"esp-miner-rs");
     // head 2, template graffiti 4, then 4 bytes of extranonce: 2 for the session, 2 rolled
-    work.new_job(job(1, 0x33, 10));
+    work.new_job(job(1, 0x33, 10)).unwrap();
     let a = work.roll::<Sha256>().unwrap().unwrap();
     let b = work.roll::<Sha256>().unwrap().unwrap();
     assert_eq!(a.extranonce2, [0xab, 0xcd, 0, 0]);
     assert_eq!(b.extranonce2, [0xab, 0xcd, 1, 0]);
     let mut buf = [0u8; 1024];
-    let len = work.submission(&share_of(&b, 3), 1, 0, &mut buf).unwrap();
+    let len = work.submission(&share_of(&b, 3), 1, &mut buf).unwrap();
     let StratumMessage::SubmitShare(submit) = decode_frame(&buf[..len]).unwrap() else {
         panic!("not a share");
     };
@@ -204,6 +200,75 @@ fn the_coinbase_tells_its_height_and_payout() {
     assert_eq!(info.total_value, 5_000_000_000);
     assert!(!work.unpaid());
     let mut unpaid = Work::new(&SESSION, None, b"");
-    unpaid.new_job(job(1, 0x33, 0));
+    unpaid.new_job(job(1, 0x33, 0)).unwrap();
     assert!(unpaid.unpaid());
+}
+
+#[test]
+fn in_flight_share_keeps_original_target_id_after_retarget() {
+    let mut work = work(); // rolled under target_id = 2
+    let old_job = work.roll::<Sha256>().unwrap().unwrap();
+    // Server retargets to target_id = 3 before old_job's share is submitted.
+    work.set_target(2048.0, 3);
+    let new_job = work.roll::<Sha256>().unwrap().unwrap();
+
+    let mut buf = [0u8; 1024];
+    let len = work
+        .submission(&share_of(&old_job, 11), 1, &mut buf)
+        .unwrap();
+    let StratumMessage::SubmitShare(old_submit) = decode_frame(&buf[..len]).unwrap() else {
+        panic!("not a share");
+    };
+    assert_eq!((old_submit.job_id, old_submit.target_id), (7, 2));
+
+    let len = work
+        .submission(&share_of(&new_job, 22), 2, &mut buf)
+        .unwrap();
+    let StratumMessage::SubmitShare(new_submit) = decode_frame(&buf[..len]).unwrap() else {
+        panic!("not a share");
+    };
+    assert_eq!((new_submit.job_id, new_submit.target_id), (7, 3));
+}
+
+#[test]
+fn invalid_job_is_rejected_without_replacing_active_job() {
+    let mut work = work();
+    let mut bad = job(8, 0x33, 0);
+    bad.nbits = 0;
+    assert_eq!(work.new_job(bad), Err(JobPrepError::ZeroNbits));
+    assert_eq!(work.newest().unwrap().job_id, 7);
+
+    let mut bad_budget = job(9, 0x33, 0);
+    bad_budget.coinbase_weight_budget = 4;
+    assert_eq!(
+        work.new_job(bad_budget),
+        Err(JobPrepError::WeightBudgetExceeded)
+    );
+    assert_eq!(work.newest().unwrap().job_id, 7);
+}
+
+#[test]
+fn tight_weight_budget_clamps_rolled_extranonce() {
+    let mut work = Work::new(&SESSION, Some(&PAYOUT), b"");
+    work.set_target(512.0, 1);
+    let mut tight = job(10, 0x33, 0);
+    // session (2) + payout txout (8 + 1 + 22 = 31) = 33 bytes = 132 WU.
+    // 140 WU leaves room for 2 rolled counter bytes instead of 4.
+    tight.coinbase_weight_budget = 140;
+    assert!(work.new_job(tight).unwrap());
+    let rolled = work.roll::<Sha256>().unwrap().unwrap();
+    assert_eq!(rolled.extranonce2, [0xab, 0xcd, 0, 0]);
+}
+
+#[test]
+fn network_magic_matches_address_network() {
+    assert!(network_matches(Network::Main, MAINNET_MAGIC));
+    assert!(!network_matches(Network::Main, REGTEST_MAGIC));
+    assert!(!network_matches(Network::Main, TESTNET4_MAGIC));
+    assert!(network_matches(Network::Test, TESTNET4_MAGIC));
+    assert!(network_matches(Network::Test, TESTNET5_MAGIC));
+    assert!(network_matches(Network::Test, SIGNET_MAGIC));
+    assert!(!network_matches(Network::Test, MAINNET_MAGIC));
+    assert!(network_matches(Network::Regtest, REGTEST_MAGIC));
+    assert!(!network_matches(Network::Regtest, MAINNET_MAGIC));
 }

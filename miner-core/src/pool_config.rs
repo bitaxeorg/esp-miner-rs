@@ -178,11 +178,13 @@ impl PoolConfig {
     }
 }
 
-/// Splits a pool URL such as `stratum+tcp://pool.example:3333/path` into host and port.
+/// Splits a pool URL such as `stratum+tcp://pool.example:3333/path` or
+/// `stratum-local://worker@192.168.1.10:3332` into host and port.
 pub fn host_and_port(url: &str) -> (&str, Option<u16>) {
     let url = url.trim();
     let url = url.split_once("://").map_or(url, |(_, rest)| rest);
     let url = url.split(['/', '?']).next().unwrap_or("");
+    let url = url.rsplit_once('@').map_or(url, |(_, rest)| rest);
     match url.rsplit_once(':') {
         Some((host, port)) => match port.parse() {
             Ok(port) => (host, Some(port)),
@@ -308,6 +310,10 @@ mod tests {
         assert_eq!(
             host_and_port(" 192.168.1.10:3334/x "),
             ("192.168.1.10", Some(3334))
+        );
+        assert_eq!(
+            host_and_port("stratum-local://worker@192.168.1.10:3332"),
+            ("192.168.1.10", Some(3332))
         );
         let pool = PoolConfig::parse(
             r#"{"stratumURL":"stratum+tcp://h.example:4444","stratumPort":3333}"#,
