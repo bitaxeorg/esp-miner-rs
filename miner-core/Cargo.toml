@@ -28,7 +28,7 @@ qrcodegen-no-heap = "1.8.1"
 rand_core = "0.6"
 serde = { version = "1.0.228", default-features = false, features = ["derive"] }
 serde-json-core = { version = "0.7.0", default-features = false }
-stratum-local = { git = "https://github.com/GPTechinno/stratum-local-rs", branch = "hardware-sha256", default-features = false, features = ["miner"] }
+stratum-local = { version = "0.3.0", default-features = false, features = ["miner"] }
 
 [dev-dependencies]
 embassy-futures = "0.1"
@@ -38,7 +38,7 @@ noise_sv2 = "2.1"
 rand = "0.8"
 serde_json = "1"
 sha2 = { version = "0.11", default-features = false }
-stratum-local = { git = "https://github.com/GPTechinno/stratum-local-rs", branch = "hardware-sha256", features = ["server"] }
+stratum-local = { version = "0.3.0", features = ["server"] }
 
 [features]
 defmt = ["dep:defmt", "heapless/defmt", "datum-client/defmt", "embedded-bitcoin-rpc/defmt", "stratum-local/defmt"]

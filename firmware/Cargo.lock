@@ -3837,12 +3837,12 @@ dependencies = [
 [[package]]
 name = "stratum-local"
 version = "0.3.0"
-source = "git+https://github.com/GPTechinno/stratum-local-rs?branch=hardware-sha256#4f83d90e755fab7f85df6b976e8b11e526f30f9c"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f24a500133e3ef3cb3273c0fd968204870b01e842880a9f6971225d85bd3577"
 dependencies = [
  "defmt 1.2.0",
  "digest 0.11.3",
  "embedded-io-async 0.7.0",
- "sha2 0.11.1",
 ]
 
 [[package]]
