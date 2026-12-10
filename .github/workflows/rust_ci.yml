@@ -145,7 +145,7 @@ jobs:
   # A pushed tag vX.Y.Z, X.Y.Z being the version in firmware/Cargo.toml, makes a draft release with
   # the app image of every board, named as the update page of the web interface looks for it;
   # GitHub's digest of each image is what its firmware check compares. Its notes are the section
-  # `## X.Y.Z - <date>` of CHANGELOG.md. Published by hand.
+  # `## X.Y.Z - <date>` of CHANGELOG.md, then how to install from ESP-Miner. Published by hand.
   release:
     name: Release
     if: startsWith(github.ref, 'refs/tags/v')
@@ -178,6 +178,8 @@ jobs:
             echo "CHANGELOG.md has no section \"## $version - <date>\" or it is empty"
             exit 1
           fi
+          printf '\n**Install**: one image per board, `esp-miner-rs-bitaxe-<number>.bin`. From ESP-Miner, rename it `esp-miner.bin` first: the update page of AxeOS takes no other name ([Install](%s/%s#install)).\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" >> notes.md
           previous=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
           if [ -n "$previous" ]; then
             printf '\n**Full Changelog**: %s/%s/compare/%s...%s\n' \

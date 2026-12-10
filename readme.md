@@ -86,6 +86,22 @@ This is a proof of concept:
 - What still differs from AxeOS, on the display and in the web interface, is listed in
   [TODO.md](TODO.md).
 
+## Install
+
+Each [release][releases] has one app image per board, `esp-miner-rs-bitaxe-<number>.bin`, after
+the number printed on the board (`esp-miner-rs-bitaxe-601.bin` for a Gamma 601). The web interface
+is in the image: there is no `www.bin` to upload.
+
+- From ESP-Miner: rename the image to `esp-miner.bin`, then upload it as the firmware on the update
+  page of AxeOS, which refuses a file of any other name (every version of it). The board keeps
+  its settings: both firmwares share them in the NVS.
+- From esp-miner-rs: its update page takes the image under any name, and once Check finds a newer
+  release, its Update button has the board download its own image. Since 0.5.0, an update needs a
+  short press of the BOOT button in the 120 s before (the update page can turn this off).
+- Back to ESP-Miner: upload its `esp-miner.bin` on the update page of esp-miner-rs. AxeOS's pages
+  come from the `www` partition, which esp-miner-rs leaves as it was, unless a custom web
+  interface was uploaded there: then upload ESP-Miner's `www.bin` too.
+
 ## Architecture
 
 - `firmware/`: the firmware for the ESP32-S3, built from its own directory
@@ -193,6 +209,7 @@ Licensed under the GNU General Public License, version 3 or (at your option) any
 (`GPL-3.0-or-later`); see `LICENSE`. [htmx] (`firmware/web/htmx.min.js`) is under the BSD Zero Clause
 License (`firmware/web/htmx.LICENSE`).
 
+[releases]:https://github.com/bitaxeorg/esp-miner-rs/releases
 [esp-hal]:https://github.com/esp-rs/esp-hal
 [embassy]:https://github.com/embassy-rs/embassy
 [bm13xx-rs]:https://github.com/GPTechinno/bm13xx-rs
