@@ -23,6 +23,9 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - Dashboard: a warning when the pool's coinbase pays the miner nothing, or less than 95 % of its
   value, as ESP-Miner's; the pool form's Share Warning turns it off, and its Decode Coinbase Tx
   the coinbase's reading, both as in ESP-Miner.
+- Core Diagnosis (Settings, the BM1366, BM1368 and BM1370 boards): checks each core of the ASIC
+  while it mines, for 30 s to 10 min, its hits, its errors and its hash clock, and points out the
+  cores in error, slow, dead or off clock, on a grid of the chip's hash domains.
 - An overflow of the ASIC serial line's receive buffer no longer brings the chips up again: the
   frames it broke are dropped and mining goes on.
 

@@ -143,6 +143,9 @@ pub fn start(body: &str) -> Result<(), StartError> {
     if crate::debug::running() {
         return Err(refused("A debug report is being made"));
     }
+    if crate::cores::running() {
+        return Err(refused("A core diagnosis is running"));
+    }
     if BUSY
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()

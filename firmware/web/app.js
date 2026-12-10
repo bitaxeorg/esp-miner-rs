@@ -1585,3 +1585,231 @@ async function autotuneApply(v, f) {
   }
   setTimeout(autotunePoll, 500);
 }
+
+// Core diagnosis: the start form, where it stands, and each chip's cores in a grid (a row per
+// hash domain), coloured by verdict, hits, error rate or hash clock, from `/api/system/cores`
+const CORES_VERDICTS = {
+  ok: "OK", errors: "Errors", slow: "Slow", dead: "Dead", clock: "Clock off", noAnswer: "No answer",
+};
+const CORES_ENDS = {
+  completed: "Diagnosis completed", stopped: "Diagnosis stopped",
+  frequencyChanged: "Diagnosis ended early: the frequency changed", interrupted: "Diagnosis interrupted",
+};
+const CORES_PHASES = {
+  waiting: "waiting for a frequency change to end", starting: "reading the cores",
+  counting: "counting the nonces of every core", reading: "reading the cores",
+};
+let cores = null;
+let coresColour = "verdict";
+// what the result drawn shows: redrawn only when it changes, so that a table opened stays open
+let coresDrawn = "";
+let coresTimer = null;
+
+function coresInit() {
+  if (!document.getElementById("cd-form")) return;
+  coresPoll();
+  window.addEventListener("resize", coresDraw);
+}
+document.addEventListener("DOMContentLoaded", coresInit);
+
+async function coresPoll() {
+  clearTimeout(coresTimer);
+  try {
+    const r = await fetch("/api/system/cores", { cache: "no-store" });
+    if (r.ok) {
+      cores = await r.json();
+      coresRender();
+    }
+  } catch (_) {}
+  coresTimer = setTimeout(coresPoll, cores && cores.running ? 2000 : 10000);
+}
+function coresRender() {
+  const cd = cores;
+  const running = !!cd.running;
+  document.getElementById("cd-duration").disabled = running;
+  document.getElementById("cd-start").classList.toggle("hidden", running);
+  document.getElementById("cd-stop").classList.toggle("hidden", !running);
+  const status = document.getElementById("cd-status");
+  let html = "";
+  if (running && cd.progress) {
+    const p = cd.progress;
+    html = "<div class='at-now'>" + escapeHtml(CORES_PHASES[p.phase] || p.phase) +
+      (p.phase === "counting" ? ": " + autotuneDuration(Math.max(0, p.duration - p.elapsed)) + " left, " +
+        p.nonces.toLocaleString() + " nonces" : "…") + "</div>";
+    if (p.phase === "counting" && p.duration) {
+      const pct = Math.min(100, (100 * p.elapsed) / p.duration);
+      html += "<div class='bar at-bar'><span style='width:" + pct.toFixed(1) + "%'></span></div>";
+    }
+  } else if (cd.state === "idle") {
+    html = "<div class='muted'>No diagnosis yet.</div>";
+  } else {
+    html = "<div><b>" + escapeHtml(CORES_ENDS[cd.state] || cd.state) + "</b>" +
+      (cd.reason ? ": " + escapeHtml(cd.reason) : "") + "</div>";
+  }
+  status.innerHTML = html;
+  const shown = cd.state + "|" + running + "|" + (cd.result ? cd.result.duration + "/" + cd.result.nonces : "");
+  if (shown !== coresDrawn) {
+    coresDrawn = shown;
+    coresDraw();
+  }
+}
+function coresDraw() {
+  const cd = cores;
+  const box = document.getElementById("cd-result");
+  if (!box || !cd) return;
+  const r = cd.result;
+  if (!r || cd.running) {
+    box.innerHTML = "";
+    return;
+  }
+  const at = (core, field) => core[r.fields.indexOf(field)];
+  // a diagnosis interrupted or stopped before it started leaves the last one made
+  const title = cd.state === r.end ? "Result" : "Last result";
+  let out = "<div class='card'><div class='card-title'>" + title + "</div><div class='cd-summary'>" +
+    (r.at ? new Date(r.at * 1000).toLocaleString() + ": " : "") +
+    r.duration.toFixed(1) + " s at " + r.frequency + " MHz, " + r.nonces.toLocaleString() + " nonces counted." +
+    " <a href='/api/system/cores' download='core-diagnosis.json'>Download the data</a></div>";
+  if (r.unattributed > 0 || r.droppedBytes > 0) {
+    out += "<div class='message warn'>" + r.unattributed + " nonce(s) of no known core and " + r.droppedBytes +
+      " byte(s) lost on the serial line: some cores' errors may read higher.</div>";
+  }
+  if (r.rxErrors > 0) {
+    out += "<div class='muted'>" + r.rxErrors + " receive error(s) on the serial line: the cores whose answer was lost were read again one by one.</div>";
+  }
+  out += "<div class='field cd-colour'><label>Colour by</label><select onchange='coresColour=this.value;coresDraw()'>";
+  for (const [k, label] of [["verdict", "Verdict"], ["hits", "Hits"], ["errors", "Error rate"], ["clock", "Hash clock"]]) {
+    out += "<option value='" + k + "'" + (k === coresColour ? " selected" : "") + ">" + label + "</option>";
+  }
+  out += "</select></div>";
+  const flagged = [];
+  r.chips.forEach((chip, i) => {
+    out += coresChip(r, chip, i, at);
+    chip.core.forEach((core, c) => { if (at(core, "verdict") !== "ok") flagged.push([i, c, core, chip]); });
+  });
+  out += coresLegend() + "</div>";
+  const head = "<tr><th>ASIC</th><th>Core</th><th>Domain</th><th>Verdict</th><th>Hits</th><th>Nonces</th>" +
+    "<th>Errors</th><th>Error rate</th><th>Hash clock</th></tr>";
+  const row = (i, c, core, chip) => {
+    const hits = at(core, "hits"), errors = at(core, "errors"), clock = at(core, "clock");
+    return "<tr class='cd-" + at(core, "verdict") + "'><td>" + i + "</td><td>" + c + "</td><td>" +
+      Math.floor((c * chip.domains) / chip.cores) + "</td><td>" +
+      escapeHtml(CORES_VERDICTS[at(core, "verdict")] || at(core, "verdict")) + "</td><td>" + (hits ?? "–") +
+      "</td><td>" + at(core, "nonces") + (at(core, "invalid") ? " (" + at(core, "invalid") + " invalid)" : "") +
+      "</td><td>" + (errors ?? "–") + "</td><td>" + (hits ? ((100 * errors) / hits).toFixed(1) + " %" : "–") +
+      "</td><td>" + (clock !== null ? clock.toFixed(1) + " MHz" : "–") + "</td></tr>";
+  };
+  out += "<div class='card'><div class='card-title'>Cores to look at</div>";
+  if (flagged.length) {
+    out += "<div class='cd-table-wrap'><table class='cd-table'>" + head +
+      flagged.map(([i, c, core, chip]) => row(i, c, core, chip)).join("") + "</table></div>";
+  } else {
+    out += "<div class='muted'>Every core answered and none stands out.</div>";
+  }
+  out += "<details class='cd-all'><summary>All cores</summary><div class='cd-table-wrap'><table class='cd-table'>" + head;
+  r.chips.forEach((chip, i) => chip.core.forEach((core, c) => { out += row(i, c, core, chip); }));
+  out += "</table></div></details></div>";
+  box.innerHTML = out;
+}
+function coresChip(r, chip, i, at) {
+  const v = chip.verdicts;
+  const names = (kind) => chip.core.map((core, c) => [c, at(core, "verdict")]).filter(([, k]) => k === kind).map(([c]) => c);
+  const parts = [v.ok + " OK"];
+  for (const kind of ["errors", "slow", "dead", "clock", "noAnswer"]) {
+    if (v[kind]) {
+      const list = names(kind);
+      parts.push(v[kind] + " " + CORES_VERDICTS[kind].toLowerCase() + " (core" + (list.length > 1 ? "s " : " ") +
+        list.slice(0, 12).join(", ") + (list.length > 12 ? "…" : "") + ")");
+    }
+  }
+  const sum = (field) => chip.core.reduce((s, core) => s + (at(core, field) || 0), 0);
+  const hits = sum("hits"), errors = sum("errors");
+  let out = "<div class='cd-chip'><div><b>ASIC " + i + "</b>: " + chip.cores + " cores, " + parts.join(", ") + "</div>" +
+    "<div class='muted'>Median " + (chip.medianHits ?? "–") + " hits a core" +
+    (chip.medianClock !== null ? ", hash clock " + chip.medianClock.toFixed(1) + " MHz" : "") +
+    "; the cores' hits " + hits.toLocaleString() + ", errors " + errors.toLocaleString() +
+    (hits ? " (" + ((100 * errors) / hits).toFixed(2) + " %)" : "") +
+    (chip.counters.hits !== null ? "; the chip's own counters: " + chip.counters.hits.toLocaleString() + " hits, " +
+      (chip.counters.errors ?? "–").toLocaleString() + " errors" : "") + "</div>";
+  // a row per hash domain, its cores in order
+  const per = Math.ceil(chip.cores / chip.domains);
+  const L = 150, cw = 22, ch = 26, gap = 2;
+  const W = L + per * cw, H = chip.domains * (ch + gap);
+  const colour = coresColourOf(chip, at);
+  let svg = "<div class='at-map-wrap'><svg class='cd-grid' viewBox='0 0 " + W + " " + H + "' width='" + W + "' height='" + H + "'>";
+  for (let d = 0; d < chip.domains; d++) {
+    const y = d * (ch + gap);
+    const ofDomain = chip.core.filter((_, c) => Math.floor((c * chip.domains) / chip.cores) === d);
+    const dh = ofDomain.reduce((s, core) => s + (at(core, "hits") || 0), 0);
+    const de = ofDomain.reduce((s, core) => s + (at(core, "errors") || 0), 0);
+    svg += "<text class='axis-text' x='0' y='" + (y + ch / 2 + 4) + "'>D" + d + " · " + (dh ? ((100 * de) / dh).toFixed(1) : "0") +
+      " % err</text>";
+    chip.core.forEach((core, c) => {
+      if (Math.floor((c * chip.domains) / chip.cores) !== d) return;
+      const k = c - Math.ceil((d * chip.cores) / chip.domains);
+      const x = L + k * cw;
+      const verdict = at(core, "verdict"), hits = at(core, "hits"), errors = at(core, "errors"), clock = at(core, "clock");
+      const title = ["ASIC " + i + ", core " + c + " (domain " + d + ")", CORES_VERDICTS[verdict] || verdict,
+        "Hits: " + (hits ?? "no answer"), "Nonces: " + at(core, "nonces") + (at(core, "invalid") ? ", " + at(core, "invalid") + " invalid" : ""),
+        "Errors: " + (errors ?? "–") + (hits ? " (" + ((100 * errors) / hits).toFixed(1) + " %)" : ""),
+        "Hash clock: " + (clock !== null ? clock.toFixed(1) + " MHz" : "–"),
+        ...(r.restored ? [] : ["Count: " + (at(core, "start") ?? "–") + " → " + (at(core, "end") ?? "–")])];
+      svg += "<g class='cd-cell cd-" + verdict + "'><title>" + escapeHtml(title.join("\n")) + "</title><rect x='" + (x + 1) +
+        "' y='" + (y + 1) + "' width='" + (cw - 2) + "' height='" + (ch - 2) + "' rx='2' style='fill:" + colour(core) + "'/>" +
+        "<text x='" + (x + cw / 2) + "' y='" + (y + ch / 2 + 3) + "' text-anchor='middle'>" + c + "</text></g>";
+    });
+  }
+  return out + svg + "</svg></div></div>";
+}
+function coresColourOf(chip, at) {
+  const hue = (t) => "hsl(" + (120 * Math.max(0, Math.min(1, t))).toFixed(0) + ",55%,34%)";
+  const grey = "var(--color-bg-hover)";
+  if (coresColour === "hits") {
+    return (core) => at(core, "hits") === null || !chip.medianHits ? grey : hue((at(core, "hits") / chip.medianHits - 0.5) * 2);
+  }
+  if (coresColour === "errors") {
+    return (core) => !at(core, "hits") ? grey : hue(1 - at(core, "errors") / at(core, "hits") / 0.2);
+  }
+  if (coresColour === "clock") {
+    return (core) => at(core, "clock") === null || !chip.medianClock ? grey :
+      hue(1 - Math.abs(at(core, "clock") / chip.medianClock - 1) / 0.05);
+  }
+  const verdicts = { ok: "hsl(120,55%,30%)", errors: "hsl(0,65%,42%)", slow: "hsl(38,85%,40%)", dead: "#1f1f1f",
+    clock: "hsl(275,50%,45%)", noAnswer: grey };
+  return (core) => verdicts[at(core, "verdict")] || grey;
+}
+function coresLegend() {
+  if (coresColour !== "verdict") {
+    const scale = { hits: ["half the median or fewer", "the median or more"], errors: ["20 % or more", "none"],
+      clock: ["5 % off or more", "the median"] }[coresColour];
+    return "<div class='at-legend'><span class='at-scale'><span>" + scale[0] + "</span><i></i><span>" + scale[1] +
+      "</span></span><span><i class='at-swatch'></i>no reading</span></div>";
+  }
+  return "<div class='at-legend'>" + Object.entries(CORES_VERDICTS).map(([k, label]) =>
+    "<span><i class='at-swatch cd-swatch cd-" + k + "'></i>" + label + "</span>").join("") + "</div>";
+}
+async function coresStart(event) {
+  event.preventDefault();
+  const duration = Number(document.getElementById("cd-duration").value);
+  try {
+    const r = await fetch("/api/system/cores/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ duration }),
+    });
+    const answer = await r.json().catch(() => ({}));
+    showToast(r.ok ? "success" : "error", answer.message || "HTTP " + r.status);
+  } catch (e) {
+    showToast("error", "Starting the diagnosis failed: " + e.message);
+  }
+  setTimeout(coresPoll, 500);
+}
+async function coresStop() {
+  try {
+    const r = await fetch("/api/system/cores/stop", { method: "POST" });
+    const answer = await r.json().catch(() => ({}));
+    showToast(r.ok ? "success" : "error", answer.message || "HTTP " + r.status);
+  } catch (e) {
+    showToast("error", "Stopping the diagnosis failed: " + e.message);
+  }
+  setTimeout(coresPoll, 500);
+}

@@ -843,6 +843,46 @@ pub async fn autotune_stop() -> Reply {
     }
 }
 
+/// `GET /api/system/cores`: the core diagnosis, running or the last one, with every core.
+pub async fn cores() -> Reply {
+    Reply::json(crate::cores::json().await)
+}
+
+/// `POST /api/system/cores/start`, `{"duration": <s>}` optional.
+pub struct CoresStart;
+
+impl RequestHandlerService for CoresStart {
+    async fn call_request_handler_service<R: Read, W: ResponseWriter<Error = R::Error>>(
+        &self,
+        _state: &(),
+        _path_parameters: (),
+        mut request: Request<'_, R>,
+        response_writer: W,
+    ) -> Result<ResponseSent, W::Error> {
+        let reply = match read_body(&mut request).await {
+            Err(()) => Reply::message(
+                StatusCode::BAD_REQUEST,
+                "Content length invalid or too large",
+            ),
+            Ok(body) => match crate::cores::start(&body) {
+                Ok(_) => Reply::message(StatusCode::OK, "Core diagnosis started"),
+                Err(e) => Reply::message(StatusCode::BAD_REQUEST, e),
+            },
+        };
+        let connection = request.body_connection.finalize().await?;
+        reply.write_to(connection, response_writer).await
+    }
+}
+
+/// `POST /api/system/cores/stop`: ends the window now, the readings so far kept.
+pub async fn cores_stop() -> Reply {
+    if crate::cores::stop().await {
+        Reply::message(StatusCode::OK, "Core diagnosis stopping")
+    } else {
+        Reply::message(StatusCode::BAD_REQUEST, "No core diagnosis is running")
+    }
+}
+
 /// Starts saying hello on the display for 30 s, or stops when it already does.
 pub fn toggle_identify() -> bool {
     let now = Instant::now().as_millis();

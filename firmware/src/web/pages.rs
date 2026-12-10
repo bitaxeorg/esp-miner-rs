@@ -1423,7 +1423,65 @@ pub async fn settings_page() -> Reply {
             "</select></div></div></div><div class='buttons'><button class='btn' type='submit'>Save</button>\
              <button class='btn btn-secondary' type='button' hx-post='/api/system/restart' hx-swap='none' \
              hx-confirm='Are you sure you want to restart the device?'>Restart</button>\
-             <a class='btn btn-secondary' href='/autotune' title='Find the most efficient frequency and core voltage'>Auto-tune</a></div></form></div>",
+             <a class='btn btn-secondary' href='/autotune' title='Find the most efficient frequency and core voltage'>Auto-tune</a>",
+        );
+        if crate::cores::supported() {
+            out.push_str(
+                "<a class='btn btn-secondary' href='/cores' title='Check each core of the ASIC'>Core Diagnosis</a>",
+            );
+        }
+        out.push_str("</div></form></div>");
+    })
+}
+
+/// The core diagnosis: its start form, where it stands, and each chip's cores, which `app.js`
+/// draws from `/api/system/cores`.
+pub async fn cores() -> Reply {
+    use miner_core::core_diag::{CLOCK_PERCENT, DEFAULT_DURATION_S, ERROR_MIN, ERROR_PERCENT};
+    layout(Page::Settings, "AxeOS Core Diagnosis", |out| {
+        out.push_str(
+            "<div class='card' id='cores'><h2>Core Diagnosis</h2>\
+             <p class='muted'>Checks each core of the ASIC while it mines on the pool. Every core counts the \
+             hashes it finds at difficulty 1 (its hits); its chip checks each one again and returns the good ones \
+             as nonces. For the time chosen the chips return every nonce of difficulty 1, counted by the core \
+             that found it: a core's hits that never came back are its errors. Each core's hash clock is \
+             measured at the end. Mining goes on meanwhile, with the same shares and statistics.</p>",
+        );
+        if !crate::cores::supported() {
+            out.push_str(
+                "<div class='message info'>The ASIC of this board cannot be diagnosed core by core: \
+                 only the BM1366, BM1368 and BM1370 let their cores be read.</div></div>",
+            );
+            return;
+        }
+        let _ = write!(
+            out,
+            "<div id='cd-status' class='at-status'></div>\
+             <form id='cd-form' onsubmit='coresStart(event)'><div class='field'><label>Duration</label>\
+             <select name='duration' id='cd-duration'>"
+        );
+        for (seconds, label) in [
+            (30, "30 s"),
+            (60, "1 min"),
+            (120, "2 min"),
+            (300, "5 min"),
+            (600, "10 min"),
+        ] {
+            let selected = if seconds == DEFAULT_DURATION_S {
+                " selected"
+            } else {
+                ""
+            };
+            let _ = write!(out, "<option value='{seconds}'{selected}>{label}</option>");
+        }
+        let _ = write!(
+            out,
+            "</select></div><div class='help'>Longer is more precise: a core finds about two hits a second. \
+             A core is in error from {ERROR_MIN} errors that are {ERROR_PERCENT} % of its hits, slow when far below \
+             the median of its chip, and its clock off beyond {CLOCK_PERCENT} % of its chip's median.</div>\
+             <div class='buttons'><button class='btn' type='submit' id='cd-start'>Start</button>\
+             <button class='btn btn-danger hidden' type='button' id='cd-stop' onclick='coresStop()'>Stop</button></div>\
+             </form></div><div id='cd-result'></div>"
         );
     })
 }

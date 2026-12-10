@@ -9,7 +9,8 @@ use core::{
 };
 
 use bm13xx_asic::{
-    register::{Register, TicketMask},
+    core_register::{CoreRegister, GoldTicketCnt, HashClockCounterV2, HashClockCtrlV2},
+    register::{CoreRegisterControl, Register, TicketMask},
     Asic,
 };
 use bm13xx_chain::{Baud, Chain, HASHES_PER_COUNT, MAX_HASH_DOMAINS};
@@ -29,6 +30,10 @@ use fugit::HertzU64;
 use heapless::String;
 use miner_core::{
     activity::{self, Activity, ChipCounters, RX_HEAD},
+    core_diag::{
+        self as cd, CoreReading, Diagnosis, End as DiagEnd, Phase as DiagPhase,
+        Progress as DiagProgress,
+    },
     coredump::{self, CoreScan},
     debug::Report,
     hashrate::{DomainWatch, HashCounters, HashrateMeter},
@@ -41,7 +46,7 @@ use miner_core::{
 };
 
 use crate::{
-    board, debug,
+    board, cores, debug,
     pool::{CLEAN_JOBS, JOBS, POOL_DIFFICULTY, SHARES, VERSION_MASK_REQUEST},
     power::{self, NEW_FREQUENCY, POWER_READY, RESTART_CHAIN},
     stats,
@@ -51,6 +56,10 @@ use crate::{
 
 /// How often to poll the chain for responses.
 const POLL_PERIOD: Duration = Duration::from_millis(5);
+/// How often to poll it during a core diagnosis, whose nonces come at difficulty 1.
+const DIAG_POLL_PERIOD: Duration = Duration::from_millis(1);
+/// After a core diagnosis puts the chips' difficulty back, the nonces found before still arrive.
+const DIAG_DRAIN: Duration = Duration::from_millis(20);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const RESET_DURATION: Duration = Duration::from_millis(100);
 /// Baudrate of the chips after a reset.
@@ -340,6 +349,14 @@ pub async fn asic_task(mut uart: AsicUart, mut reset: Output<'static>) {
             }
             let result = run_chain(&mut uart, &mut reset).await;
             CHIPS_RUNNING.store(false, Ordering::Relaxed);
+            cores::interrupt(if result.is_err() {
+                "A chain error brought the chips up again"
+            } else if power::mining() {
+                "The chips were brought up again"
+            } else {
+                "Mining stopped"
+            })
+            .await;
             if result.is_err() || power::mining() {
                 status::update(|s| s.chain_restarts += 1);
             }
@@ -351,6 +368,7 @@ pub async fn asic_task(mut uart: AsicUart, mut reset: Output<'static>) {
             }
         }
         debug::drop_request();
+        cores::interrupt("Mining stopped").await;
         reset.set_low();
         status::update(|s| {
             s.hashrate_ghs = 0.0;
@@ -1009,11 +1027,45 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
         DomainWatch::<{ board::ASIC_COUNT as usize * MAX_HASH_DOMAINS }>::default();
     let mut next_counters = Instant::now();
     let mut next_status = Instant::now();
+    // a core diagnosis, while one runs
+    let mut diag: Option<Diag> = None;
     loop {
         if !power::mining() || RESTART_CHAIN.signaled() {
             return Ok(());
         }
-        if let Some(target) = NEW_FREQUENCY.try_take() {
+        if let Some(dg) = diag.as_mut() {
+            match dg.stage {
+                DiagStage::Counting => {
+                    let end = if cores::stop_asked() {
+                        Some(DiagEnd::Stopped)
+                    } else if NEW_FREQUENCY.signaled() {
+                        Some(DiagEnd::FrequencyChanged)
+                    } else if Instant::now() >= dg.deadline {
+                        Some(DiagEnd::Completed)
+                    } else {
+                        None
+                    };
+                    if let Some(end) = end {
+                        set_chip_difficulty(shared, asic_difficulty_now()).await?;
+                        dg.d.duration_ms = dg.started.elapsed().as_millis();
+                        dg.d.end = Some(end);
+                        dg.stage = DiagStage::Draining(Instant::now() + DIAG_DRAIN);
+                        cores::set_progress(Some(dg.progress(DiagPhase::Reading)));
+                    }
+                }
+                DiagStage::Draining(until) if Instant::now() >= until => {
+                    end_diagnosis(&mut chain, shared, &model, dg).await?;
+                    dg.stage = DiagStage::Read;
+                }
+                _ => {}
+            }
+        } else if ramp.is_none() && raised.is_none() {
+            if let Some(seconds) = cores::take_request() {
+                diag = start_diagnosis(&mut chain, shared, &model, seconds, frequency).await?;
+            }
+        }
+        // a new frequency waits for the end of a diagnosis, which it ends
+        if let Some(target) = diag.is_none().then(|| NEW_FREQUENCY.try_take()).flatten() {
             match ramp.as_mut() {
                 Some(ramp) => ramp.target = target,
                 None if target != frequency => {
@@ -1097,9 +1149,16 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                 }
             }
         }
+        let (asics, interval) = (chain.asic_cnt, chain.asic_addr_interval);
         while let Some(resp) = chain.poll_response().await? {
             let now = Instant::now().as_millis();
-            match handle_response(&book, resp) {
+            let counting = diag.as_mut().map(|dg| Counting {
+                d: &mut dg.d,
+                model: &model,
+                chips: asics,
+                interval,
+            });
+            match handle_response(&book, resp, counting) {
                 Some(Ok(difficulty)) => {
                     // in nonces of difficulty 1: the chips' difficulty can change
                     let weight = asic_difficulty_now();
@@ -1124,7 +1183,18 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                 None => {}
             }
         }
-        if board::HASH_COUNTERS && Instant::now() >= next_counters {
+        if diag
+            .as_ref()
+            .is_some_and(|dg| matches!(dg.stage, DiagStage::Read))
+        {
+            if let Some(dg) = diag.take() {
+                cores::finish(dg.d).await;
+            }
+        }
+        // during a diagnosis the nonces of several chips at difficulty 1 would overflow the
+        // responses the chain keeps while it waits for a register
+        let read_counters = diag.is_none() || chain.asic_cnt == 1;
+        if board::HASH_COUNTERS && read_counters && Instant::now() >= next_counters {
             let seconds = counters_read.elapsed().as_millis() as f32 / 1000.0;
             counters_read = Instant::now();
             let ghs = |counts: u32| {
@@ -1226,6 +1296,12 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                 s.hashrate_1h = h60 as f32;
                 s.error_percentage = errors as f32;
             });
+            if let Some(dg) = diag
+                .as_ref()
+                .filter(|dg| matches!(dg.stage, DiagStage::Counting))
+            {
+                cores::set_progress(Some(dg.progress(DiagPhase::Counting)));
+            }
             next_status = Instant::now() + STATUS_PERIOD;
         }
         if CLEAN_JOBS.signaled() {
@@ -1250,8 +1326,246 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                 book.insert(id, job);
             }
         }
-        Timer::after(POLL_PERIOD).await;
+        Timer::after(if diag.is_some() {
+            DIAG_POLL_PERIOD
+        } else {
+            POLL_PERIOD
+        })
+        .await;
     }
+}
+
+/// A core diagnosis in progress (`miner_core::core_diag`).
+struct Diag {
+    d: Box<Diagnosis>,
+    /// When the chips went to difficulty 1, and when the window ends.
+    started: Instant,
+    deadline: Instant,
+    /// The chain's dropped bytes and the UART's receive overflows at the start.
+    dropped: usize,
+    overflows: u32,
+    stage: DiagStage,
+}
+
+enum DiagStage {
+    Counting,
+    /// The chips' difficulty back, the nonces found before still arriving until then.
+    Draining(Instant),
+    /// The cores read: done once the responses kept meanwhile are counted.
+    Read,
+}
+
+impl Diag {
+    fn progress(&self, phase: DiagPhase) -> DiagProgress {
+        DiagProgress {
+            phase,
+            elapsed_s: self.started.elapsed().as_secs() as u32,
+            duration_s: self.d.asked_s,
+            nonces: self.d.nonces(),
+        }
+    }
+}
+
+/// Where a core diagnosis counts a nonce: its chip and core.
+struct Counting<'a> {
+    d: &'a mut Diagnosis,
+    model: &'a board::Asic,
+    chips: usize,
+    interval: usize,
+}
+
+impl Counting<'_> {
+    fn record(&mut self, nonce: u32, valid: Option<bool>) {
+        let chip = if self.chips == 1 {
+            Some(0)
+        } else {
+            self.model
+                .nonce_chip_index(nonce, board::HW_VERSION_ROLLING, self.chips, self.interval)
+        };
+        self.d.record(chip, self.model.nonce_core(nonce), valid);
+    }
+}
+
+/// Writes the chips' ticket mask: they return the nonces of `difficulty` and above.
+async fn set_chip_difficulty(
+    shared: SharedUart<'_, '_>,
+    difficulty: u32,
+) -> Result<(), ChainError> {
+    shared
+        .send(&Command::write_reg(
+            TicketMask::ADDR,
+            TicketMask::from_difficulty(difficulty).val(),
+            Destination::All,
+        ))
+        .await
+}
+
+/// A chip's hit counter and the hits it dropped.
+async fn read_chip_counters(
+    chain: &mut AsicChain<'_, '_, '_>,
+    chip: usize,
+) -> Result<cd::ChipCounters, ChainError> {
+    Ok(cd::ChipCounters {
+        hits: chain.read_hash_counter(chip).await?,
+        errors: chain.read_register(chip, NONCE_ERROR_COUNTER).await?,
+    })
+}
+
+/// Starts a core diagnosis of `seconds`: each core's hit count read, then the chips at difficulty
+/// 1. `None` when the cores cannot be read.
+async fn start_diagnosis(
+    chain: &mut AsicChain<'_, '_, '_>,
+    shared: SharedUart<'_, '_>,
+    model: &board::Asic,
+    seconds: u32,
+    frequency: f32,
+) -> Result<Option<Diag>, ChainError> {
+    cores::set_progress(Some(DiagProgress {
+        phase: DiagPhase::Starting,
+        elapsed_s: 0,
+        duration_s: seconds,
+        nonces: 0,
+    }));
+    let overflows = RX_OVERFLOWS.load(Ordering::Relaxed);
+    let core_count = model.core_count();
+    let domains = model.hash_domain_counter_regs().len().max(1);
+    let chips = chain.asic_cnt;
+    let readings = system::boxed_slice_external(chips * core_count, CoreReading::default());
+    let mut d = system::boxed_external(|| {
+        Diagnosis::new(readings, chips, core_count, domains, seconds, frequency)
+    });
+    if !chain.enable_core_reads(true).await? {
+        cores::interrupt("A chip did not answer").await;
+        return Ok(None);
+    }
+    let mut counts = alloc::vec![None; core_count];
+    let mut answered = 0;
+    for i in 0..d.chips() {
+        d.rx_errors += read_core_values(chain, i, GoldTicketCnt(0), &mut counts).await?;
+        answered += counts.iter().flatten().count();
+        d.set_counts(i, false, &counts);
+        let counters = read_chip_counters(chain, i).await?;
+        d.set_counters(i, false, counters);
+    }
+    chain.enable_core_reads(false).await?;
+    if answered == 0 {
+        cores::interrupt("No core answered").await;
+        return Ok(None);
+    }
+    set_chip_difficulty(shared, 1).await?;
+    let started = Instant::now();
+    wlog!(
+        Info,
+        "cores",
+        "core diagnosis: {} cores of {} chip(s) read, chips at difficulty 1 for {} s",
+        answered,
+        d.chips(),
+        seconds
+    );
+    let diag = Diag {
+        d,
+        started,
+        deadline: started + Duration::from_secs(u64::from(seconds)),
+        dropped: chain.rx_dropped_bytes(),
+        overflows,
+        stage: DiagStage::Counting,
+    };
+    cores::set_progress(Some(diag.progress(DiagPhase::Counting)));
+    Ok(Some(diag))
+}
+
+/// Reads the cores at the end of a diagnosis: every core's hit count and its chip's counters
+/// first, then the cores' hash clocks.
+async fn end_diagnosis(
+    chain: &mut AsicChain<'_, '_, '_>,
+    shared: SharedUart<'_, '_>,
+    model: &board::Asic,
+    diag: &mut Diag,
+) -> Result<(), ChainError> {
+    let d = &mut diag.d;
+    let core_count = d.cores();
+    if chain.enable_core_reads(true).await? {
+        let mut counts = alloc::vec![None; core_count];
+        for i in 0..d.chips() {
+            d.rx_errors += read_core_values(chain, i, GoldTicketCnt(0), &mut counts).await?;
+            d.set_counts(i, true, &counts);
+            let counters = read_chip_counters(chain, i).await?;
+            d.set_counters(i, true, counters);
+        }
+        let mut clocks = alloc::vec![None; core_count];
+        for i in 0..d.chips() {
+            let chip = (i * chain.asic_addr_interval) as u8;
+            write_cores(shared, chip, HashClockCtrlV2(1)).await?;
+            Timer::after(CORE_MEASURE_DELAY).await;
+            let read = read_core_values(chain, i, HashClockCounterV2(0), &mut counts).await;
+            write_cores(shared, chip, HashClockCtrlV2(0)).await?;
+            d.rx_errors += read?;
+            for (clock, count) in clocks.iter_mut().zip(&counts) {
+                *clock = count
+                    .and_then(|c| model.core_hash_clock_freq(c))
+                    .map(|f| f.to_kHz() as f32 / 1000.0);
+            }
+            d.set_clocks(i, &clocks);
+        }
+        chain.enable_core_reads(false).await?;
+    }
+    d.dropped_bytes = chain.rx_dropped_bytes().saturating_sub(diag.dropped) as u32;
+    d.rx_errors += RX_OVERFLOWS
+        .load(Ordering::Relaxed)
+        .wrapping_sub(diag.overflows);
+    Ok(())
+}
+
+/// Reads `reg` on every core of chip `chip` into `values`, by core. Their answers come back to
+/// back, which the UART's receive FIFO may not hold: a receive error is counted, not a chain
+/// error, and the cores whose answer is missing are read again one at a time. Returns the receive
+/// errors.
+async fn read_core_values<R: CoreRegister + Copy>(
+    chain: &mut AsicChain<'_, '_, '_>,
+    chip: usize,
+    reg: R,
+    values: &mut [Option<u16>],
+) -> Result<u32, ChainError> {
+    values.fill(None);
+    let mut errors = 0;
+    match chain.read_core_register(chip, None, reg, values).await {
+        Ok(_) => {}
+        Err(bm13xx_chain::Error::Io(_)) => errors += 1,
+        Err(e) => return Err(e),
+    }
+    // answers are also lost without an error; a chip none of whose cores answered is silent
+    if values.iter().all(Option::is_none) {
+        return Ok(errors);
+    }
+    for core in 0..values.len() {
+        if values[core].is_some() {
+            continue;
+        }
+        match chain
+            .read_core_register(chip, Some(core as u16), reg, values)
+            .await
+        {
+            Ok(_) => {}
+            Err(bm13xx_chain::Error::Io(_)) => errors += 1,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(errors)
+}
+
+/// Writes `reg` to every core of the chip at address `chip`.
+async fn write_cores(
+    shared: SharedUart<'_, '_>,
+    chip: u8,
+    reg: impl CoreRegister,
+) -> Result<(), ChainError> {
+    shared
+        .send(&Command::write_reg(
+            CoreRegisterControl::ADDR,
+            CoreRegisterControl::write_core_reg(0, reg),
+            Destination::Chip(chip),
+        ))
+        .await
 }
 
 /// Sends `job` to the chips and returns the job id it went with. With hardware version rolling the
@@ -1391,8 +1705,14 @@ fn check_job_nonce(job: &MiningJob, n: &NonceResponse) -> CheckedNonce {
 }
 
 /// Checks a nonce returned by a chip and queues it as a share if the pool wants it. Returns the
-/// nonce difficulty when it is valid, an error when it is not, `None` for other responses.
-fn handle_response(book: &JobBook<JOB_IDS>, resp: ResponseType) -> Option<Result<f64, ()>> {
+/// nonce difficulty when it is valid, an error when it is not, `None` for other responses. During
+/// a core diagnosis (`counting`) every nonce is counted by its core, and those under the chips'
+/// usual difficulty go no further.
+fn handle_response(
+    book: &JobBook<JOB_IDS>,
+    resp: ResponseType,
+    mut counting: Option<Counting>,
+) -> Option<Result<f64, ()>> {
     let found_us = embassy_time::Instant::now().as_micros();
     let Some(n) = nonce_response(&resp) else {
         if let ResponseType::Reg(r) = resp {
@@ -1402,12 +1722,24 @@ fn handle_response(book: &JobBook<JOB_IDS>, resp: ResponseType) -> Option<Result
     };
     let nonce = n.nonce;
     let Some(job) = book.get(n.job_id as u8) else {
-        warn!("nonce {:#010x} for unknown job id {}", nonce, n.job_id);
+        match counting.as_mut() {
+            Some(c) => c.record(nonce, None),
+            None => warn!("nonce {:#010x} for unknown job id {}", nonce, n.job_id),
+        }
         return None;
     };
     let checked = check_job_nonce(job, &n);
     let pool_difficulty = job.share_difficulty(POOL_DIFFICULTY.lock(Cell::get));
-    if checked.difficulty < asic_difficulty_now() as f64 {
+    let below = checked.difficulty < asic_difficulty_now() as f64;
+    if let Some(c) = counting.as_mut() {
+        let valid = activity::meets_difficulty_1(&checked.hash);
+        c.record(nonce, Some(valid));
+        if below && valid {
+            // the diagnosis's own, under the chips' usual difficulty
+            return None;
+        }
+    }
+    if below {
         // the chips only report nonces above their ticket mask
         warn!(
             "invalid nonce {:#010x} (difficulty {}): wrong job data or hardware error",

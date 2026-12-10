@@ -250,6 +250,30 @@ pub fn boxed_external<T>(make: impl FnOnce() -> T) -> alloc::boxed::Box<T> {
     }
 }
 
+/// `length` copies of `value` on the heap, in the PSRAM's part of it when there is one. Made in
+/// place, never on the stack.
+pub fn boxed_slice_external<T: Copy>(length: usize, value: T) -> alloc::boxed::Box<[T]> {
+    let Ok(layout) = core::alloc::Layout::array::<T>(length) else {
+        return alloc::vec![value; length].into_boxed_slice();
+    };
+    if layout.size() == 0 {
+        return alloc::vec![value; length].into_boxed_slice();
+    }
+    // SAFETY: a layout of a non-zero size
+    let ptr = unsafe { esp_alloc::HEAP.alloc_caps(external(), layout) } as *mut T;
+    if ptr.is_null() {
+        return alloc::vec![value; length].into_boxed_slice();
+    }
+    // SAFETY: `length` elements allocated above by the global allocator, which frees them from
+    // any region with the same layout, each written before the slice is made
+    unsafe {
+        for i in 0..length {
+            ptr.add(i).write(value);
+        }
+        alloc::boxed::Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, length))
+    }
+}
+
 /// `length` zeroed bytes on the heap, in the PSRAM's part of it when there is one; None without
 /// room. Made in place, never on the stack.
 pub fn zeroed_bytes(length: usize) -> Option<alloc::boxed::Box<[u8]>> {

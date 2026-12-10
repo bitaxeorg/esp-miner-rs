@@ -114,6 +114,8 @@ pub fn refusal() -> Option<&'static str> {
         Some("The self-test is running")
     } else if autotune::running() {
         Some("An auto-tune test is running")
+    } else if crate::cores::running() {
+        Some("A core diagnosis is running")
     } else if !power::mining() || chips == 0 {
         Some("The chips are not mining")
     } else if !connected {
