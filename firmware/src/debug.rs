@@ -1,6 +1,6 @@
 //! The Logs page's Debug: a debug report, made and published once for each version of it
 //! (`miner_core::debug::REPORT_VERSION`: 1 the register dump, 2 with the cores' activity and
-//! registers), and started by that page's button alone. The ASIC task makes the report
+//! registers, 3 with the core registers at reset too), and started by that page's button alone. The ASIC task makes the report
 //! (`asic::run_dump`), `publish_task` sends it to the debug server itself and keeps its version in
 //! the settings. Nothing of the report stays on the device: not the report once sent, not where
 //! the server keeps it.
@@ -48,8 +48,9 @@ const PER_REGISTER: usize = {
 const RX_BYTES: usize = SCANS * REGISTERS * PER_REGISTER;
 /// The frames sent while the chain is brought up.
 const TX_BYTES: usize = 16 * 1024;
-/// The core register reads' answers at most.
+/// The core register reads' answers at most, once the chips have mined and at reset.
 const CORE_SCAN_BYTES: usize = 256 * 1024;
+const RESET_CORE_SCAN_BYTES: usize = 128 * 1024;
 /// The server takes reports of 1 MiB at most.
 const MAX_REPORT: usize = 1 << 20;
 /// The socket's buffers, and what the report is written by.
@@ -181,10 +182,17 @@ pub fn new_activity(chips: usize, small_cores: usize) -> Option<Activity> {
     Some(Activity::new(buffer, chips, small_cores))
 }
 
-/// The core register reads of `chips` chips of `cores` cores, in PSRAM.
-pub fn new_core_scan(chips: usize, cores: u16) -> Option<CoreScan> {
-    let buffer = system::zeroed_bytes(coredump::buffer_len(chips, cores, CORE_SCAN_BYTES))?;
-    Some(CoreScan::new(buffer))
+/// The core register reads of `chips` chips of `cores` cores, `read_each` of them also read one
+/// at a time, in PSRAM.
+pub fn new_core_scan(chips: usize, cores: u16, read_each: u16) -> Option<CoreScan> {
+    let length = coredump::buffer_len(chips, cores, read_each, CORE_SCAN_BYTES);
+    Some(CoreScan::new(system::zeroed_bytes(length)?))
+}
+
+/// The core register reads right after the hard reset, on all the cores only, in PSRAM.
+pub fn new_reset_core_scan(chips: usize, cores: u16) -> Option<CoreScan> {
+    let length = coredump::reset_buffer_len(chips, cores, RESET_CORE_SCAN_BYTES);
+    Some(CoreScan::new(system::zeroed_bytes(length)?))
 }
 
 /// The report made, which `publish_task` publishes; or not made, and why.
@@ -211,7 +219,16 @@ pub async fn publish_task(stack: Stack<'static>) {
 }
 
 /// Publishes `report`, then keeps its version in the settings.
-async fn publish_report(stack: Stack<'static>, report: Box<Report>) {
+async fn publish_report(stack: Stack<'static>, mut report: Box<Report>) {
+    if report.length() > MAX_REPORT && report.cores_reset.is_some() {
+        // the chains of many chips: the reads at reset give way
+        report.cores_reset = None;
+        wlog!(
+            Warn,
+            "debug",
+            "the core registers read at reset left out of the report, too large with them"
+        );
+    }
     let outcome = match with_timeout(PUBLISH_TIMEOUT, publish(stack, &report)).await {
         Ok(outcome) => outcome,
         Err(_) => Err("the debug server did not answer in time"),

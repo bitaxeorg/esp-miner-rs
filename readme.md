@@ -82,12 +82,12 @@ This is a proof of concept:
   [esp-miner-rs-debug](https://esp-miner-rs-debug.nebula-miner.workers.dev), where reports are
   public and anonymous: ESP-Miner's register dump document (format 1) with the board, ASIC and
   firmware versions and the core voltage and frequency settings, and since version 2 the cores'
-  activity and registers; nothing of the user, the network or the pool, and nothing links a
-  report to its device. A device publishes each version of
-  the report once (kept in its NVS): its button shows only while the device may make one (this
-  version not published yet, the chips mining, the device on the network, no auto-tune or self-test
-  running), after a privacy warning, and a firmware with a newer version of the report shows it
-  again. No API starts it or reads it.
+  activity and registers, since version 3 also read right after the hard reset; nothing of the
+  user, the network or the pool, and nothing links a report to its device. A device publishes
+  each version of the report once (kept in its NVS): its button shows only while the device may
+  make one (this version not published yet, the chips mining, the device on the network, no
+  auto-tune or self-test running), after a privacy warning, and a firmware with a newer version of
+  the report shows it again. No API starts it or reads it.
 - The display shows the AxeOS screens: on the SSD1306 OLED (128 × 32) of the boards with the
   original pins, the connection screen, the Bitaxe and OSMU logos, then the URLs, statistics,
   mining and Wi-Fi screens in a loop (the BOOT button moves on); on the ST7789 colour LCD

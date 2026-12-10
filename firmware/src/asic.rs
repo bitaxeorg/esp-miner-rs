@@ -395,6 +395,18 @@ async fn run_dump(uart: &mut AsicUart, reset: &mut Output<'static>) {
     }
     let mut activity = None;
     let mut cores = None;
+    let mut cores_reset = None;
+    if ok {
+        let chips = dump
+            .summary()
+            .map_or(1, |s| usize::from(s.chip_count).max(1));
+        cores_reset = Some(Box::new(
+            run_reset_core_reads(uart, chips, reset_frequency).await,
+        ));
+        // the chain's enumeration only releases the reset: undo the writes tested
+        reset.set_low();
+        Timer::after(RESET_DURATION).await;
+    }
     if ok {
         let frequency = power::target().1;
         if let Some(frames) = dump.take_tx() {
@@ -454,6 +466,7 @@ async fn run_dump(uart: &mut AsicUart, reset: &mut Output<'static>) {
             registers: dump,
             activity,
             cores,
+            cores_reset,
         }));
     } else {
         wlog!(Warn, "asic", "register dump failed: {}", dump.error);
@@ -634,38 +647,87 @@ async fn run_core_reads(
     let cores = board::Asic::default()
         .core_count()
         .min(usize::from(u16::MAX)) as u16;
-    let Some(mut scan) = debug::new_core_scan(chain.asic_cnt, cores) else {
-        let mut empty = CoreScan::new(Box::new([]));
-        let _ = empty.status.push_str("no memory left for it");
-        return empty;
+    let Some(mut scan) = debug::new_core_scan(chain.asic_cnt, cores, cores) else {
+        return no_core_scan();
     };
-    let status = match read_cores(chain, uart, frequency, cores, &mut scan).await {
-        Ok(status) => status,
-        Err(e) => status_text(format_args!("Chain error: {e:?}")),
+    let status = match chain.read_register(0, coredump::MISC_CONTROL).await {
+        Ok(Some(misc_control)) => {
+            let mut uart = uart.lock().await;
+            let read = read_cores(
+                &mut uart,
+                misc_control,
+                chain.asic_cnt,
+                frequency,
+                cores,
+                coredump::plan(cores),
+                &mut scan,
+            );
+            read.await
+        }
+        Ok(None) => Ok(status_text(format_args!("MISC_CONTROL did not answer"))),
+        Err(e) => Err(e),
     };
+    finish_core_scan(scan, status, "")
+}
+
+/// The debug report's core registers right after the hard reset, before the init writes any:
+/// each register read on all the cores of the `chips` chips, all at address 0, then the writes
+/// tested (`miner_core::coredump::plan_reset`), which the reset before the init undoes.
+async fn run_reset_core_reads(uart: &mut AsicUart, chips: usize, frequency: f32) -> CoreScan {
+    let cores = board::Asic::default()
+        .core_count()
+        .min(usize::from(u16::MAX)) as u16;
+    let Some(mut scan) = debug::new_reset_core_scan(chips, cores) else {
+        return no_core_scan();
+    };
+    let mut rx = [0u8; RX_MAX];
+    let n = read_register(uart, coredump::MISC_CONTROL, 9 * chips, &mut rx).await;
+    let status = if n >= 9 && rx[..2] == [0xAA, 0x55] {
+        let misc_control = u32::from_be_bytes([rx[2], rx[3], rx[4], rx[5]]);
+        let plan = coredump::plan_reset();
+        read_cores(uart, misc_control, chips, frequency, cores, plan, &mut scan).await
+    } else {
+        Ok(status_text(format_args!("MISC_CONTROL did not answer")))
+    };
+    finish_core_scan(scan, status, " at reset")
+}
+
+fn no_core_scan() -> CoreScan {
+    let mut empty = CoreScan::new(Box::new([]));
+    let _ = empty.status.push_str("no memory left for it");
+    empty
+}
+
+fn finish_core_scan(
+    mut scan: CoreScan,
+    status: Result<String<128>, ChainError>,
+    stage: &str,
+) -> CoreScan {
+    let status = status.unwrap_or_else(|e| status_text(format_args!("Chain error: {e:?}")));
     scan.status = status.chars().take(64).collect();
     wlog!(
         Info,
         "asic",
-        "debug: {} core register reads ({} dropped): {}",
+        "debug: {} core register reads{} ({} dropped): {}",
         scan.count(),
+        stage,
         scan.dropped(),
         scan.status.as_str()
     );
     scan
 }
 
+/// Makes the core register reads of `plan` on `chips` chips of `cores` cores, `MISC_CONTROL`
+/// read as `misc_control` and put back after.
 async fn read_cores(
-    chain: &mut AsicChain<'_, '_, '_>,
-    uart: &Mutex<NoopRawMutex, &mut AsicUart>,
+    uart: &mut AsicUart,
+    misc_control: u32,
+    chips: usize,
     frequency: f32,
     cores: u16,
+    plan: impl Iterator<Item = coredump::CoreRead>,
     scan: &mut CoreScan,
 ) -> Result<String<128>, ChainError> {
-    let chips = chain.asic_cnt;
-    let Some(misc_control) = chain.read_register(0, coredump::MISC_CONTROL).await? else {
-        return Ok(status_text(format_args!("MISC_CONTROL did not answer")));
-    };
     let frame = 11;
     let Some(mut rx) = system::zeroed_bytes(frame * chips * (usize::from(cores) + 2)) else {
         return Ok(status_text(format_args!("no memory left for the answers")));
@@ -673,11 +735,10 @@ async fn read_cores(
     let Some(mut latched) = system::zeroed_bytes(LATCHED_BYTES) else {
         return Ok(status_text(format_args!("no memory left for the answers")));
     };
-    let mut uart = uart.lock().await;
     scan.set_chain(uart.baudrate(), frequency);
     let quiet = TicketMask::from_difficulty(1 << 31).val();
     write_frame(
-        &mut uart,
+        uart,
         &Command::write_reg(TicketMask::ADDR, quiet, Destination::All),
     )
     .await?;
@@ -685,7 +746,7 @@ async fn read_cores(
     // the nonces found before
     Timer::after(Duration::from_millis(200)).await;
     let (n, _) = exchange(
-        &mut uart,
+        uart,
         &miner_core::regdump::read_command(coredump::CORE_RESPONSE),
         1,
         &mut latched,
@@ -696,7 +757,7 @@ async fn read_cores(
     scan.set_before(&latched[..n]);
     let written = misc_control | coredump::CORE_READ_RETURNS;
     write_frame(
-        &mut uart,
+        uart,
         &Command::write_reg(coredump::MISC_CONTROL, written, Destination::All),
     )
     .await?;
@@ -706,13 +767,13 @@ async fn read_cores(
         |value: u32| Command::write_reg(coredump::CORE_REGISTER_CONTROL, value, Destination::All);
     let mut status = status_text(format_args!("done"));
     let mut receive_errors = 0;
-    for read in coredump::plan(cores) {
+    for read in plan {
         if !power::mining() {
             status = status_text(format_args!("mining stopped"));
             break;
         }
         if let Some(measure) = read.measure {
-            write_frame(&mut uart, &control(measure.control(measure.value))).await?;
+            write_frame(uart, &control(measure.control(measure.value))).await?;
             Timer::after(CORE_MEASURE_DELAY).await;
         }
         let expected = if read.core.is_some() {
@@ -722,7 +783,7 @@ async fn read_cores(
         };
         let limit = (frame * chips * expected).min(rx.len());
         let (answered, lost) = exchange(
-            &mut uart,
+            uart,
             &control(read.control()),
             1,
             &mut rx[..limit],
@@ -731,7 +792,7 @@ async fn read_cores(
         )
         .await;
         let (n, lost_latched) = exchange(
-            &mut uart,
+            uart,
             &miner_core::regdump::read_command(coredump::CORE_RESPONSE),
             1,
             &mut latched,
@@ -741,12 +802,12 @@ async fn read_cores(
         .await;
         receive_errors += lost + lost_latched;
         if let Some(measure) = read.measure {
-            write_frame(&mut uart, &control(measure.control(measure.undo))).await?;
+            write_frame(uart, &control(measure.control(measure.undo))).await?;
         }
         scan.record(&read, &rx[..answered], &latched[..n]);
     }
     write_frame(
-        &mut uart,
+        uart,
         &Command::write_reg(coredump::MISC_CONTROL, misc_control, Destination::All),
     )
     .await?;

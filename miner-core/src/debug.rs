@@ -4,7 +4,8 @@
 //! Version 1 is the register dump (`regdump`): `{"version":1,"registers":<its document>}`.
 //! Version 2 adds what the cores do while the chips mine (`activity`) and their registers
 //! (`coredump`): `{"version":2,"registers":…,"activity":…,"cores":…}`, either `null` when the chain
-//! did not come up.
+//! did not come up. Version 3 adds the core registers read right after the hard reset:
+//! `{"version":3,…,"coresReset":…}`, `null` when they could not be read.
 
 use alloc::{boxed::Box, string::String};
 use core::fmt::Write;
@@ -13,18 +14,20 @@ use crate::{activity::Activity, coredump::CoreScan, regdump::Dump};
 
 /// The version of the report this firmware makes. A device that published an older one may
 /// publish this one.
-pub const REPORT_VERSION: u16 = 2;
+pub const REPORT_VERSION: u16 = 3;
 
 /// Whether a device whose last published report is `published` (0 for none) may publish one.
 pub fn due(published: u16) -> bool {
     published < REPORT_VERSION
 }
 
-/// A report: the register dump, the cores' activity and the core registers.
+/// A report: the register dump, the cores' activity, the core registers once the chips have mined
+/// and right after the hard reset.
 pub struct Report {
     pub registers: Dump,
     pub activity: Option<Box<Activity>>,
     pub cores: Option<Box<CoreScan>>,
+    pub cores_reset: Option<Box<CoreScan>>,
 }
 
 impl Report {
@@ -54,6 +57,7 @@ enum Stage<'a> {
     Registers(crate::regdump::Pieces<'a>),
     Activity(Option<crate::activity::Pieces<'a>>),
     Cores(Option<crate::coredump::Pieces<'a>>),
+    CoresReset(Option<crate::coredump::Pieces<'a>>),
     Done,
 }
 
@@ -93,6 +97,16 @@ impl Pieces<'_> {
                 }
             }
             Stage::Cores(pieces) => {
+                if !pieces.as_mut().is_some_and(|p| p.next_into(out)) {
+                    out.push_str(",\"coresReset\":");
+                    let pieces = report.cores_reset.as_ref().map(|c| c.pieces());
+                    if pieces.is_none() {
+                        out.push_str("null");
+                    }
+                    self.stage = Stage::CoresReset(pieces);
+                }
+            }
+            Stage::CoresReset(pieces) => {
                 if !pieces.as_mut().is_some_and(|p| p.next_into(out)) {
                     out.push('}');
                     self.stage = Stage::Done;
@@ -167,15 +181,16 @@ mod tests {
             registers: crate::regdump::tests::dump(),
             activity: None,
             cores: None,
+            cores_reset: None,
         };
         let mut out = String::new();
         let mut pieces = report.pieces();
         while pieces.next_into(&mut out) {}
         assert_eq!(out.len(), report.length());
-        assert!(out.starts_with("{\"version\":2,\"registers\":{\"format\":1,"));
-        assert!(out.ends_with(",\"activity\":null,\"cores\":null}"));
+        assert!(out.starts_with("{\"version\":3,\"registers\":{\"format\":1,"));
+        assert!(out.ends_with(",\"activity\":null,\"cores\":null,\"coresReset\":null}"));
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(parsed["version"], 2);
+        assert_eq!(parsed["version"], 3);
     }
 
     #[test]

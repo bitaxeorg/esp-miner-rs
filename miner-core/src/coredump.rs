@@ -1,8 +1,9 @@
-//! The core registers of the chips, read on the whole chain once it has mined: what the chain
-//! answers to each read through `CORE_REGISTER_CONTROL`, then its answer to a read of
-//! `CORE_RESPONSE`, which holds the last reply of a core. Every core register is read on all the
-//! cores at once, two of them after the write that starts their measurement; then a few on each
-//! core in turn. Written piece by piece as the `cores` member of the debug report (version 2).
+//! The core registers of the chips: what the chain answers to each read through
+//! `CORE_REGISTER_CONTROL`, then its answer to a read of `CORE_RESPONSE`, which holds the last
+//! reply of a core. Every core register is read on all the cores at once, two of them after the
+//! write that starts their measurement; then, once the chips have mined, a few on each core in
+//! turn. Written piece by piece as the `cores` member of the debug report (version 2), and as its
+//! `coresReset` member (version 3), read right after the hard reset.
 
 use alloc::{boxed::Box, string::String};
 use core::fmt::Write;
@@ -34,13 +35,14 @@ pub const MAX_CORES: u16 = 256;
 /// Reads on all the cores: every register, and the three other monitors.
 const ALL_CORE_READS: usize = CORE_REGISTERS as usize + 3;
 
-/// A write to a core register of every core that starts a measurement, and the value it is put
-/// back to after the read.
+/// A write to a core register that comes before a read (the start of a measurement, or a test
+/// value), and the value it is put back to after: to every core, or to core `core` alone.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Measure {
     pub reg: u8,
     pub value: u8,
     pub undo: u8,
+    pub core: Option<u16>,
 }
 
 /// One read of a core register: on every core, or on one.
@@ -65,9 +67,14 @@ impl CoreRead {
 }
 
 impl Measure {
-    /// The value of `CORE_REGISTER_CONTROL` that writes `value` into the register of every core.
+    /// The value of `CORE_REGISTER_CONTROL` that writes `value` into the register of every core,
+    /// or of `core` alone (bit 31 clear).
     pub fn control(&self, value: u8) -> u32 {
-        0x8000_8000 | u32::from(self.reg & 0x1F) << 8 | u32::from(value)
+        let fields = 0x8000 | u32::from(self.reg & 0x1F) << 8 | u32::from(value);
+        match self.core {
+            Some(core) => u32::from(core & 0xFF) << 16 | fields,
+            None => 0x8000_0000 | fields,
+        }
     }
 }
 
@@ -76,6 +83,7 @@ fn process_monitor(sel: u8) -> Measure {
         reg: PROCESS_MONITOR_CTRL,
         value: 4 | sel,
         undo: 0,
+        core: None,
     }
 }
 
@@ -92,6 +100,7 @@ pub fn plan(cores: u16) -> impl Iterator<Item = CoreRead> {
                     reg: HASH_CLOCK_CTRL,
                     value: 1,
                     undo: 0,
+                    core: None,
                 }),
             ),
             r if r == PROCESS_MONITOR_DATA as usize => (r as u8, 4, Some(process_monitor(0))),
@@ -126,24 +135,95 @@ pub fn plan(cores: u16) -> impl Iterator<Item = CoreRead> {
     all.chain(each)
 }
 
+/// The core registers written with test values after the reads at reset: each written `0xFF` on
+/// every core and read, then `0x00` and read.
+pub const WRITE_TESTED: [u8; 6] = [0, 2, 8, 11, 12, 13];
+/// The register, value and core of the write to one core tested at reset: `CORE_EN` of core 5,
+/// which reads the byte written and its complement, the others left at `0x00FF` by the test of
+/// `0x00` before.
+const ONE_CORE_WRITE: (u8, u8, u16) = (2, 0xAA, 5);
+/// Registers read again with `0xFF` in the read's value field instead of 0.
+const READ_WITH_FF: [u8; 2] = [0, 2];
+
+/// The reads right after the hard reset, on chips that nothing has written yet: every register on
+/// all the cores (`plan(0)`), then the writes tested, each followed by a read on all the cores:
+/// `WRITE_TESTED` with `0xFF` then `0x00`, `ONE_CORE_WRITE` (undone after), and the reads of
+/// `READ_WITH_FF`. The chips are reset again before their init.
+pub fn plan_reset() -> impl Iterator<Item = CoreRead> {
+    let write = |reg: u8, value: u8| CoreRead {
+        reg,
+        data: 0,
+        core: None,
+        measure: Some(Measure {
+            reg,
+            value,
+            undo: 0,
+            core: None,
+        }),
+    };
+    let tested = WRITE_TESTED.into_iter().flat_map(move |reg| {
+        let read_back = CoreRead {
+            reg,
+            data: 0,
+            core: None,
+            measure: None,
+        };
+        [write(reg, 0xFF), read_back]
+    });
+    let (reg, value, core) = ONE_CORE_WRITE;
+    let one_core = CoreRead {
+        reg,
+        data: 0,
+        core: None,
+        measure: Some(Measure {
+            reg,
+            value,
+            undo: 0,
+            core: Some(core),
+        }),
+    };
+    let with_ff = READ_WITH_FF.into_iter().map(|reg| CoreRead {
+        reg,
+        data: 0xFF,
+        core: None,
+        measure: None,
+    });
+    plan(0)
+        .chain(tested)
+        .chain(core::iter::once(one_core))
+        .chain(with_ff)
+}
+
+/// How many reads `plan_reset()` makes.
+pub fn plan_reset_len() -> usize {
+    ALL_CORE_READS + 2 * WRITE_TESTED.len() + 1 + READ_WITH_FF.len()
+}
+
 /// How many reads `plan(cores)` makes.
 pub fn plan_len(cores: u16) -> usize {
     ALL_CORE_READS + usize::from(cores.min(MAX_CORES)) * (PER_CORE.len() + 1)
 }
 
-/// Bytes to keep each read's answers in, for a chain of `chips` chips of `cores` cores: a frame
-/// from each core of each chip for the reads on all the cores, a few frames from each chip for the
-/// others, at most `limit` in all.
-pub fn buffer_len(chips: usize, cores: u16, limit: usize) -> usize {
+/// Bytes to keep each read's answers in, for a chain of `chips` chips of `cores` cores of which
+/// `read_each` are read one at a time (`plan(read_each)`): a frame from each core of each chip for
+/// the reads on all the cores, a few frames from each chip for the others, at most `limit` in all.
+pub fn buffer_len(chips: usize, cores: u16, read_each: u16, limit: usize) -> usize {
     let all = ALL_CORE_READS * (HEADER + 11 * chips * (usize::from(cores) + 2));
-    let each = (plan_len(cores) - ALL_CORE_READS) * (HEADER + 11 * chips * 3);
+    let each = (plan_len(read_each) - ALL_CORE_READS) * (HEADER + 11 * chips * 3);
     (all + each).min(limit)
 }
 
-/// Each read's header in the buffer: register, value field, flags (1 one core, 2 a measure),
-/// core, the measure's register, value and undo value, the lengths of the chain's answer kept, of
-/// what did not fit, and of the answer to the `CORE_RESPONSE` read.
-const HEADER: usize = 14;
+/// Bytes to keep the answers of `plan_reset()` in, for `chips` chips of `cores` cores, at most
+/// `limit`.
+pub fn reset_buffer_len(chips: usize, cores: u16, limit: usize) -> usize {
+    (plan_reset_len() * (HEADER + 11 * chips * (usize::from(cores) + 2))).min(limit)
+}
+
+/// Each read's header in the buffer: register, value field, flags (1 one core, 2 a measure, 4 a
+/// measure on one core), core, the measure's register, value and undo value, the lengths of the
+/// chain's answer kept, of what did not fit, and of the answer to the `CORE_RESPONSE` read, the
+/// measure's core.
+const HEADER: usize = 16;
 
 /// The core register reads of the chain, kept in a buffer the caller gives.
 pub struct CoreScan {
@@ -217,8 +297,12 @@ impl CoreScan {
             reg: 0,
             value: 0,
             undo: 0,
+            core: None,
         });
-        let flags = u8::from(read.core.is_some()) | u8::from(read.measure.is_some()) << 1;
+        let measure_core = measure.core.unwrap_or(0);
+        let flags = u8::from(read.core.is_some())
+            | u8::from(read.measure.is_some()) << 1
+            | u8::from(measure.core.is_some()) << 2;
         let header = [
             read.reg,
             read.data,
@@ -234,6 +318,8 @@ impl CoreScan {
             dropped as u8,
             (latched.len() >> 8) as u8,
             latched.len() as u8,
+            (measure_core >> 8) as u8,
+            measure_core as u8,
         ];
         let at = self.length;
         self.buffer[at..at + HEADER].copy_from_slice(&header);
@@ -287,6 +373,7 @@ impl CoreScan {
                     reg: h[5],
                     value: h[6],
                     undo: h[7],
+                    core: (h[2] & 4 != 0).then_some(word(14) as u16),
                 }),
             },
             rx: &self.buffer[rx_at..rx_at + kept],
@@ -383,9 +470,13 @@ impl Pieces<'_> {
                         Some(m) => {
                             let _ = write!(
                                 out,
-                                "{{\"reg\":{},\"value\":{},\"undo\":{}}}",
+                                "{{\"reg\":{},\"value\":{},\"undo\":{}",
                                 m.reg, m.value, m.undo
                             );
+                            if let Some(core) = m.core {
+                                let _ = write!(out, ",\"core\":{core}");
+                            }
+                            out.push('}');
                         }
                         None => out.push_str("null"),
                     }

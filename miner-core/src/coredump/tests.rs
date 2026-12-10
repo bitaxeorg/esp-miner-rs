@@ -59,9 +59,12 @@ fn one_core_reads_stop_at_the_core_field() {
 
 #[test]
 fn the_buffer_holds_a_frame_from_each_core_of_each_chip() {
-    let one = buffer_len(1, 128, usize::MAX);
-    assert_eq!(one, 35 * (14 + 11 * 130) + 384 * (14 + 33));
-    assert_eq!(buffer_len(6, 128, 64 * 1024), 64 * 1024);
+    let one = buffer_len(1, 128, 128, usize::MAX);
+    assert_eq!(one, 35 * (16 + 11 * 130) + 384 * (16 + 33));
+    assert_eq!(buffer_len(6, 128, 128, 64 * 1024), 64 * 1024);
+    // the reads on all the cores alone
+    assert_eq!(buffer_len(1, 128, 0, usize::MAX), 35 * (16 + 11 * 130));
+    assert_eq!(reset_buffer_len(1, 128, usize::MAX), 50 * (16 + 11 * 130));
 }
 
 #[test]
@@ -104,8 +107,8 @@ fn what_does_not_fit_is_counted() {
     assert_eq!((scan.count(), scan.dropped()), (1, 1));
     let parsed: serde_json::Value = serde_json::from_str(&document(&scan)).unwrap();
     let kept = &parsed["reads"][0];
-    assert_eq!(kept["rx"].as_str().unwrap().len(), 2 * 22);
-    assert_eq!(kept["rxDropped"], 8);
+    assert_eq!(kept["rx"].as_str().unwrap().len(), 2 * 20);
+    assert_eq!(kept["rxDropped"], 10);
     assert_eq!(kept["latched"], "09090909");
     assert_eq!(parsed["dropped"], 1);
 }
@@ -116,4 +119,43 @@ fn an_empty_scan_is_still_a_member() {
     let parsed: serde_json::Value = serde_json::from_str(&document(&scan)).unwrap();
     assert_eq!(parsed["miscControl"], serde_json::Value::Null);
     assert_eq!(parsed["reads"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn the_reset_plan_tests_the_writes_after_the_reads() {
+    let reads: Vec<CoreRead> = plan_reset().collect();
+    assert_eq!(reads.len(), plan_reset_len());
+    assert_eq!(reads.len(), 35 + 12 + 1 + 2);
+    // every register first, nothing written before
+    assert_eq!(reads[..35], plan(0).collect::<Vec<_>>()[..]);
+    // 0xFF written to register 0 on every core, read; then read again after the undo to 0
+    let (write, read_back) = (reads[35], reads[36]);
+    let m = write.measure.unwrap();
+    assert_eq!(
+        (write.reg, m.reg, m.value, m.undo, m.core),
+        (0, 0, 0xFF, 0, None)
+    );
+    assert_eq!(m.control(m.value), 0x8000_80FF);
+    assert_eq!((read_back.reg, read_back.measure), (0, None));
+    // CORE_EN written on core 5 alone, read on every core
+    let one = reads[47];
+    let m = one.measure.unwrap();
+    assert_eq!((one.reg, one.core, m.core), (2, None, Some(5)));
+    assert_eq!(m.control(m.value), 0x0005_82AA);
+    assert_eq!(m.control(m.undo), 0x0005_8200);
+    // then registers 0 and 2 read with 0xFF in the value field
+    assert_eq!(reads[48].control(), 0x8000_00FF);
+    assert_eq!(reads[49].control(), 0x8000_02FF);
+}
+
+#[test]
+fn a_write_to_one_core_is_written_with_its_core() {
+    let mut scan = CoreScan::new(vec![0; 128].into_boxed_slice());
+    let one = plan_reset().nth(47).unwrap();
+    assert!(scan.record(&one, &[1], &[]));
+    let parsed: serde_json::Value = serde_json::from_str(&document(&scan)).unwrap();
+    assert_eq!(
+        parsed["reads"][0]["measure"],
+        serde_json::json!({"reg": 2, "value": 170, "undo": 0, "core": 5})
+    );
 }

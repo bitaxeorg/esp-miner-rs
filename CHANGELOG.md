@@ -17,6 +17,9 @@ and the clients of the API (AxeOS, the swarm, apps) work with both.
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
 
+- Debug publishes version 3 of the debug report, also on a device that published version 2: the
+  chips' core registers are read right after the hard reset too, before the init writes them,
+  then written with test values and read again (the reset before the init undoes them).
 - Dashboard: a warning when the pool's coinbase pays the miner nothing, or less than 95 % of its
   value, as ESP-Miner's; the pool form's Share Warning turns it off, and its Decode Coinbase Tx
   the coinbase's reading, both as in ESP-Miner.
