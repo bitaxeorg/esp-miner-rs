@@ -17,6 +17,13 @@ and the clients of the API (AxeOS, the swarm, apps) work with both.
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
 
+- The NerdAxe boards of BitMaker, on a LilyGO T-Display-S3: NerdAxe (`nerdaxe-5204`, BM1366),
+  NerdAxe Gamma (`nerdaxe-5601`, BM1370) and NerdAxe Gaia (`nerdaxe-6201`, BM1373), 5000 plus the
+  number of the Bitaxe each is closest to; not run on hardware yet. Their release images are
+  `esp-miner-rs-nerdaxe-<number>.bin`; their setup access point, Bluetooth name, mDNS name and
+  screen say NerdAxe. A board coming from NerdOS takes its Wi-Fi, pools, frequency, core voltage,
+  fan and best difficulty at its first start, and runs no self-test.
+
 ## 0.6.0 - 2026-12-10
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).

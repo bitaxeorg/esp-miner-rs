@@ -75,9 +75,9 @@ pub(super) async fn session(
     let mut agent = String::<96>::new();
     let _ = write!(
         agent,
-        "esp-miner-rs/{} (Bitaxe {} {}; {})",
+        "esp-miner-rs/{} ({} {}; {})",
         env!("CARGO_PKG_VERSION"),
-        env!("BOARD_NAME"),
+        env!("BOARD_TITLE"),
         env!("BOARD_VERSION"),
         crate::board::ASIC_MODEL
     );

@@ -103,13 +103,20 @@ pub fn ap_clients() -> usize {
     }
 }
 
-/// SSID of the setup access point: `Bitaxe_` and the last two bytes of its MAC address.
+/// SSID of the setup access point: the brand (`Bitaxe_`, `NerdAxe_`) and the last two bytes of
+/// its MAC address.
 pub fn ap_ssid() -> String<16> {
     let mac = esp_hal::efuse::base_mac_address();
     let b = mac.as_bytes();
     let mut ssid = String::new();
     // the access point's MAC is the base one plus one
-    let _ = write!(ssid, "Bitaxe_{:02X}{:02X}", b[4], b[5].wrapping_add(1));
+    let _ = write!(
+        ssid,
+        "{}_{:02X}{:02X}",
+        env!("BOARD_BRAND"),
+        b[4],
+        b[5].wrapping_add(1)
+    );
     ssid
 }
 
@@ -504,8 +511,8 @@ pub async fn mdns_task(stack: Stack<'static>, rng: esp_hal::rng::Rng) {
         let mut instance = heapless::String::<64>::new();
         let _ = write!(
             instance,
-            "Bitaxe {} {} ({:02X}{:02X})",
-            env!("BOARD_NAME"),
+            "{} {} ({:02X}{:02X})",
+            env!("BOARD_TITLE"),
             env!("BOARD_VERSION"),
             mac[4],
             mac[5]

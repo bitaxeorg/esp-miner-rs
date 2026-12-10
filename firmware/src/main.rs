@@ -234,13 +234,20 @@ async fn main(spawner: Spawner) -> ! {
             }
         };
         // TPS546 over PMBus, off until the power task has configured it, and on some boards an ASIC
-        // power enable (GPIO10) active high, off until then too.
+        // power enable (GPIO10; the NerdAxe Gaia's chip LDOs on GPIO12) active high, off until then
+        // too.
         #[cfg(feature = "vcore-tps546")]
         let vcore = Some(vcore::Vcore::new(
             I2cDevice::new(i2c_bus),
-            #[cfg(feature = "asic-enable")]
+            #[cfg(all(feature = "asic-enable", not(feature = "nerdaxe-6201")))]
             Some(Output::new(
                 peripherals.GPIO10,
+                Level::Low,
+                OutputConfig::default(),
+            )),
+            #[cfg(feature = "nerdaxe-6201")]
+            Some(Output::new(
+                peripherals.GPIO12,
                 Level::Low,
                 OutputConfig::default(),
             )),

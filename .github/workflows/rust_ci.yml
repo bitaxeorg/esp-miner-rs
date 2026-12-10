@@ -16,7 +16,7 @@ env:
 
 jobs:
   firmware-build:
-    name: Firmware Build (bitaxe-${{ matrix.board }})
+    name: Firmware Build (${{ matrix.board }})
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -24,8 +24,33 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Every board number; the family names are aliases of some of them.
-        board: [102, 201, 202, 204, 205, 207, 302, 303, 400, 401, 402, 403, 600, 601, 602, 603, 650, 701, 702, 801, 1201, 1300]
+        # Every board by its number; the family names are aliases of some of them.
+        board:
+          - bitaxe-102
+          - bitaxe-201
+          - bitaxe-202
+          - bitaxe-204
+          - bitaxe-205
+          - bitaxe-207
+          - bitaxe-302
+          - bitaxe-303
+          - bitaxe-400
+          - bitaxe-401
+          - bitaxe-402
+          - bitaxe-403
+          - bitaxe-600
+          - bitaxe-601
+          - bitaxe-602
+          - bitaxe-603
+          - bitaxe-650
+          - bitaxe-701
+          - bitaxe-702
+          - bitaxe-801
+          - bitaxe-1201
+          - bitaxe-1300
+          - nerdaxe-5204
+          - nerdaxe-5601
+          - nerdaxe-6201
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -42,21 +67,21 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: firmware
-          key: bitaxe-${{ matrix.board }}
+          key: ${{ matrix.board }}
       - name: Build
-        run: cargo build --release --features=bitaxe-${{ matrix.board }}
+        run: cargo build --release --features=${{ matrix.board }}
       # the app image, for the update page of the web interface
       - name: Image
         run: >-
           espflash save-image --chip esp32s3 --flash-size 16mb --partition-table partitions.csv
-          target/xtensa-esp32s3-none-elf/release/esp-miner-rs esp-miner-rs-bitaxe-${{ matrix.board }}.bin
+          target/xtensa-esp32s3-none-elf/release/esp-miner-rs esp-miner-rs-${{ matrix.board }}.bin
       - name: Upload firmware
         uses: actions/upload-artifact@v7
         with:
-          name: esp-miner-rs-bitaxe-${{ matrix.board }}
+          name: esp-miner-rs-${{ matrix.board }}
           path: |
             firmware/target/xtensa-esp32s3-none-elf/release/esp-miner-rs
-            firmware/esp-miner-rs-bitaxe-${{ matrix.board }}.bin
+            firmware/esp-miner-rs-${{ matrix.board }}.bin
           if-no-files-found: error
 
   firmware-checks:
@@ -97,6 +122,13 @@ jobs:
             args: --features=bitaxe-205 --workspace -- -D warnings
           - command: clippy
             args: --features=bitaxe-401 --workspace -- -D warnings
+          # the NerdAxe boards
+          - command: clippy
+            args: --features=nerdaxe --workspace -- -D warnings
+          - command: clippy
+            args: --features=nerdaxe-gamma --workspace -- -D warnings
+          - command: clippy
+            args: --features=nerdaxe-gaia --workspace -- -D warnings
           # an ESP32-S3 module alone
           - command: clippy
             args: --features=devkit --workspace -- -D warnings
@@ -178,7 +210,7 @@ jobs:
             echo "CHANGELOG.md has no section \"## $version - <date>\" or it is empty"
             exit 1
           fi
-          printf '\n**Install**: one image per board, `esp-miner-rs-bitaxe-<number>.bin`. From ESP-Miner, rename it `esp-miner.bin` first: the update page of AxeOS takes no other name ([Install](%s/%s#install)).\n' \
+          printf '\n**Install**: one image per board, `esp-miner-rs-bitaxe-<number>.bin` or `esp-miner-rs-nerdaxe-<number>.bin`. Rename it first: `esp-miner.bin` from ESP-Miner, `esp-miner-<model>.bin` from NerdOS (`esp-miner-NerdAxeGamma.bin`), the only names their update pages take ([Install](%s/%s#install)).\n' \
             "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" >> notes.md
           previous=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
           if [ -n "$previous" ]; then
@@ -189,10 +221,10 @@ jobs:
       - name: Download the images
         uses: actions/download-artifact@v8
         with:
-          pattern: esp-miner-rs-bitaxe-*
+          pattern: esp-miner-rs-*
           path: artifacts
       - name: Create the draft release
         run: >-
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag
           --title "esp-miner-rs ${GITHUB_REF_NAME#v}" --notes-file notes.md
-          artifacts/*/esp-miner-rs-bitaxe-*.bin
+          artifacts/*/esp-miner-rs-*.bin

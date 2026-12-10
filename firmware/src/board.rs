@@ -1,6 +1,7 @@
-//! Board variant, selected by exactly one `bitaxe-*` feature: a board number (`bitaxe-401`) or a
-//! family name for its latest revision (`bitaxe-supra`). The board feature enables the board's
-//! parts (`asic-*`, `vcore-*`, ...), which the code below and the other modules select on.
+//! Board variant, selected by exactly one board feature: a Bitaxe by its number (`bitaxe-401`) or
+//! a family name for its latest revision (`bitaxe-supra`), or a NerdAxe (`nerdaxe-5601`, 5000 plus
+//! the number of the Bitaxe it is closest to). The board feature enables the board's parts
+//! (`asic-*`, `vcore-*`, ...), which the code below and the other modules select on.
 //!
 //! Pins are the same on every board (see `main`).
 
@@ -26,6 +27,9 @@ const BOARD_FEATURES: usize = cfg!(feature = "bitaxe-102") as usize
     + cfg!(feature = "bitaxe-801") as usize
     + cfg!(feature = "bitaxe-1201") as usize
     + cfg!(feature = "bitaxe-1300") as usize
+    + cfg!(feature = "nerdaxe-5204") as usize
+    + cfg!(feature = "nerdaxe-5601") as usize
+    + cfg!(feature = "nerdaxe-6201") as usize
     + cfg!(feature = "devkit") as usize;
 const _: () = assert!(
     BOARD_FEATURES == 1,
@@ -34,8 +38,9 @@ const _: () = assert!(
      bitaxe-401, bitaxe-402, bitaxe-403, bitaxe-600, bitaxe-601, bitaxe-602, bitaxe-603, \
      bitaxe-650, bitaxe-701, bitaxe-702, bitaxe-801, bitaxe-1201, bitaxe-1300) or a family \
      name (bitaxe-max, bitaxe-ultra, bitaxe-hex, bitaxe-supra, bitaxe-gamma, bitaxe-gamma-duo, \
-     bitaxe-supra-hex, bitaxe-gamma-turbo, bitaxe-naja-duo, bitaxe-gamma-hex), or devkit (an \
-     ESP32-S3 module alone)"
+     bitaxe-supra-hex, bitaxe-gamma-turbo, bitaxe-naja-duo, bitaxe-gamma-hex), a NerdAxe \
+     (nerdaxe-5204, nerdaxe-5601, nerdaxe-6201, or nerdaxe, nerdaxe-gamma, nerdaxe-gaia), or devkit \
+     (an ESP32-S3 module alone)"
 );
 
 /// ASIC driver.
@@ -129,7 +134,9 @@ pub const ASIC_TEMP_OFFSET_C: f32 = 0.0;
     feature = "bitaxe-601",
     feature = "bitaxe-602",
     feature = "bitaxe-603",
-    feature = "bitaxe-650"
+    feature = "bitaxe-650",
+    feature = "nerdaxe-5601",
+    feature = "nerdaxe-6201"
 ))]
 pub const EMC2101_DIODE: Option<(u8, u8)> = Some((0x24, 0x00));
 #[cfg(all(
@@ -139,7 +146,9 @@ pub const EMC2101_DIODE: Option<(u8, u8)> = Some((0x24, 0x00));
         feature = "bitaxe-601",
         feature = "bitaxe-602",
         feature = "bitaxe-603",
-        feature = "bitaxe-650"
+        feature = "bitaxe-650",
+        feature = "nerdaxe-5601",
+        feature = "nerdaxe-6201"
     ))
 ))]
 pub const EMC2101_DIODE: Option<(u8, u8)> = None;
@@ -169,9 +178,13 @@ pub const EMC2103_DIODE: Option<(u8, emc2103::BetaCompensation)> =
     Some((0x17, emc2103::BetaCompensation::Auto));
 
 /// Whether the ST7789 is mounted upside down.
-#[cfg(feature = "bitaxe-1201")]
+#[cfg(any(
+    feature = "bitaxe-1201",
+    feature = "nerdaxe-5204",
+    feature = "nerdaxe-5601"
+))]
 pub const ST7789_FLIP: bool = false;
-#[cfg(feature = "bitaxe-1300")]
+#[cfg(any(feature = "bitaxe-1300", feature = "nerdaxe-6201"))]
 pub const ST7789_FLIP: bool = true;
 
 /// The display, as the settings name it.
@@ -186,7 +199,11 @@ pub const VCORE_RA_OHM: f32 = 4990.0;
 #[cfg(feature = "vcore-dac")]
 pub const VCORE_RB_OHM: f32 = 3320.0;
 /// DS4432 output 0 full-scale resistor (R16). Output 1 is not populated.
-#[cfg(any(feature = "bitaxe-102", feature = "bitaxe-201"))]
+#[cfg(any(
+    feature = "bitaxe-102",
+    feature = "bitaxe-201",
+    feature = "nerdaxe-5204"
+))]
 pub const DS4432_RFS0_OHM: u32 = 80_000;
 #[cfg(any(
     feature = "bitaxe-202",
@@ -229,7 +246,8 @@ pub const TPS546: crate::vcore::Tps546Config = crate::vcore::Tps546Config {
         feature = "bitaxe-702",
         feature = "bitaxe-801",
         feature = "bitaxe-1201",
-        feature = "bitaxe-1300"
+        feature = "bitaxe-1300",
+        feature = "nerdaxe-6201"
     ))
 ))]
 pub const TPS546: crate::vcore::Tps546Config = crate::vcore::Tps546Config {
@@ -301,6 +319,31 @@ pub const TPS546: crate::vcore::Tps546Config = crate::vcore::Tps546Config {
     iout_oc_fault: 160.0,
 };
 
+/// TPS546 settings for the 12 V input, single phase, one chip at about 1 V: VOUT_SCALE_LOOP 0.5
+/// puts its output inside the range of VOUT_COMMAND.
+#[cfg(feature = "nerdaxe-6201")]
+pub const TPS546: crate::vcore::Tps546Config = crate::vcore::Tps546Config {
+    phase: 0x00,
+    stack: crate::vcore::PhaseCount::Single,
+    sync: 0x10,
+    compensation: None,
+    vin_on: 10.5,
+    vin_off: 9.5,
+    vin_uv_warn: Some(10.5),
+    vin_ov_fault: 14.0,
+    vout_scale_loop: 0.5,
+    vout_min: 0.8,
+    vout_max: 1.4,
+    iout_oc_warn: 28.0,
+    iout_oc_fault: 33.0,
+};
+
+/// TPS546 switching frequency (kHz).
+#[cfg(feature = "nerdaxe-6201")]
+pub const TPS546_SWITCH_FREQ_KHZ: f32 = 400.0;
+#[cfg(all(feature = "vcore-tps546", not(feature = "nerdaxe-6201")))]
+pub const TPS546_SWITCH_FREQ_KHZ: f32 = 650.0;
+
 /// Power of the rest of the board, added to the TPS546 output power (W).
 #[cfg(any(
     feature = "bitaxe-207",
@@ -310,7 +353,9 @@ pub const TPS546: crate::vcore::Tps546Config = crate::vcore::Tps546Config {
     feature = "bitaxe-601",
     feature = "bitaxe-602",
     feature = "bitaxe-603",
-    feature = "bitaxe-650"
+    feature = "bitaxe-650",
+    feature = "nerdaxe-5601",
+    feature = "nerdaxe-6201"
 ))]
 pub const POWER_OFFSET_W: f32 = 5.0;
 #[cfg(any(feature = "bitaxe-302", feature = "bitaxe-303"))]
@@ -344,6 +389,8 @@ pub const ASIC_MODEL: &str = "BM1368";
 pub const ASIC_MODEL: &str = "BM1370";
 #[cfg(feature = "bitaxe-1201")]
 pub const ASIC_MODEL: &str = "BM1372/BM1373";
+#[cfg(feature = "nerdaxe-6201")]
+pub const ASIC_MODEL: &str = "BM1373";
 
 #[cfg(feature = "asic-bm1397")]
 pub const SMALL_CORE_COUNT: u16 = 672;
@@ -353,7 +400,7 @@ pub const SMALL_CORE_COUNT: u16 = 894;
 pub const SMALL_CORE_COUNT: u16 = 1276;
 #[cfg(all(feature = "asic-bm1370", not(feature = "bitaxe-1201")))]
 pub const SMALL_CORE_COUNT: u16 = 2040;
-#[cfg(feature = "bitaxe-1201")]
+#[cfg(feature = "asic-bm1372")]
 pub const SMALL_CORE_COUNT: u16 = 6725;
 
 #[cfg(feature = "asic-bm1397")]
@@ -362,7 +409,7 @@ pub const HASH_DOMAINS: u8 = 1;
 pub const HASH_DOMAINS: u8 = 4;
 #[cfg(all(feature = "asic-bm1370", not(feature = "bitaxe-1201")))]
 pub const HASH_DOMAINS: u8 = 4;
-#[cfg(feature = "bitaxe-1201")]
+#[cfg(feature = "asic-bm1372")]
 pub const HASH_DOMAINS: u8 = 8;
 
 /// Frequencies (MHz) and core voltages (mV) offered in the settings.
@@ -379,7 +426,7 @@ pub const FREQUENCY_OPTIONS: &[u16] = &[400, 425, 450, 475, 485, 490, 500, 525, 
 pub const FREQUENCY_OPTIONS: &[u16] = &[400, 490, 525, 550, 600, 625, 690];
 #[cfg(feature = "bitaxe-650")]
 pub const FREQUENCY_OPTIONS: &[u16] = &[350, 375, 380, 400, 410];
-#[cfg(feature = "bitaxe-1201")]
+#[cfg(feature = "asic-bm1372")]
 pub const FREQUENCY_OPTIONS: &[u16] = &[327, 350, 375, 380, 400, 410];
 
 #[cfg(feature = "asic-bm1397")]
@@ -408,6 +455,9 @@ pub const VOLTAGE_OPTIONS: &[u16] = &[1000, 1060, 1100, 1150, 1200, 1250];
     feature = "bitaxe-601",
     feature = "bitaxe-602",
     feature = "bitaxe-603",
+    feature = "nerdaxe-5204",
+    feature = "nerdaxe-5601",
+    feature = "nerdaxe-6201",
     feature = "devkit"
 ))]
 pub const ASIC_COUNT: u8 = 1;
@@ -432,7 +482,9 @@ pub const ASIC_COUNT: u8 = 6;
     feature = "bitaxe-202",
     feature = "bitaxe-204",
     feature = "bitaxe-205",
-    feature = "bitaxe-207"
+    feature = "bitaxe-207",
+    feature = "nerdaxe-5204",
+    feature = "nerdaxe-5601"
 ))]
 pub const MAX_POWER_W: u16 = 25;
 #[cfg(any(
@@ -445,6 +497,7 @@ pub const MAX_POWER_W: u16 = 25;
     feature = "bitaxe-602",
     feature = "bitaxe-603",
     feature = "bitaxe-650",
+    feature = "nerdaxe-6201",
     feature = "devkit"
 ))]
 pub const MAX_POWER_W: u16 = 40;
@@ -464,7 +517,8 @@ pub const MAX_POWER_W: u16 = 180;
     feature = "bitaxe-702",
     feature = "bitaxe-801",
     feature = "bitaxe-1201",
-    feature = "bitaxe-1300"
+    feature = "bitaxe-1300",
+    feature = "nerdaxe-6201"
 ))]
 pub const NOMINAL_VOLTAGE_V: u8 = 12;
 #[cfg(not(any(
@@ -474,7 +528,8 @@ pub const NOMINAL_VOLTAGE_V: u8 = 12;
     feature = "bitaxe-702",
     feature = "bitaxe-801",
     feature = "bitaxe-1201",
-    feature = "bitaxe-1300"
+    feature = "bitaxe-1300",
+    feature = "nerdaxe-6201"
 )))]
 pub const NOMINAL_VOLTAGE_V: u8 = 5;
 
@@ -511,6 +566,12 @@ pub const SWARM_COLOR: &str = "darkblue";
 pub const SWARM_COLOR: &str = "cyan";
 #[cfg(feature = "bitaxe-1201")]
 pub const SWARM_COLOR: &str = "magenta";
+#[cfg(any(
+    feature = "nerdaxe-5204",
+    feature = "nerdaxe-5601",
+    feature = "nerdaxe-6201"
+))]
+pub const SWARM_COLOR: &str = "#e7cf00";
 #[cfg(feature = "devkit")]
 pub const SWARM_COLOR: &str = "gray";
 
@@ -524,12 +585,17 @@ pub const SWARM_COLOR: &str = "gray";
     feature = "bitaxe-205",
     feature = "bitaxe-207",
     feature = "bitaxe-400",
-    feature = "bitaxe-401"
+    feature = "bitaxe-401",
+    feature = "nerdaxe-5204"
 ))]
 pub const POWER_TARGET_W: u16 = 12;
 #[cfg(any(feature = "bitaxe-402", feature = "bitaxe-403"))]
 pub const POWER_TARGET_W: u16 = 8;
-#[cfg(any(feature = "bitaxe-600", feature = "bitaxe-601"))]
+#[cfg(any(
+    feature = "bitaxe-600",
+    feature = "bitaxe-601",
+    feature = "nerdaxe-5601"
+))]
 pub const POWER_TARGET_W: u16 = 19;
 #[cfg(any(feature = "bitaxe-602", feature = "bitaxe-603"))]
 pub const POWER_TARGET_W: u16 = 22;
@@ -543,18 +609,25 @@ pub const POWER_TARGET_W: u16 = 90;
 pub const POWER_TARGET_W: u16 = 36;
 #[cfg(feature = "bitaxe-1201")]
 pub const POWER_TARGET_W: u16 = 50;
+#[cfg(feature = "nerdaxe-6201")]
+pub const POWER_TARGET_W: u16 = 25;
 #[cfg(feature = "bitaxe-1300")]
 pub const POWER_TARGET_W: u16 = 140;
 #[cfg(feature = "devkit")]
 pub const POWER_TARGET_W: u16 = 0;
-#[cfg(any(feature = "bitaxe-801", feature = "bitaxe-1201"))]
+#[cfg(any(
+    feature = "bitaxe-801",
+    feature = "bitaxe-1201",
+    feature = "nerdaxe-6201"
+))]
 pub const POWER_MARGIN_W: u16 = 10;
 #[cfg(feature = "bitaxe-1300")]
 pub const POWER_MARGIN_W: u16 = 21;
 #[cfg(not(any(
     feature = "bitaxe-801",
     feature = "bitaxe-1201",
-    feature = "bitaxe-1300"
+    feature = "bitaxe-1300",
+    feature = "nerdaxe-6201"
 )))]
 pub const POWER_MARGIN_W: u16 = 3;
 
@@ -650,7 +723,7 @@ pub fn emc2103_diode() -> (Option<u8>, Option<emc2103::BetaCompensation>) {
 #[cfg(feature = "vcore-tps546")]
 pub fn tps546() -> (crate::vcore::Tps546Config, f32) {
     let mut config = TPS546;
-    let mut frequency = crate::vcore::SWITCH_FREQ_KHZ;
+    let mut frequency = TPS546_SWITCH_FREQ_KHZ;
     crate::settings::with(|s| {
         let t = &s.board.tps546;
         if let Some(v) = t.phase {

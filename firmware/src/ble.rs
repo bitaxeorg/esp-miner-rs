@@ -124,12 +124,14 @@ impl Server<'_> {
     }
 }
 
-/// The name advertised: `Bitaxe-` and the access point's last two MAC bytes.
+/// The name advertised: the brand (`Bitaxe-`, `NerdAxe-`) and the access point's last two MAC
+/// bytes.
 fn device_name() -> heapless::String<16> {
     let mut name = heapless::String::new();
     let ssid = net::ap_ssid();
-    let _ = name.push_str("Bitaxe-");
-    let _ = name.push_str(ssid.trim_start_matches("Bitaxe_"));
+    let _ = name.push_str(env!("BOARD_BRAND"));
+    let _ = name.push('-');
+    let _ = name.push_str(ssid.trim_start_matches(concat!(env!("BOARD_BRAND"), "_")));
     name
 }
 

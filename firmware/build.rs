@@ -1,7 +1,8 @@
-//! Board number and family name of the selected `bitaxe-<number>` feature (`DevKit` and no number
-//! for `devkit`), for the firmware:
-//! `BOARD_VERSION` and `BOARD_NAME`; and the web assets of `web/`, gzipped into `OUT_DIR`, with
-//! `WEB_ASSETS_VERSION`, their CRC-32.
+//! The board of the selected `bitaxe-<number>` or `nerdaxe-<number>` feature (`DevKit` and no
+//! number for `devkit`), for the firmware: `BOARD_VERSION`, its number; `BOARD_NAME`, its model as
+//! the API names it; `BOARD_BRAND`, `Bitaxe` or `NerdAxe`; `BOARD_TITLE`, brand and family for
+//! people; `BOARD_PREFIX`, the feature's prefix, which names its firmware file in a release. And
+//! the web assets of `web/`, gzipped into `OUT_DIR`, with `WEB_ASSETS_VERSION`, their CRC-32.
 
 use std::{env, fs, path::Path};
 
@@ -22,16 +23,21 @@ fn main() {
     // in the assets' addresses, so that browsers load them again once they change
     println!("cargo:rustc-env=WEB_ASSETS_VERSION={:08x}", crc32(&all));
 
-    let version = std::env::vars()
+    let (prefix, version) = std::env::vars()
         .filter_map(|(key, _)| {
-            key.strip_prefix("CARGO_FEATURE_BITAXE_")
-                .filter(|rest| rest.chars().all(|c| c.is_ascii_digit()))
-                .map(str::to_owned)
+            ["bitaxe", "nerdaxe"].into_iter().find_map(|prefix| {
+                key.strip_prefix(&format!("CARGO_FEATURE_{}_", prefix.to_uppercase()))
+                    .filter(|rest| rest.chars().all(|c| c.is_ascii_digit()))
+                    .map(|number| (prefix, number.to_owned()))
+            })
         })
         .next()
-        .unwrap_or_default();
+        .unwrap_or(("bitaxe", String::new()));
     let name = match version.parse::<u32>().unwrap_or(0) {
         _ if env::var_os("CARGO_FEATURE_DEVKIT").is_some() => "DevKit",
+        5204 => "NerdAxe",
+        5601 => "NerdAxeGamma",
+        6201 => "NerdAxeGaia",
         100..=199 => "Max",
         200..=299 => "Ultra",
         300..=399 => "Hex",
@@ -44,8 +50,20 @@ fn main() {
         1300..=1399 => "GammaHex",
         _ => "",
     };
+    let (brand, title) = match prefix {
+        "nerdaxe" => (
+            "NerdAxe",
+            format!("NerdAxe {}", name.trim_start_matches("NerdAxe"))
+                .trim_end()
+                .to_owned(),
+        ),
+        _ => ("Bitaxe", format!("Bitaxe {name}")),
+    };
     println!("cargo:rustc-env=BOARD_VERSION={version}");
     println!("cargo:rustc-env=BOARD_NAME={name}");
+    println!("cargo:rustc-env=BOARD_BRAND={brand}");
+    println!("cargo:rustc-env=BOARD_TITLE={title}");
+    println!("cargo:rustc-env=BOARD_PREFIX={prefix}");
 }
 
 /// `data` as a gzip file: header, deflate stream, CRC-32 and size.

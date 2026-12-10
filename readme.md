@@ -19,6 +19,13 @@ built on [esp-hal] and [embassy].
 | [BitaxeGammaTurbo] | `801` | `bitaxe-gamma-turbo` | 2 × BM1370 | 2-phase TPS546, 12 V | EMC2103 |
 | [BitaxeNajaDuo] | `1201` | `bitaxe-naja-duo` | 2 × BM1373 in series | 2-phase TPS546, 12 V | EMC2103 |
 | [BitaxeGammaHex] | `1300` | `bitaxe-gamma-hex` | 6 × BM1370 in 2 domains | 4-phase TPS546, 12 V | EMC2103 |
+| [NerdAxe] | `5204` | `nerdaxe` | 1 × BM1366 | TPS40305 + DS4432 DAC, INA260 | EMC2101 (internal sensor) |
+| [NerdAxe Gamma][NerdAxeGamma] | `5601` | `nerdaxe-gamma` | 1 × BM1370 | TPS546 | EMC2101 |
+| [NerdAxe Gaia][NerdAxeGaia] | `6201` | `nerdaxe-gaia` | 1 × BM1373 | TPS546, 12 V | EMC2101 |
+
+The NerdAxe boards, BitMaker's, carry a LilyGO T-Display-S3 and its colour display; their number is
+5000 plus that of the Bitaxe each is closest to (the Ultra 204, the Gamma 601, the NajaDuo 1201's
+chip). They have not run on hardware yet.
 
 ### Status
 
@@ -89,8 +96,9 @@ This is a proof of concept:
 ## Install
 
 Each [release][releases] has one app image per board, `esp-miner-rs-bitaxe-<number>.bin`, after
-the number printed on the board (`esp-miner-rs-bitaxe-601.bin` for a Gamma 601). The web interface
-is in the image: there is no `www.bin` to upload.
+the number printed on the board (`esp-miner-rs-bitaxe-601.bin` for a Gamma 601), or
+`esp-miner-rs-nerdaxe-<number>.bin` for a NerdAxe (see the table above). The web interface is in
+the image: there is no `www.bin` to upload.
 
 - From ESP-Miner: rename the image to `esp-miner.bin`, then upload it as the firmware on the update
   page of AxeOS, which refuses a file of any other name (every version of it). The board keeps
@@ -101,6 +109,13 @@ is in the image: there is no `www.bin` to upload.
 - Back to ESP-Miner: upload its `esp-miner.bin` on the update page of esp-miner-rs. AxeOS's pages
   come from the `www` partition, which esp-miner-rs leaves as it was, unless a custom web
   interface was uploaded there: then upload ESP-Miner's `www.bin` too.
+- From NerdOS, on a NerdAxe: rename the image to `esp-miner-<model>.bin` (`esp-miner-NerdAxe.bin`,
+  `esp-miner-NerdAxeGamma.bin` or `esp-miner-NerdAxeGaia.bin`), the only name NerdOS's update page
+  takes, then upload it there (with its one-time code when NerdOS asks for one). At its first start
+  esp-miner-rs takes NerdOS's Wi-Fi, pools, frequency, core voltage, fan and best difficulty; its
+  other settings (profiles, dual pools, alerts, Influx) have no counterpart here. Back to NerdOS:
+  the `esp-miner-<model>.bin` of its release on the update page of esp-miner-rs, or its web
+  flasher; NerdOS finds its own settings as it left them.
 
 ## Architecture
 
@@ -182,7 +197,10 @@ network page changes them. Without them, set the WiFi up from the access point.
 - `just run gamma` to build, flash and run esp-miner-rs on the connected board
 - `just test` to run the `miner-core` tests on the host
 - `just display-assets <ESP-Miner>/main <LVGL>/src/font/lv_font_unscii_16.c` to regenerate the
-  display fonts and images
+  display fonts and images. The title font holds the letters of NerdAxe too: first regenerate
+  ESP-Miner's `main/images/fonts/ui_font_AngelWish40.c` (in a copy of its `main/`) with
+  `lv_font_conv --bpp 1 --size 40 --font main/images/fonts_originals/AngelWish.ttf --format lvgl
+  --lv-include lvgl.h --symbols BbitaxeNerdA --no-compress --no-prefilter`
 
 ### Manually
 - `cd firmware`
@@ -235,3 +253,6 @@ License (`firmware/web/htmx.LICENSE`).
 [BitaxeGammaTurbo]:https://github.com/bitaxeorg/BitaxeGT
 [BitaxeNajaDuo]:https://github.com/bitaxeorg/naja-duo
 [BitaxeGammaHex]:https://github.com/bitaxeorg/BitaxeGammaHex
+[NerdAxe]:https://github.com/BitMaker-hub/NerdAxe/tree/ultra-500Ghs
+[NerdAxeGamma]:https://github.com/BitMaker-hub/NerdAxe/tree/gamma-1,2Ths
+[NerdAxeGaia]:https://github.com/BitMaker-hub/NerdAxe/tree/gaia-2,4Ths

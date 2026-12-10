@@ -9,7 +9,7 @@
 #[cfg(feature = "vcore-dac")]
 pub use dac::Vcore;
 #[cfg(feature = "vcore-tps546")]
-pub use pmbus::{PhaseCount, Tps546Config, Vcore, SWITCH_FREQ_KHZ};
+pub use pmbus::{PhaseCount, Tps546Config, Vcore};
 
 /// What the board measures of its power, each `None` when it can't be read.
 #[derive(Clone, Copy, Default)]
@@ -201,7 +201,6 @@ mod pmbus {
     /// Time for the ASIC power enable to settle before the regulator is used.
     const ENABLE_SETTLE: Duration = Duration::from_millis(20);
 
-    pub const SWITCH_FREQ_KHZ: f32 = 650.0;
     /// Output limits and margins, relative to VOUT_COMMAND (the TPS546 default format).
     const VOUT_OV_FAULT: f32 = 1.25;
     const VOUT_OV_WARN: f32 = 1.16;

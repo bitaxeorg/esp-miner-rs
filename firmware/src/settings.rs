@@ -106,7 +106,7 @@ impl Settings {
         Self {
             ssid: option_env!("WIFI_SSID").unwrap_or("").into(),
             wifi_pass: option_env!("WIFI_PASSWORD").unwrap_or("").into(),
-            hostname: "bitaxe".into(),
+            hostname: env!("BOARD_PREFIX").into(),
             use_ntp: false,
             pools,
             primary_pool_index: 0,
@@ -247,9 +247,13 @@ fn indexed_key(name: &str, i: usize, width: usize) -> heapless::String<16> {
     key
 }
 
-/// Reads the settings, keeping the default of each one missing or unreadable.
+/// Reads the settings, keeping the default of each one missing or unreadable. A board coming from
+/// NerdOS, whose settings this firmware has never written (no pool slot), takes NerdOS's (see
+/// [`take_nerdos`]) and saves them as its own.
 pub async fn load() {
     let mut s = Settings::defaults();
+    // the settings as read, before NerdOS's were taken
+    let mut before_nerdos = None;
     if let Some(region) = flash::nvs_partition() {
         let mut guard = flash::lock().await;
         let storage = guard.as_mut().expect("flash not initialized");
@@ -260,6 +264,7 @@ pub async fn load() {
         ) {
             Ok(mut nvs) => {
                 let mut found = 0;
+                let mut pool_found = false;
                 let defaults = s.clone();
                 // read into a copy, then write each value found into `s`
                 let mut read = |key: &str, value: Value| {
@@ -284,17 +289,83 @@ pub async fn load() {
                             .is_some(),
                     };
                     found += ok as usize;
+                    pool_found |= ok && key.starts_with("pool_");
                 };
                 for_each(&defaults, &mut read);
                 s.board = BoardValues::read(&mut nvs);
                 info!("settings: {} values read", found);
+                if !pool_found {
+                    let blob = Get::<alloc::vec::Vec<u8>>::get(
+                        &mut nvs,
+                        &NAMESPACE,
+                        &Key::from_str(miner_core::nerdos::NVS_KEY),
+                    );
+                    let nerdos = blob.ok().and_then(|b| {
+                        core::str::from_utf8(&b)
+                            .ok()
+                            .and_then(miner_core::nerdos::read)
+                    });
+                    if let Some(nerdos) = nerdos {
+                        info!(
+                            "settings: NerdOS's taken ({})",
+                            miner_core::nerdos::summary(&nerdos).as_str()
+                        );
+                        before_nerdos = Some(s.clone());
+                        take_nerdos(&mut s, &nerdos);
+                    }
+                }
             }
             Err(e) => error!("NVS unreadable, default settings: {}", e),
         }
     } else {
         warn!("no NVS partition, default settings");
     }
+    let taken = before_nerdos.map(|before| (before, s.clone()));
     SETTINGS.lock(|cell| *cell.borrow_mut() = Some(s));
+    if let Some((before, after)) = taken {
+        if save(&before, &after).await.is_err() {
+            warn!("settings: NerdOS's taken but not saved");
+        }
+    }
+}
+
+/// Takes NerdOS's settings: the network, its pools as the primary and fallback ones, the chip's
+/// frequency and core voltage, the fan and the best difficulty. Its self-test flag (a factory
+/// value NerdOS never updates) is not taken: the self-test does not run.
+fn take_nerdos(s: &mut Settings, n: &miner_core::nerdos::Settings) {
+    if let Some(ssid) = n.ssid.as_ref().filter(|ssid| !ssid.is_empty()) {
+        s.ssid = ssid.clone();
+        s.wifi_pass = n.wifi_pass.clone().unwrap_or_default();
+    }
+    if let Some(hostname) = &n.hostname {
+        s.hostname = hostname.clone();
+    }
+    for (slot, pool) in s.pools.iter_mut().zip(&n.pools) {
+        if !pool.is_empty() {
+            *slot = pool.clone();
+        }
+    }
+    s.primary_pool_index = 0;
+    s.secondary_pool_index = 1;
+    if let Some(mhz) = n.frequency_mhz {
+        s.frequency = f32::from(mhz);
+    }
+    if let Some(mv) = n.core_voltage_mv {
+        s.core_voltage = mv;
+    }
+    if let Some(auto) = n.auto_fan {
+        s.auto_fan_speed = auto;
+    }
+    if let Some(target) = n.temp_target_c {
+        s.temp_target = target;
+    }
+    if let Some(percent) = n.manual_fan_percent {
+        s.manual_fan_speed = percent;
+    }
+    if let Some(best) = n.best_diff {
+        s.best_diff = best;
+    }
+    s.self_test = false;
 }
 
 /// Values of the board's description that the NVS may hold in place of the board's own (a board

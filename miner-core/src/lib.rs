@@ -25,6 +25,7 @@ pub mod json_diff;
 pub mod json_read;
 pub mod mdns;
 pub mod midstate;
+pub mod nerdos;
 pub mod pem;
 pub mod pool_config;
 pub mod regdump;
