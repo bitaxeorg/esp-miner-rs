@@ -15,13 +15,15 @@ use heapless::String;
 use miner_core::{
     address,
     pool_config::PoolConfig,
-    stratum_local::{difficulty_from_target, Job, Work},
+    stratum_local::{
+        difficulty_from_target, network_matches, parse_job_id, Job, Work, MAX_USER_IDENTITY_LEN,
+    },
     units::network_difficulty,
 };
 use stratum_local::{
-    decode_frame, encode_frame, FrameBuffer, InFlightShares, RegisterRequest, RegisterStatus,
-    ShareStatus, StratumMessage, TargetState, MAINNET_MAGIC, REGTEST_MAGIC, SIGNET_MAGIC,
-    TESTNET4_MAGIC, TESTNET5_MAGIC,
+    decode_frame, encode_frame, EncodeError, FrameBuffer, InFlightShares, RegisterRequest,
+    RegisterStatus, ShareStatus, StratumMessage, TargetState, MAINNET_MAGIC, REGTEST_MAGIC,
+    SIGNET_MAGIC, TESTNET4_MAGIC, TESTNET5_MAGIC,
 };
 
 use super::{
@@ -54,13 +56,12 @@ pub(super) async fn session(
             "Stratum Local runs over TCP, without TLS",
         ));
     }
+    if pool.user.len() > MAX_USER_IDENTITY_LEN {
+        return Err(SessionError::Credentials);
+    }
     let payout = match pool.payout_address.trim() {
         "" => None,
-        address => Some(
-            address::script_of(address)
-                .ok_or(SessionError::PayoutAddress)?
-                .1,
-        ),
+        address => Some(address::script_of(address).ok_or(SessionError::PayoutAddress)?),
     };
     let mut socket = connect(stack, rx_buf, tx_buf, pool).await?;
     let mut frames = system::boxed_external(FrameBuffer::<FRAME_MAX>::new);
@@ -99,7 +100,22 @@ pub(super) async fn session(
         if r.status != RegisterStatus::Accepted {
             let mut reason = String::new();
             status::set_str(&mut reason, r.reject_reason);
-            return Err(SessionError::Refused(reason));
+            return Err(if r.status == RegisterStatus::Unauthorized {
+                SessionError::Unauthorized(reason)
+            } else {
+                SessionError::Refused(reason)
+            });
+        }
+        if let Some((network, _)) = &payout {
+            if !network_matches(*network, r.network_magic) {
+                wlog!(
+                    Error,
+                    "pool",
+                    "server is on {}, which does not match the payout address",
+                    network_name(r.network_magic)
+                );
+                return Err(SessionError::NetworkMismatch);
+            }
         }
         wlog!(
             Info,
@@ -112,7 +128,7 @@ pub(super) async fn session(
         );
         Work::new(
             r.session_extranonce,
-            payout.as_deref(),
+            payout.as_ref().map(|(_, script)| script.as_slice()),
             pool.graffiti.as_bytes(),
         )
     };
@@ -158,16 +174,18 @@ pub(super) async fn session(
                 }
             }
         }
-        while let Ok(share) = SHARES.try_receive() {
-            let Ok(job_id) = share.job_id.parse::<u32>() else {
+        while in_flight.len() < IN_FLIGHT {
+            let Ok(share) = SHARES.try_receive() else {
+                break;
+            };
+            let Some((job_id, _)) = parse_job_id(&share.job_id) else {
                 continue;
             };
             let Some(share_id) = in_flight.allocate(job_id, Instant::now()) else {
                 wlog!(Warn, "pool", "too many shares awaiting the server's answer");
                 continue;
             };
-            let Some(len) = work.submission(&share, share_id, target.target_id(), &mut out[..])
-            else {
+            let Some(len) = work.submission(&share, share_id, &mut out[..]) else {
                 in_flight.take(job_id, share_id);
                 wlog!(
                     Warn,
@@ -184,18 +202,31 @@ pub(super) async fn session(
             record_process_time(&share);
             status::update(|s| s.submitted += 1);
         }
+        let share_ready = async {
+            if in_flight.len() < IN_FLIGHT {
+                SHARES.ready_to_receive().await;
+            } else {
+                core::future::pending::<()>().await;
+            }
+        };
         let read = select3(
             frames.read_frame(&mut socket),
-            SHARES.ready_to_receive(),
+            share_ready,
             Timer::after(IDLE_POLL),
         )
         .await;
         if let Either3::First(read) = read {
             read.map_err(|_| SessionError::Local("connection lost"))?;
-            if let Ok(message) = decode_frame(frames.frame().unwrap_or_default()) {
-                handle(message, &mut work, &mut target, &mut in_flight, payout_user);
-            } else {
-                wlog!(Warn, "pool", "frame not understood, skipped");
+            let decoded = decode_frame(frames.frame().unwrap_or_default());
+            match decoded {
+                Ok(message) => {
+                    handle(message, &mut work, &mut target, &mut in_flight, payout_user);
+                }
+                Err(_) => {
+                    frames.consume();
+                    wlog!(Warn, "pool", "malformed stratum local frame, disconnecting");
+                    return Err(SessionError::Local("malformed frame"));
+                }
             }
             frames.consume();
         }
@@ -207,7 +238,10 @@ async fn send(
     message: &StratumMessage<'_>,
     out: &mut [u8],
 ) -> Result<(), SessionError> {
-    let len = encode_frame(message, out).map_err(|_| SessionError::Local("frame too long"))?;
+    let len = encode_frame(message, out).map_err(|e| match e {
+        EncodeError::InvalidField => SessionError::Local("invalid field in frame"),
+        _ => SessionError::Local("frame too long"),
+    })?;
     socket
         .write_all(&out[..len])
         .await
@@ -223,31 +257,44 @@ fn handle(
 ) {
     match message {
         StratumMessage::MiningJob(job) => {
-            if work.new_job(Job::from_wire(&job)) {
-                // a new block: the jobs rolled before are stale
-                JOBS.clear();
-                CLEAN_JOBS.signal(());
-                if work.unpaid() {
-                    wlog!(
-                        Warn,
-                        "pool",
-                        "no payout address: a block found would leave {} sats unclaimed",
-                        job.unallocated_sats
-                    );
+            let job_id = job.job_id;
+            let ntime = job.ntime;
+            let nbits = job.nbits;
+            let unallocated_sats = job.unallocated_sats;
+            match work.new_job(Job::from_wire(&job)) {
+                Ok(clean) => {
+                    if clean {
+                        // a new block: the jobs rolled before are stale
+                        JOBS.clear();
+                        CLEAN_JOBS.signal(());
+                        if work.unpaid() {
+                            wlog!(
+                                Warn,
+                                "pool",
+                                "no payout address: a block found would leave {} sats unclaimed",
+                                unallocated_sats
+                            );
+                        }
+                    }
+                    crate::clock::follow_ntime(ntime);
+                    let coinbase = work.coinbase_info(payout_user);
+                    status::update(|s| {
+                        s.work_received += 1;
+                        s.network_difficulty = network_difficulty(nbits);
+                        s.coinbase = coinbase;
+                    });
+                }
+                Err(e) => {
+                    wlog!(Warn, "pool", "job {} refused: {}", job_id, e);
                 }
             }
-            crate::clock::follow_ntime(job.ntime);
-            let coinbase = work.coinbase_info(payout_user);
-            status::update(|s| {
-                s.work_received += 1;
-                s.network_difficulty = network_difficulty(job.nbits);
-                s.coinbase = coinbase;
-            });
         }
         StratumMessage::SetTarget(set) => {
             target.apply(&set);
             let difficulty = difficulty_from_target(set.target);
-            work.set_difficulty(difficulty);
+            work.set_target(difficulty, set.target_id);
+            // drop queued jobs rolled under the previous target without preempting the chips
+            JOBS.clear();
             wlog!(Info, "pool", "difficulty {}", difficulty);
             POOL_DIFFICULTY.lock(|d| d.set(difficulty));
             status::update(|s| s.pool_difficulty = difficulty);

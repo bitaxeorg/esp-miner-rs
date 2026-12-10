@@ -176,22 +176,28 @@ fn session(mut stream: TcpStream, target: [u8; 32]) -> std::io::Result<()> {
         };
         match decode_frame(&frame) {
             Ok(StratumMessage::SubmitShare(share)) => {
-                let checked = templates
-                    .iter()
-                    .find(|t| t.job_id == share.job_id)
-                    .ok_or("unknown-job")
-                    .and_then(|t| {
-                        validate_share_protocol(&t.job(), &share, &SESSION, Some(&target), &network)
-                            .map_err(|_| "invalid-share")
-                    });
-                let (status, reason) = match checked {
-                    Ok(_) => {
-                        accepted += 1;
-                        (ShareStatus::Accepted, "")
-                    }
-                    Err(reason) => {
+                let (status, reason) = match templates.iter().find(|t| t.job_id == share.job_id) {
+                    None => {
                         rejected += 1;
-                        (ShareStatus::Rejected, reason)
+                        (ShareStatus::Stale, "stale-job")
+                    }
+                    Some(t) => {
+                        match validate_share_protocol(
+                            &t.job(),
+                            &share,
+                            &SESSION,
+                            Some(&target),
+                            &network,
+                        ) {
+                            Ok(_) => {
+                                accepted += 1;
+                                (ShareStatus::Accepted, "")
+                            }
+                            Err(e) => {
+                                rejected += 1;
+                                (ShareStatus::Rejected, e.reason_code())
+                            }
+                        }
                     }
                 };
                 println!(
