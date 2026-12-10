@@ -23,6 +23,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - Dashboard: a warning when the pool's coinbase pays the miner nothing, or less than 95 % of its
   value, as ESP-Miner's; the pool form's Share Warning turns it off, and its Decode Coinbase Tx
   the coinbase's reading, both as in ESP-Miner.
+- An overflow of the ASIC serial line's receive buffer no longer brings the chips up again: the
+  frames it broke are dropped and mining goes on.
 
 ## 0.7.0 - 2026-12-10
 

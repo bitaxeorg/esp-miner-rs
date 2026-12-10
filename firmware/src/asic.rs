@@ -91,6 +91,8 @@ const DOMAIN_RESTART_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// When the chain was last restarted for a stopped hash domain, in seconds since the start (0:
 /// never).
 static DOMAIN_RESTART_S: AtomicU32 = AtomicU32::new(0);
+/// Times the ASIC UART's receive FIFO overflowed.
+static RX_OVERFLOWS: AtomicU32 = AtomicU32::new(0);
 
 type UartError = <Uart<'static, Async> as embedded_io::ErrorType>::Error;
 type ChainError = bm13xx_chain::Error<UartError, Infallible, Infallible>;
@@ -152,7 +154,16 @@ impl embedded_io::ErrorType for AsicUart {
 
 impl embedded_io_async::Read for AsicUart {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        let read = embedded_io_async::Read::read(&mut self.uart, buf).await?;
+        let read = match embedded_io_async::Read::read(&mut self.uart, buf).await {
+            Ok(read) => read,
+            // the driver resets the FIFO: the bytes lost leave a broken frame, which the chain
+            // drops, so the chain goes on
+            Err(uart::IoError::Rx(uart::RxError::FifoOverflowed)) => {
+                RX_OVERFLOWS.fetch_add(1, Ordering::Relaxed);
+                return Ok(0);
+            }
+            Err(e) => return Err(e),
+        };
         if let Some((tap, length)) = self.tap.as_mut() {
             let kept = read.min(tap.len() - *length);
             tap[*length..*length + kept].copy_from_slice(&buf[..kept]);
@@ -907,7 +918,8 @@ async fn exchange(
     while received < expected {
         match with_deadline(deadline, uart.read(&mut rx[received..expected])).await {
             Ok(Ok(n)) if n > 0 => received += n,
-            Ok(Err(_)) if errors < RECEIVE_ERRORS => errors += 1,
+            // nothing read: the receive FIFO overflowed
+            Ok(Ok(_) | Err(_)) if errors < RECEIVE_ERRORS => errors += 1,
             _ => break,
         }
     }
@@ -917,7 +929,7 @@ async fn exchange(
     while received < rx.len() {
         match with_timeout(gap, uart.read(&mut rx[received..])).await {
             Ok(Ok(n)) if n > 0 => received += n,
-            Ok(Err(_)) if errors < RECEIVE_ERRORS => errors += 1,
+            Ok(Ok(_) | Err(_)) if errors < RECEIVE_ERRORS => errors += 1,
             _ => break,
         }
     }
