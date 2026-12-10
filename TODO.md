@@ -150,8 +150,22 @@ labels and formats, not its exact look.
 
 ### Before a release
 
-- Check the licences of the converted fonts: DigitalNumbers, AngelWish and portfolio 6×8
-  (OpenSans is Apache 2.0, unscii public domain, LVGL MIT), and of the Nippo font of the web pages.
+- The licences of the fonts, checked on 2026-12-10 (OpenSans Apache 2.0, unscii public domain,
+  LVGL MIT):
+  - **DigitalNumbers** (the statistics screen's digits): Stephan Ahlf's, SIL Open Font License
+    1.1 (s-a/digital-numbers-font). Fine within GPL firmware; its converted glyphs are a
+    modified version under the OFL: ship the OFL's text and the copyright with them.
+  - **Portfolio 6×8** (the OLED's text): `Mx437_Portfolio_6x8` of VileR's Ultimate Oldschool PC
+    Font Pack 2.2, CC BY-SA 4.0, which may go into GPL-3.0 work (one-way compatible): credit it.
+  - **Nippo** (the web pages' font, `firmware/web/Nippo-Regular.woff2`, served by the firmware):
+    Indian Type Foundry's, free from Fontshare, whose terms forbid redistributing the font files;
+    serving it from every image is redistribution. Ask, or replace it with an open font.
+  - **Angel Wish** (the LCD's title, `Bitaxe`, and since 2026-12-10 `NerdAxe`): a commercial
+    corporate licence of Stringlabs Creative Studio to Ben Wilson / Bitaxe (`Angel Wish
+    License.pdf` in ESP-Miner): one organisation, no redistribution, no conversion to another
+    format without written permission. ESP-Miner converts it for its screens too; our NerdAxe
+    letters are a conversion of ours, for another brand. Ask Bitaxe (Ben Wilson) for written
+    permission, or draw the NerdAxe title in an open font.
 
 ## Dependencies
 
