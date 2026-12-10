@@ -17,6 +17,10 @@ and the clients of the API (AxeOS, the swarm, apps) work with both.
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
 
+## 0.6.0 - 2026-12-10
+
+ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
+
 - Stratum Local (protocol `SL`, `stratum-local://`, port 3332), mutatrum's protocol between home
   miners and a Bitcoin node of their network: the miner builds the coinbase, paying what the
   template leaves to the pool's `payoutAddress` and carrying its `graffiti` (the fields of
