@@ -131,6 +131,10 @@ pub(crate) enum SessionError {
     Local(&'static str),
     /// The Stratum Local server refused the session, and why.
     Refused(String<64>),
+    /// The Stratum Local server rejected our credentials: do not retry until reconfigured.
+    Unauthorized(String<64>),
+    /// The Stratum Local payout address belongs to another chain than the server.
+    NetworkMismatch,
     /// The Stratum Local payout address is not an address.
     PayoutAddress,
 }
@@ -176,6 +180,10 @@ impl defmt::Format for SessionError {
             Self::NoTls => defmt::write!(fmt, "this firmware has no TLS"),
             Self::Local(what) => defmt::write!(fmt, "stratum local: {}", what),
             Self::Refused(why) => defmt::write!(fmt, "session refused: {}", why.as_str()),
+            Self::Unauthorized(why) => defmt::write!(fmt, "session unauthorized: {}", why.as_str()),
+            Self::NetworkMismatch => {
+                defmt::write!(fmt, "payout address does not match the server's network")
+            }
             Self::PayoutAddress => defmt::write!(fmt, "invalid payout address"),
         }
     }
@@ -208,6 +216,10 @@ impl core::fmt::Display for SessionError {
             Self::NoTls => f.write_str("this firmware has no TLS"),
             Self::Local(what) => write!(f, "stratum local: {what}"),
             Self::Refused(why) => write!(f, "session refused: {why}"),
+            Self::Unauthorized(why) => write!(f, "session unauthorized: {why}"),
+            Self::NetworkMismatch => {
+                f.write_str("payout address does not match the server's network")
+            }
             Self::PayoutAddress => f.write_str("invalid payout address"),
         }
     }
@@ -426,6 +438,12 @@ pub async fn pool_task(
         SHARES.clear();
         CLEAN_JOBS.signal(());
         if matches!(outcome, Err(SessionError::Reconfigured)) {
+            failover.reset();
+            continue;
+        }
+        if matches!(outcome, Err(SessionError::Unauthorized(_))) {
+            // Section 2.1: do not retry with the same credentials; wait until settings change.
+            RECONNECT.wait().await;
             failover.reset();
             continue;
         }

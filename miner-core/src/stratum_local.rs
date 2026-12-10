@@ -16,17 +16,30 @@ use core::fmt::Write as _;
 use digest::{consts::U32, Digest};
 use heapless::{String, Vec};
 use stratum_local::{
-    build_txout, coinbase_weight_need, encode_frame, prepare_job_with, stream_legacy_coinbase,
-    CoinbaseParts, JobPrepError, MiningJob as WireJob, StratumMessage, SubmitShare,
-    MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPTSIG_LEN, MAX_TXOUT_LEN,
+    build_miner_extranonce, build_txout, coinbase_weight_need, encode_frame, prepare_job_with,
+    stream_legacy_coinbase, validate_template_vouts, vout_compact_size_delta, CoinbaseParts,
+    JobPrepError, MiningJob as WireJob, StratumMessage, SubmitShare, MAINNET_MAGIC,
+    MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPTSIG_LEN, MAX_TXOUT_LEN, REGTEST_MAGIC, SIGNET_MAGIC,
+    TESTNET4_MAGIC, TESTNET5_MAGIC, WITNESS_SCALE_FACTOR,
 };
 
-use crate::address::SCRIPT_LEN;
+use crate::address::{Network, SCRIPT_LEN};
 use crate::coinbase::{coinbase_info, CoinbaseInfo};
 use crate::job::{MiningJob, BIP320_MASK};
 use crate::share::Share;
 
-pub use stratum_local::{difficulty_from_target, MAX_SESSION_EXTRANONCE_LEN};
+pub use stratum_local::{
+    difficulty_from_target, MAX_SESSION_EXTRANONCE_LEN, MAX_USER_IDENTITY_LEN,
+};
+
+/// Whether a server's `networkMagic` matches the chain of a payout address.
+pub fn network_matches(network: Network, magic: u32) -> bool {
+    match network {
+        Network::Main => magic == MAINNET_MAGIC,
+        Network::Test => matches!(magic, TESTNET4_MAGIC | TESTNET5_MAGIC | SIGNET_MAGIC),
+        Network::Regtest => magic == REGTEST_MAGIC,
+    }
+}
 
 /// Jobs kept for the shares found on them; the oldest goes first.
 const JOBS_KEPT: usize = 4;
@@ -134,8 +147,15 @@ impl Job {
     }
 
     /// Bytes of the miner extranonce rolled after the session's `session_len`: up to
-    /// [`ROLLED_LEN`], within the length the server sets, or the longest scriptSig.
-    fn rolled_len(&self, session_len: usize, graffiti_len: usize) -> usize {
+    /// [`ROLLED_LEN`], within the length the server sets (or the longest scriptSig) and, in open
+    /// mode, the remaining coinbase weight budget.
+    fn rolled_len(
+        &self,
+        session_len: usize,
+        graffiti_len: usize,
+        vouts_len: usize,
+        vouts_count: u16,
+    ) -> usize {
         let fixed = self.script_sig_head.len()
             + self.template_graffiti.len()
             + graffiti_len
@@ -144,9 +164,71 @@ impl Job {
             0 => MAX_SCRIPTSIG_LEN.saturating_sub(fixed),
             n => usize::from(n).saturating_sub(fixed),
         };
-        ROLLED_LEN
+        let mut rolled = ROLLED_LEN
             .min(room.saturating_sub(session_len))
-            .min(MAX_MINER_EXTRANONCE_LEN.saturating_sub(session_len))
+            .min(MAX_MINER_EXTRANONCE_LEN.saturating_sub(session_len));
+        if self.script_sig_len == 0 {
+            let delta_cs = vout_compact_size_delta(self.template_vout_count, vouts_count);
+            let used_wu = (session_len + graffiti_len + vouts_len + delta_cs)
+                .saturating_mul(WITNESS_SCALE_FACTOR);
+            let weight_room = (self.coinbase_weight_budget as usize).saturating_sub(used_wu)
+                / WITNESS_SCALE_FACTOR;
+            rolled = rolled.min(weight_room);
+        }
+        rolled
+    }
+
+    /// Validates this job against the session's extranonce, payout script, and graffiti before
+    /// accepting it for hashing (Sections 4.1 and 4.3).
+    fn validate(
+        &self,
+        session_extranonce: &[u8],
+        payout_script: Option<&[u8]>,
+        graffiti: &[u8],
+    ) -> Result<(), JobPrepError> {
+        if self.nbits == 0 {
+            return Err(JobPrepError::ZeroNbits);
+        }
+        let template_sats = validate_template_vouts(&self.template_vouts, self.template_vout_count)
+            .ok_or(JobPrepError::MalformedTemplateVouts)?;
+        if self.unallocated_sats > 0 {
+            let sum_ok = self.unallocated_sats <= self.total_sats
+                && self
+                    .unallocated_sats
+                    .checked_add(template_sats)
+                    .is_some_and(|sum| sum == self.total_sats);
+            if !sum_ok {
+                return Err(JobPrepError::RewardBalanceMismatch);
+            }
+        }
+        let graffiti = self.graffiti(graffiti);
+        let mut vout_buf = [0u8; MAX_TXOUT_LEN];
+        let vouts = self.payout(payout_script, &mut vout_buf);
+        let rolled = self.rolled_len(
+            session_extranonce.len(),
+            graffiti.len(),
+            vouts.1.len(),
+            vouts.0,
+        );
+        let mut prefix = Vec::<u8, MAX_MINER_EXTRANONCE_LEN>::new();
+        let _ = prefix.extend_from_slice(session_extranonce);
+        let _ = prefix.extend_from_slice(&[0u8; ROLLED_LEN][..rolled]);
+        let mut en_buf = [0u8; MAX_MINER_EXTRANONCE_LEN];
+        let en_len = build_miner_extranonce(&prefix, &self.wire(), graffiti.len(), &mut en_buf)
+            .ok_or(JobPrepError::ScriptSigBounds)?;
+        let delta_cs = vout_compact_size_delta(self.template_vout_count, vouts.0);
+        let added_wu = (en_len + graffiti.len() + vouts.1.len() + delta_cs)
+            .saturating_mul(WITNESS_SCALE_FACTOR);
+        if added_wu > self.coinbase_weight_budget as usize {
+            return Err(JobPrepError::WeightBudgetExceeded);
+        }
+        self.template_vout_count
+            .checked_add(vouts.0)
+            .ok_or(JobPrepError::MalformedTemplateVouts)?;
+        let legacy_len =
+            stream_legacy_coinbase(&self.parts(&en_buf[..en_len], graffiti, vouts), |_| {});
+        coinbase_weight_need(legacy_len).ok_or(JobPrepError::InvalidCoinbaseWeight)?;
+        Ok(())
     }
 
     /// The miner's payout output, when the template leaves it sats and there is a script.
@@ -199,8 +281,15 @@ pub struct Work {
     payout_script: Option<Vec<u8, SCRIPT_LEN>>,
     graffiti: Vec<u8, GRAFFITI_LEN>,
     difficulty: f64,
+    target_id: u8,
     /// Next value rolled into the newest job's miner extranonce.
     extranonce: u32,
+}
+
+/// Parses a rolled Stratum Local `pool_job_id` (`"<job_id>:<target_id>"`).
+pub fn parse_job_id(id: &str) -> Option<(u32, u8)> {
+    let (job_s, target_s) = id.split_once(':')?;
+    Some((job_s.parse().ok()?, target_s.parse().ok()?))
 }
 
 impl Work {
@@ -214,13 +303,19 @@ impl Work {
             payout_script: payout_script.map(cut),
             graffiti: cut(graffiti),
             difficulty: 0.0,
+            target_id: 0,
             extranonce: 0,
         }
     }
 
-    /// A job from the server, the newest from now on. Returns whether it builds on another
-    /// block than the job before: the jobs rolled before are stale then.
-    pub fn new_job(&mut self, job: Job) -> bool {
+    /// A job from the server, validated before becoming the newest. Returns whether it builds on
+    /// another block than the job before: the jobs rolled before are stale then.
+    pub fn new_job(&mut self, job: Job) -> Result<bool, JobPrepError> {
+        job.validate(
+            &self.session_extranonce,
+            self.payout_script.as_deref(),
+            &self.graffiti,
+        )?;
         let clean = self
             .jobs
             .last()
@@ -233,12 +328,13 @@ impl Work {
         }
         self.jobs.push(job);
         self.extranonce = 0;
-        clean
+        Ok(clean)
     }
 
-    /// The session's share difficulty, from the server's target.
-    pub fn set_difficulty(&mut self, difficulty: f64) {
+    /// The session's share difficulty and target identifier, from the server's `SetTarget`.
+    pub fn set_target(&mut self, difficulty: f64, target_id: u8) {
         self.difficulty = difficulty;
+        self.target_id = target_id;
     }
 
     /// The newest job.
@@ -259,7 +355,14 @@ impl Work {
             return Ok(None);
         };
         let graffiti = job.graffiti(&self.graffiti);
-        let rolled = job.rolled_len(self.session_extranonce.len(), graffiti.len());
+        let mut vout_buf = [0u8; MAX_TXOUT_LEN];
+        let vouts = job.payout(self.payout_script.as_deref(), &mut vout_buf);
+        let rolled = job.rolled_len(
+            self.session_extranonce.len(),
+            graffiti.len(),
+            vouts.1.len(),
+            vouts.0,
+        );
         let counter = self.extranonce.to_le_bytes();
         self.extranonce = self.extranonce.wrapping_add(1);
         let mut prefix = Vec::<u8, MAX_MINER_EXTRANONCE_LEN>::new();
@@ -272,7 +375,7 @@ impl Work {
             graffiti,
         )?;
         let mut pool_job_id = String::new();
-        let _ = write!(pool_job_id, "{}", job.job_id);
+        let _ = write!(pool_job_id, "{}:{}", job.job_id, self.target_id);
         Ok(Some(MiningJob {
             pool_job_id,
             extranonce2: Vec::from_slice(prepared.miner_extranonce()).unwrap_or_default(),
@@ -287,16 +390,10 @@ impl Work {
     }
 
     /// The frame that submits `share`, a nonce found on a job rolled from this work, as share
-    /// `share_id` against target `target_id`, written to `buf`; `None` when its job is no longer
-    /// kept or the frame does not fit.
-    pub fn submission(
-        &self,
-        share: &Share,
-        share_id: u8,
-        target_id: u8,
-        buf: &mut [u8],
-    ) -> Option<usize> {
-        let job_id: u32 = share.job_id.parse().ok()?;
+    /// `share_id` against the target the job was rolled with, written to `buf`; `None` when its
+    /// job is no longer kept or the frame does not fit.
+    pub fn submission(&self, share: &Share, share_id: u8, buf: &mut [u8]) -> Option<usize> {
+        let (job_id, target_id) = parse_job_id(&share.job_id)?;
         let job = self.jobs.iter().find(|j| j.job_id == job_id)?;
         let graffiti = job.graffiti(&self.graffiti);
         let mut vout_buf = [0u8; MAX_TXOUT_LEN];
@@ -323,11 +420,20 @@ impl Work {
     pub fn coinbase_info(&self, payout_user: Option<&str>) -> Option<CoinbaseInfo> {
         let job = self.newest()?;
         let graffiti = job.graffiti(&self.graffiti);
-        let extranonce_len = self.session_extranonce.len()
-            + job.rolled_len(self.session_extranonce.len(), graffiti.len());
-        let extranonce = [0u8; MAX_MINER_EXTRANONCE_LEN];
         let mut vout_buf = [0u8; MAX_TXOUT_LEN];
         let vouts = job.payout(self.payout_script.as_deref(), &mut vout_buf);
+        let rolled = job.rolled_len(
+            self.session_extranonce.len(),
+            graffiti.len(),
+            vouts.1.len(),
+            vouts.0,
+        );
+        let mut prefix = Vec::<u8, MAX_MINER_EXTRANONCE_LEN>::new();
+        let _ = prefix.extend_from_slice(&self.session_extranonce);
+        let _ = prefix.extend_from_slice(&[0u8; ROLLED_LEN][..rolled]);
+        let mut extranonce = [0u8; MAX_MINER_EXTRANONCE_LEN];
+        let extranonce_len =
+            build_miner_extranonce(&prefix, &job.wire(), graffiti.len(), &mut extranonce)?;
         let mut coinbase = AllocVec::new();
         stream_legacy_coinbase(
             &job.parts(&extranonce[..extranonce_len], graffiti, vouts),
