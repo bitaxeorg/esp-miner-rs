@@ -1,7 +1,10 @@
 //! The settings of NerdOS, the firmware of the NerdAxe boards, read once so that a board moving to
 //! this firmware keeps its network, its pools and its chip and fan settings. NerdOS keeps them as
 //! one JSON document, a flat object of setting names to values, in the NVS blob [`NVS_KEY`] of
-//! namespace `main`; its own individual keys there are factory values it never updates.
+//! namespace `main`; its own individual keys there are factory values it never updates. Its C++
+//! predecessor, and ESP-Miner before its pool slots, kept the pools in individual keys of the same
+//! names ([`LEGACY_STR_KEYS`], [`LEGACY_U16_KEYS`], [`LEGACY_U64_KEYS`]), which [`document`] gathers
+//! for [`read`].
 
 use alloc::string::String;
 use core::fmt::Write as _;
@@ -24,6 +27,52 @@ const NERDOS_V2: u16 = 1;
 /// second fan linked to the first.
 const NERDOS_FAN_PID: u16 = 2;
 const NERDOS_FAN_LINKED: u16 = 3;
+
+/// The individual NVS keys of the pools and the frequency, by type: strings, 16-bit numbers, and
+/// 64-bit numbers (the suggested difficulty, a 16-bit number in ESP-Miner).
+pub const LEGACY_STR_KEYS: [&str; 8] = [
+    "stratumurl",
+    "stratumuser",
+    "stratumpass",
+    "fbstratumurl",
+    "fbstratumuser",
+    "fbstratumpass",
+    "sv2_auth_pk",
+    "fbsv2_authpk",
+];
+pub const LEGACY_U16_KEYS: [&str; 11] = [
+    "stratumport",
+    "fbstratumport",
+    "stratumtls",
+    "fbstratumtls",
+    "stratumesub",
+    "fbstratumesub",
+    "sv2_proto",
+    "fbsv2_proto",
+    "sv2_reqauth",
+    "fbsv2_reqauth",
+    "asicfrequency",
+];
+pub const LEGACY_U64_KEYS: [&str; 1] = ["stratumdiff"];
+
+/// The document of individual keys found, by name: the input of [`read`].
+pub fn document<'a>(
+    strings: impl IntoIterator<Item = (&'a str, &'a str)>,
+    numbers: impl IntoIterator<Item = (&'a str, u64)>,
+) -> String {
+    let mut out = String::new();
+    let mut j = JsonWriter::new(&mut out);
+    j.begin_object();
+    for (key, value) in strings {
+        j.field_str(key, value);
+    }
+    for (key, value) in numbers {
+        j.field_num(key, value);
+    }
+    j.end_object();
+    let _ = j.finish();
+    out
+}
 
 /// What NerdOS's settings hold that this firmware takes; `None` or empty for what is not there.
 #[derive(Debug, Default, Clone, PartialEq)]

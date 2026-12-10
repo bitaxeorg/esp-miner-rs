@@ -247,9 +247,10 @@ fn indexed_key(name: &str, i: usize, width: usize) -> heapless::String<16> {
     key
 }
 
-/// Reads the settings, keeping the default of each one missing or unreadable. A board coming from
-/// NerdOS, whose settings this firmware has never written (no pool slot), takes NerdOS's (see
-/// [`take_nerdos`]) and saves them as its own.
+/// Reads the settings, keeping the default of each one missing or unreadable. A board whose
+/// settings this firmware has never written (no pool slot) takes NerdOS's (see [`take_nerdos`]), or
+/// else the pools of the individual keys of NerdOS's C++ predecessor and of ESP-Miner before its
+/// pool slots (see [`take_legacy`]), and saves them as its own.
 pub async fn load() {
     let mut s = Settings::defaults();
     // the settings as read, before NerdOS's were taken
@@ -265,6 +266,7 @@ pub async fn load() {
             Ok(mut nvs) => {
                 let mut found = 0;
                 let mut pool_found = false;
+                let mut frequency_found = false;
                 let defaults = s.clone();
                 // read into a copy, then write each value found into `s`
                 let mut read = |key: &str, value: Value| {
@@ -290,6 +292,7 @@ pub async fn load() {
                     };
                     found += ok as usize;
                     pool_found |= ok && key.starts_with("pool_");
+                    frequency_found |= ok && key == "asicfrequency_f";
                 };
                 for_each(&defaults, &mut read);
                 s.board = BoardValues::read(&mut nvs);
@@ -312,6 +315,18 @@ pub async fn load() {
                         );
                         before_nerdos = Some(s.clone());
                         take_nerdos(&mut s, &nerdos);
+                    } else if let Some(legacy) = legacy_document(&mut nvs)
+                        .as_deref()
+                        .and_then(miner_core::nerdos::read)
+                        .filter(|l| !l.pools[0].is_empty())
+                    {
+                        info!(
+                            "settings: the individual pool keys taken ({} pool(s), {} MHz)",
+                            legacy.pools.iter().filter(|p| !p.is_empty()).count(),
+                            legacy.frequency_mhz.unwrap_or(0)
+                        );
+                        before_nerdos = Some(s.clone());
+                        take_legacy(&mut s, &legacy, !frequency_found);
                     }
                 }
             }
@@ -324,8 +339,61 @@ pub async fn load() {
     SETTINGS.lock(|cell| *cell.borrow_mut() = Some(s));
     if let Some((before, after)) = taken {
         if save(&before, &after).await.is_err() {
-            warn!("settings: NerdOS's taken but not saved");
+            warn!("settings: the former firmware's taken but not saved");
         }
+    }
+}
+
+/// The document of the individual pool keys of the NVS (see [`miner_core::nerdos::document`]),
+/// `None` without a pool's address among them.
+fn legacy_document<F: esp_nvs::platform::Platform>(nvs: &mut Nvs<F>) -> Option<String> {
+    use miner_core::nerdos::{LEGACY_STR_KEYS, LEGACY_U16_KEYS, LEGACY_U64_KEYS};
+    let mut strings = alloc::vec::Vec::new();
+    for key in LEGACY_STR_KEYS {
+        if let Ok(value) = Get::<String>::get(nvs, &NAMESPACE, &Key::from_str(key)) {
+            strings.push((key, value));
+        }
+    }
+    if !strings
+        .iter()
+        .any(|(k, v)| *k == "stratumurl" && !v.trim().is_empty())
+    {
+        return None;
+    }
+    let mut numbers = alloc::vec::Vec::new();
+    for key in LEGACY_U16_KEYS {
+        if let Ok(value) = Get::<u16>::get(nvs, &NAMESPACE, &Key::from_str(key)) {
+            numbers.push((key, u64::from(value)));
+        }
+    }
+    for key in LEGACY_U64_KEYS {
+        let k = Key::from_str(key);
+        let value = Get::<u64>::get(nvs, &NAMESPACE, &k)
+            .ok()
+            .or_else(|| Get::<u16>::get(nvs, &NAMESPACE, &k).ok().map(u64::from));
+        if let Some(value) = value {
+            numbers.push((key, value));
+        }
+    }
+    Some(miner_core::nerdos::document(
+        strings.iter().map(|(k, v)| (*k, v.as_str())),
+        numbers,
+    ))
+}
+
+/// Takes the pools of the individual keys as the primary and fallback ones, and their frequency
+/// when the settings have none of their own (`frequency`). The rest of these firmwares' settings
+/// have the keys this firmware reads.
+fn take_legacy(s: &mut Settings, n: &miner_core::nerdos::Settings, frequency: bool) {
+    for (slot, pool) in s.pools.iter_mut().zip(&n.pools) {
+        if !pool.is_empty() {
+            *slot = pool.clone();
+        }
+    }
+    s.primary_pool_index = 0;
+    s.secondary_pool_index = 1;
+    if let Some(mhz) = n.frequency_mhz.filter(|_| frequency) {
+        s.frequency = f32::from(mhz);
     }
 }
 

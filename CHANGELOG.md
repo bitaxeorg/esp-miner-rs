@@ -23,6 +23,10 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   `esp-miner-rs-nerdaxe-<number>.bin`; their setup access point, Bluetooth name, mDNS name and
   screen say NerdAxe. A board coming from NerdOS takes its Wi-Fi, pools, frequency, core voltage,
   fan and best difficulty at its first start, and runs no self-test.
+- A board whose settings hold no pool slot takes the pools and the frequency of the individual
+  keys (`stratumurl`, `asicfrequency`…) at its first start: from NerdOS's C++ predecessor, or
+  from ESP-Miner before its pool slots; checked on a NerdQAxe+ (its pool, 490 MHz, its best
+  difficulty).
 
 ## 0.6.0 - 2026-12-10
 

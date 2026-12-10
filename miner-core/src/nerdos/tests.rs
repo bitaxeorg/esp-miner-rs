@@ -92,3 +92,38 @@ fn what_is_not_a_json_object_is_refused() {
     assert_eq!(read(r#"{"wifissid":"x""#), None);
     assert_eq!(read("{}"), Some(Settings::default()));
 }
+
+#[test]
+fn the_individual_keys_of_the_older_firmware_give_its_pools() {
+    // the NVS of a NerdQAxe+ running NerdOS's C++ predecessor: no fallback pool (empty strings)
+    let json = document(
+        [
+            ("stratumurl", "public-pool.io"),
+            ("stratumuser", "bc1q.nqp"),
+            ("stratumpass", "x"),
+            ("fbstratumurl", ""),
+            ("fbstratumuser", ""),
+        ],
+        [
+            ("stratumport", 2018),
+            ("fbstratumport", 0),
+            ("asicfrequency", 490),
+            ("stratumdiff", 512),
+        ],
+    );
+    let s = read(&json).unwrap();
+    let pool = PoolConfig::parse(&s.pools[0]).unwrap();
+    assert_eq!(
+        (pool.protocol.as_str(), pool.url.as_str(), pool.port),
+        ("SV1", "public-pool.io", 2018)
+    );
+    assert_eq!(
+        (pool.user.as_str(), pool.suggested_difficulty),
+        ("bc1q.nqp", 512)
+    );
+    assert!(s.pools[1].is_empty());
+    assert_eq!(s.frequency_mhz, Some(490));
+    // a string to escape
+    let odd = read(&document([("wifissid", "a\"b")], [])).unwrap();
+    assert_eq!(odd.ssid.as_deref(), Some("a\"b"));
+}
