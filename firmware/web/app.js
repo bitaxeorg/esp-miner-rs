@@ -1150,6 +1150,8 @@ function poolEntry(form) {
     stratumV2ChannelType: text("stratumV2ChannelType") || "extended",
     stratumV2AuthorityPubkey: text("stratumV2AuthorityPubkey"),
     stratumV2RequireAuth: data.get("stratumV2RequireAuth") === "true",
+    stratumDecodeCoinbase: data.get("stratumDecodeCoinbase") === "true",
+    stratumShareWarning: data.get("stratumShareWarning") === "true",
     datumPoolPubkey: text("datumPoolPubkey"),
     datumNodeURL: text("datumNodeURL"),
     datumNodePort: number("datumNodePort"),

@@ -71,6 +71,16 @@ pub struct CoinbaseInfo {
     pub payout: PayoutStatus,
 }
 
+impl CoinbaseInfo {
+    /// The miner's part of the coinbase's value, in percent; `None` unless the outputs were read
+    /// against the address of the pool user name.
+    pub fn user_share_percent(&self) -> Option<f64> {
+        let read = matches!(self.payout, PayoutStatus::Verified | PayoutStatus::NotFound);
+        (read && self.total_value > 0)
+            .then(|| self.user_value as f64 / self.total_value as f64 * 100.0)
+    }
+}
+
 fn varint(bytes: &[u8], at: &mut usize) -> Option<u64> {
     let first = *bytes.get(*at)?;
     *at += 1;
@@ -341,6 +351,7 @@ mod tests {
         assert_eq!(i.scriptsig, "abcd");
         assert_eq!(i.payout, PayoutStatus::Verified);
         assert_eq!((i.total_value, i.user_value), (312_500_000, 300_000_000));
+        assert_eq!(i.user_share_percent(), Some(96.0));
         assert_eq!(i.outputs.len(), 3);
         assert_eq!(i.outputs[0].address, USER);
         assert!(i.outputs[0].is_user && !i.outputs[1].is_user);
@@ -349,9 +360,14 @@ mod tests {
         // another address, an account, no user
         let other = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
         assert_eq!(info(&outputs, Some(other)).payout, PayoutStatus::NotFound);
+        assert_eq!(info(&outputs, Some(other)).user_share_percent(), Some(0.0));
         assert_eq!(
             info(&outputs, Some("account.rig")).payout,
             PayoutStatus::NotApplicable
+        );
+        assert_eq!(
+            info(&outputs, Some("account.rig")).user_share_percent(),
+            None
         );
         assert_eq!(info(&outputs, None).payout, PayoutStatus::Unknown);
     }

@@ -17,6 +17,10 @@ and the clients of the API (AxeOS, the swarm, apps) work with both.
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
 
+- Dashboard: a warning when the pool's coinbase pays the miner nothing, or less than 95 % of its
+  value, as ESP-Miner's; the pool form's Share Warning turns it off, and its Decode Coinbase Tx
+  the coinbase's reading, both as in ESP-Miner.
+
 ## 0.7.0 - 2026-12-10
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).

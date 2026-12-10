@@ -349,6 +349,31 @@ pub async fn home_live() -> Reply {
             );
         }
     }
+    if let Some(c) = s.coinbase.as_ref().filter(|c| !c.outputs.is_empty()) {
+        let index = if s.using_fallback {
+            set.secondary_pool_index
+        } else {
+            set.primary_pool_index
+        };
+        let warn = set
+            .pools
+            .get(usize::from(index))
+            .and_then(|p| PoolConfig::parse(p))
+            .is_none_or(|p| p.share_warning);
+        if warn {
+            if let Some(share) = c.user_share_percent().filter(|&p| p > 0.0 && p < 95.0) {
+                let _ = write!(
+                    out,
+                    "<div class='message warn'>Your share of the mining reward is only {share:.1}%</div>"
+                );
+            }
+            if c.payout == miner_core::coinbase::PayoutStatus::NotFound {
+                out.push_str(
+                    "<div class='message warn'>You don't have a share in the mining reward</div>",
+                );
+            }
+        }
+    }
     if s.show_new_block {
         let mut blocks = Text::<16>::new();
         if s.block_found == 1 {
@@ -1750,6 +1775,10 @@ pub async fn pool_form(i: usize) -> Reply {
         });
         let (payout_address, graffiti) = (Esc(payout_address), Esc(graffiti));
         let sl_selected = selected(sl);
+        let (decode, share_warning) = p
+            .as_ref()
+            .map_or((true, true), |p| (p.decode_coinbase, p.share_warning));
+        let (decode, share_warning) = (checked(decode), checked(share_warning));
         let (datum_key, node_url, node_port, node_user, node_password, datum_tag) =
             p.as_ref().map_or(("", "", 0, "", false, ""), |p| {
                 (
@@ -1835,6 +1864,10 @@ pub async fn pool_form(i: usize) -> Reply {
                  <div class='field'><label>Payout Address</label><input class='input-text' name='payoutAddress' maxlength='128' sensitive-data value='{payout_address}'></div>\
                  <div class='field'><label>Graffiti</label><input class='input-text' name='graffiti' maxlength='100' value='{graffiti}'></div>\
                  </div></div>\
+                 <label class='checkbox' title='Read the coinbase transaction to show its payout addresses. Turn off when mining another chain than Bitcoin.'>\
+                 <input type='checkbox' name='stratumDecodeCoinbase' value='true'{decode}>Decode Coinbase Tx</label>\
+                 <label class='checkbox' title='Warn on the dashboard when your share of the coinbase reward is low. Turn off for pools that pay miners directly through many coinbase outputs.'>\
+                 <input type='checkbox' name='stratumShareWarning' value='true'{share_warning}>Share Warning</label>\
                  <div class='buttons'><button class='btn' type='submit'>Save</button>",
                 selected(!sv2 && !datum && !sl),
                 selected(sv2),

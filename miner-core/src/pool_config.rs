@@ -39,6 +39,9 @@ pub struct PoolConfig {
     /// Read the outputs of the work's coinbase, to check it pays the miner.
     #[serde(rename = "stratumDecodeCoinbase", default = "yes")]
     pub decode_coinbase: bool,
+    /// Warn when the coinbase pays the miner nothing, or less than 95 % of its value.
+    #[serde(rename = "stratumShareWarning", default = "yes")]
+    pub share_warning: bool,
     /// Stratum V2 channel: `extended` (the default) or `standard`.
     #[serde(rename = "stratumV2ChannelType", default)]
     pub sv2_channel_type: String<16>,
@@ -200,7 +203,7 @@ mod tests {
                 "stratumUser":"bc1qexample.worker","stratumPassword":"x",
                 "stratumSuggestedDifficulty":1000,"stratumExtranonceSubscribe":false,
                 "stratumTLS":0,"stratumCert":"","stratumV2ChannelType":"extended",
-                "stratumDecodeCoinbase":true}"#,
+                "stratumDecodeCoinbase":true,"stratumShareWarning":false}"#,
         )
         .unwrap();
         assert_eq!(pool.host(), "public-pool.io");
@@ -212,6 +215,7 @@ mod tests {
         assert!(!pool.is_sv2());
         assert_eq!(pool.sv2_channel_type, "extended");
         assert_eq!(pool.mode(), "SV1");
+        assert!(pool.decode_coinbase && !pool.share_warning);
     }
 
     #[test]
@@ -274,6 +278,7 @@ mod tests {
         assert_eq!(pool.protocol, PROTOCOL_V1);
         assert_eq!(pool.user, "");
         assert!(!pool.extranonce_subscribe);
+        assert!(pool.decode_coinbase && pool.share_warning);
         assert_eq!(
             (
                 pool.sv2_channel_type.as_str(),
