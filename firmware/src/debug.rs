@@ -228,7 +228,14 @@ async fn publish(stack: Stack<'static>, dump: &Dump) -> Result<(), &'static str>
     );
     let mut socket = crate::pool::open(stack, &mut rx, &mut tx, server.host, server.port)
         .await
-        .map_err(|_| "the debug server could not be reached")?;
+        .map_err(|e| {
+            wlog!(Warn, "debug", "{}: {}", server.host, e);
+            if e.is_name_lookup() {
+                "the debug server's name could not be resolved"
+            } else {
+                "the debug server could not be reached"
+            }
+        })?;
     let outcome = if server.tls {
         #[cfg(feature = "tls")]
         {

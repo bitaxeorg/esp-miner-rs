@@ -151,7 +151,14 @@ mod download {
     ) -> Result<Answer, &'static str> {
         let socket = pool::open(stack, rx, tx, url.host, url.port)
             .await
-            .map_err(|_| "The download server could not be reached")?;
+            .map_err(|e| {
+                wlog!(Warn, "ota", "{}: {}", url.host, e);
+                if e.is_name_lookup() {
+                    "The download server's name could not be resolved"
+                } else {
+                    "The download server could not be reached"
+                }
+            })?;
         let shared = RefCell::new(socket);
         let answer = {
             let mut buffers = tls::Buffers::new(Some(memory));

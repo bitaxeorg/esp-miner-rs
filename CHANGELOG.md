@@ -25,6 +25,9 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - bm13xx-rs 0.5 (`bm1372` 0.6.0, `bm13xx-chain` 0.5.1): the NajaDuo's hash counting number from
   the chips' address interval, each batch sweeping about 5 times more nonces; PLL0 written with its
   `LOCKED` bit clear.
+- Debug and the Update button: when the server cannot be reached, the message tells whether its
+  name was not resolved or the connection failed, and the log gives the error and the address;
+  a pool's connection error in the log gives the address too.
 
 ## 0.5.0 - 2026-12-09
 

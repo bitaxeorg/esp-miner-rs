@@ -93,7 +93,8 @@ where
 pub(crate) enum SessionError {
     Dns(DnsError),
     NoAddress,
-    Connect(ConnectError),
+    /// The connection to the address the name gave failed.
+    Connect(ConnectError, Ipv4Addr),
     Stratum(stratum_v1::Error),
     /// The user or password is longer than the client takes.
     Credentials,
@@ -134,12 +135,24 @@ pub(crate) enum SessionError {
     PayoutAddress,
 }
 
+impl SessionError {
+    /// The server's name gave no address: its DNS lookup failed, or found none.
+    pub(crate) fn is_name_lookup(&self) -> bool {
+        matches!(self, Self::Dns(_) | Self::NoAddress)
+    }
+}
+
 impl defmt::Format for SessionError {
     fn format(&self, fmt: defmt::Formatter) {
         match self {
             Self::Dns(e) => defmt::write!(fmt, "DNS error: {}", e),
-            Self::NoAddress => defmt::write!(fmt, "no IPv4 address for the pool"),
-            Self::Connect(e) => defmt::write!(fmt, "connect error: {}", e),
+            Self::NoAddress => defmt::write!(fmt, "the name has no IPv4 address"),
+            Self::Connect(e, address) => defmt::write!(
+                fmt,
+                "connect error to {}: {}",
+                defmt::Display2Format(address),
+                e
+            ),
             Self::Credentials => defmt::write!(fmt, "user or password too long"),
             Self::Reconfigured => defmt::write!(fmt, "pool settings changed"),
             Self::Stratum(e) => defmt::write!(fmt, "stratum error: {}", e),
@@ -172,8 +185,8 @@ impl core::fmt::Display for SessionError {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         match self {
             Self::Dns(e) => write!(f, "DNS error: {e:?}"),
-            Self::NoAddress => f.write_str("no IPv4 address for the pool"),
-            Self::Connect(e) => write!(f, "connect error: {e:?}"),
+            Self::NoAddress => f.write_str("the name has no IPv4 address"),
+            Self::Connect(e, address) => write!(f, "connect error to {address}: {e:?}"),
             Self::Stratum(e) => write!(f, "stratum error: {e:?}"),
             Self::Credentials => f.write_str("user or password too long"),
             Self::Reconfigured => f.write_str("pool settings changed"),
@@ -477,7 +490,7 @@ pub(crate) async fn open<'a>(
     socket
         .connect((address, port))
         .await
-        .map_err(SessionError::Connect)?;
+        .map_err(|e| SessionError::Connect(e, address))?;
     Ok(socket)
 }
 
