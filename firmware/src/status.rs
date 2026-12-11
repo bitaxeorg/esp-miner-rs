@@ -14,6 +14,9 @@ use crate::board;
 pub struct ChipHashrate {
     pub total: f32,
     pub domains: Vec<f32, MAX_HASH_DOMAINS>,
+    /// The chip's supply tiers in mV, one per hash domain, where the chip reads them (BM1370);
+    /// NaN for a reading that failed.
+    pub tiers: Vec<f32, MAX_HASH_DOMAINS>,
     /// The chip's nonce error counter.
     pub error_count: u32,
 }

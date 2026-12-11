@@ -1674,7 +1674,7 @@ function coresDraw() {
       " byte(s) lost on the serial line: some cores' errors may read higher.</div>";
   }
   if (r.rxErrors > 0) {
-    out += "<div class='muted'>" + r.rxErrors + " receive error(s) on the serial line: the cores whose answer was lost were read again one by one.</div>";
+    out += "<div class='muted cd-note'>" + r.rxErrors + " receive error(s) on the serial line: the cores whose answer was lost were read again one by one.</div>";
   }
   out += "<div class='field cd-colour'><label>Colour by</label><select onchange='coresColour=this.value;coresDraw()'>";
   for (const [k, label] of [["verdict", "Verdict"], ["hits", "Hits"], ["errors", "Error rate"], ["clock", "Hash clock"]]) {
@@ -1729,10 +1729,13 @@ function coresChip(r, chip, i, at) {
     "; the cores' hits " + hits.toLocaleString() + ", errors " + errors.toLocaleString() +
     (hits ? " (" + ((100 * errors) / hits).toFixed(2) + " %)" : "") +
     (chip.counters.hits !== null ? "; the chip's own counters: " + chip.counters.hits.toLocaleString() + " hits, " +
-      (chip.counters.errors ?? "–").toLocaleString() + " errors" : "") + "</div>";
+      (chip.counters.errors ?? "–").toLocaleString() + " errors" : "") +
+    (chip.tiers ? "; supply tiers " + chip.tiers.map((t) => (t === null ? "–" : t.toFixed(1))).join(", ") + " mV" +
+      (chip.tiers.every((t) => t !== null) ? " (" + chip.tiers.reduce((a, t) => a + t, 0).toFixed(0) + " together)" : "") : "") +
+    "</div>";
   // a row per hash domain, its cores in order
   const per = Math.ceil(chip.cores / chip.domains);
-  const L = 150, cw = 22, ch = 26, gap = 2;
+  const L = chip.tiers ? 200 : 150, cw = 22, ch = 26, gap = 2;
   const W = L + per * cw, H = chip.domains * (ch + gap);
   const colour = coresColourOf(chip, at);
   let svg = "<div class='at-map-wrap'><svg class='cd-grid' viewBox='0 0 " + W + " " + H + "' width='" + W + "' height='" + H + "'>";
@@ -1741,8 +1744,10 @@ function coresChip(r, chip, i, at) {
     const ofDomain = chip.core.filter((_, c) => Math.floor((c * chip.domains) / chip.cores) === d);
     const dh = ofDomain.reduce((s, core) => s + (at(core, "hits") || 0), 0);
     const de = ofDomain.reduce((s, core) => s + (at(core, "errors") || 0), 0);
+    // the domain's supply tier, where the chip reads one per domain
+    const tier = chip.tiers && chip.tiers.length === chip.domains ? chip.tiers[d] : null;
     svg += "<text class='axis-text' x='0' y='" + (y + ch / 2 + 4) + "'>D" + d + " · " + (dh ? ((100 * de) / dh).toFixed(1) : "0") +
-      " % err</text>";
+      " % err" + (tier !== null ? " · " + tier.toFixed(1) + " mV" : "") + "</text>";
     chip.core.forEach((core, c) => {
       if (Math.floor((c * chip.domains) / chip.cores) !== d) return;
       const k = c - Math.ceil((d * chip.cores) / chip.domains);

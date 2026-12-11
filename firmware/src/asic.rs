@@ -13,7 +13,7 @@ use bm13xx_asic::{
     register::{CoreRegisterControl, Register, TicketMask},
     Asic,
 };
-use bm13xx_chain::{Baud, Chain, HASHES_PER_COUNT, MAX_HASH_DOMAINS};
+use bm13xx_chain::{Baud, Chain, Sensor, SensorRead, HASHES_PER_COUNT, MAX_HASH_DOMAINS};
 use bm13xx_protocol::{
     command::{Command, Destination},
     response::ResponseType,
@@ -60,6 +60,8 @@ const POLL_PERIOD: Duration = Duration::from_millis(5);
 const DIAG_POLL_PERIOD: Duration = Duration::from_millis(1);
 /// After a core diagnosis puts the chips' difficulty back, the nonces found before still arrive.
 const DIAG_DRAIN: Duration = Duration::from_millis(20);
+/// The chips' supply tiers are read again this long after a round of readings ends.
+const TIER_PERIOD: Duration = Duration::from_secs(10);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
 const RESET_DURATION: Duration = Duration::from_millis(100);
 /// Baudrate of the chips after a reset.
@@ -1029,6 +1031,12 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
     let mut next_status = Instant::now();
     // a core diagnosis, while one runs
     let mut diag: Option<Diag> = None;
+    // the chips' supply tiers (BM1370: one per hash domain), read one step at a time between the
+    // loop's other work: the reading running, its chip and channel
+    let tiers_read = reads_tiers();
+    let mut tiers = [[f32::NAN; cd::TIERS]; board::ASIC_COUNT as usize];
+    let mut tier_read: Option<(SensorRead, usize, usize)> = None;
+    let mut next_tiers = Instant::now() + TIER_PERIOD;
     loop {
         if !power::mining() || RESTART_CHAIN.signaled() {
             return Ok(());
@@ -1059,16 +1067,44 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                 }
                 _ => {}
             }
-        } else if ramp.is_none() && raised.is_none() {
+        } else if ramp.is_none() && raised.is_none() && tier_read.is_none() {
             if let Some(seconds) = cores::take_request() {
                 diag = start_diagnosis(&mut chain, shared, &model, seconds, frequency).await?;
             }
         }
         #[cfg(feature = "lab")]
-        if diag.is_none() {
+        if diag.is_none() && tier_read.is_none() {
             if let Some(script) = crate::lab::take() {
                 let output = run_lab(&mut chain, shared, &model, &script).await;
                 crate::lab::answer(output);
+            }
+        }
+        if tiers_read && diag.is_none() {
+            let mut read_one = None;
+            if let Some((read, chip, channel)) = tier_read.as_mut() {
+                if let Some(mv) = chain.sensor_step(read).await? {
+                    if let Some(t) = tiers.get_mut(*chip).and_then(|t| t.get_mut(*channel)) {
+                        *t = mv.unwrap_or(f32::NAN);
+                    }
+                    read_one = Some((*chip, *channel));
+                }
+            } else if ramp.is_none() && Instant::now() >= next_tiers {
+                tier_read = Some((SensorRead::new(0, Sensor::SupplyVoltage(0)), 0, 0));
+            }
+            if let Some((chip, channel)) = read_one {
+                // the next channel, the next chip, or the round's end
+                let (chip, channel) = if channel + 1 < cd::TIERS {
+                    (chip, channel + 1)
+                } else {
+                    (chip + 1, 0)
+                };
+                tier_read = (chip < chain.asic_cnt.min(tiers.len())).then(|| {
+                    let sensor = Sensor::SupplyVoltage(channel as u8);
+                    (SensorRead::new(chip, sensor), chip, channel)
+                });
+                if tier_read.is_none() {
+                    next_tiers = Instant::now() + TIER_PERIOD;
+                }
             }
         }
         // a new frequency waits for the end of a diagnosis, which it ends
@@ -1229,6 +1265,11 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                         let _ = chip.domains.push(ghs(delta));
                     }
                 }
+                if let Some(chip_tiers) = tiers.get(i).filter(|_| tiers_read) {
+                    for &mv in chip_tiers {
+                        let _ = chip.tiers.push(mv);
+                    }
+                }
                 let _ = chips.push(chip);
             }
             let mut stopped = None;
@@ -1237,7 +1278,7 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
             } else {
                 for (i, chip) in chips.iter().enumerate() {
                     if let Some(d) = domain_watch.reading(i, MAX_HASH_DOMAINS, &chip.domains) {
-                        stopped.get_or_insert((i, d, chip.domains.clone()));
+                        stopped.get_or_insert((i, d, chip.domains.clone(), chip.tiers.clone()));
                     }
                 }
             }
@@ -1255,19 +1296,31 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
             counted_10m.record_n(now, counts);
             counted_1h.record_n(now, counts);
             next_counters = Instant::now() + COUNTER_PERIOD;
-            if let Some((chip, domain, rates)) = stopped {
+            if let Some((chip, domain, rates, chip_tiers)) = stopped {
                 let now_s = (Instant::now().as_secs() as u32).max(1);
                 let last = DOMAIN_RESTART_S.load(Ordering::Relaxed);
                 if last == 0 || now_s - last >= DOMAIN_RESTART_INTERVAL.as_secs() as u32 {
                     DOMAIN_RESTART_S.store(now_s, Ordering::Relaxed);
-                    wlog!(
-                        Warn,
-                        "asic",
-                        "chip {} hash domain {} stopped (domains at {:?} GH/s): restarting the chain",
-                        chip,
-                        domain,
-                        rates.as_slice()
-                    );
+                    if chip_tiers.is_empty() {
+                        wlog!(
+                            Warn,
+                            "asic",
+                            "chip {} hash domain {} stopped (domains at {:?} GH/s): restarting the chain",
+                            chip,
+                            domain,
+                            rates.as_slice()
+                        );
+                    } else {
+                        wlog!(
+                            Warn,
+                            "asic",
+                            "chip {} hash domain {} stopped (domains at {:?} GH/s, supply tiers at {:?} mV): restarting the chain",
+                            chip,
+                            domain,
+                            rates.as_slice(),
+                            chip_tiers.as_slice()
+                        );
+                    }
                     return Ok(());
                 }
                 warn!(
@@ -1393,6 +1446,13 @@ impl Counting<'_> {
     }
 }
 
+/// Whether the board's chips read their supply tiers (the BM1370's four hash domains in series).
+fn reads_tiers() -> bool {
+    board::Asic::default()
+        .supply_voltage_next(Destination::Chip(0), 0)
+        .is_some()
+}
+
 /// Writes the chips' ticket mask: they return the nonces of `difficulty` and above.
 async fn set_chip_difficulty(
     shared: SharedUart<'_, '_>,
@@ -1515,6 +1575,14 @@ async fn end_diagnosis(
             d.set_clocks(i, &clocks);
         }
         chain.enable_core_reads(false).await?;
+    }
+    if reads_tiers() {
+        for i in 0..d.chips() {
+            for channel in 0..cd::TIERS {
+                let mv = chain.read_chip_supply_voltage(i, channel as u8).await?;
+                d.set_tier(i, channel, mv);
+            }
+        }
     }
     d.dropped_bytes = chain.rx_dropped_bytes().saturating_sub(diag.dropped) as u32;
     d.rx_errors += RX_OVERFLOWS

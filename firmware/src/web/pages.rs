@@ -699,15 +699,26 @@ fn hashrate_registers(out: &mut String, s: &Status) {
                 d + 1,
                 hash_suffix(domain.into())
             );
+            // the domain's supply tier, where the chip reads one per domain
+            let tier = (chip.tiers.len() == chip.domains.len())
+                .then(|| chip.tiers[d])
+                .filter(|mv| mv.is_finite());
+            if let Some(mv) = tier {
+                let _ = write!(title, "&#10;Supply tier: {mv:.1} mV");
+            }
             if chip.error_count > 0 {
                 let _ = write!(title, "&#10;Errors: {}", chip.error_count);
             }
             let _ = write!(
                 out,
                 "<div class='sparkline-cell' data-asic='{i}' data-domain='{d}' data-value='{domain:.3}' title='{title}'>\
-                 <span class='sparkline-value'>{}</span><svg class='sparkline-svg' preserveAspectRatio='none'></svg></div>",
+                 <span class='sparkline-value'>{}</span>",
                 hash_suffix(domain.into())
             );
+            if let Some(mv) = tier {
+                let _ = write!(out, "<span class='sparkline-tier'>{mv:.1} mV</span>");
+            }
+            out.push_str("<svg class='sparkline-svg' preserveAspectRatio='none'></svg></div>");
         }
         out.push_str("</div>");
     }

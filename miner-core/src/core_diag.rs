@@ -23,6 +23,9 @@ pub const SLOW_SIGMAS: u32 = 4;
 pub const MIN_MEDIAN_HITS: u32 = 10;
 /// A core's hash clock is off beyond this share of its chip's median, in %.
 pub const CLOCK_PERCENT: f32 = 5.0;
+/// The supply sense channels read per chip at the end: on the BM1370 the supply tiers of its four
+/// hash domains, in series.
+pub const TIERS: usize = 4;
 
 /// The window's length from a start request's JSON (`{"duration": <s>}`, every member optional).
 pub fn parse_start(body: &str) -> Result<u32, &'static str> {
@@ -178,6 +181,8 @@ pub struct Diagnosis {
     /// `chips × cores` readings, chip by chip.
     readings: Box<[CoreReading]>,
     counters: Vec<(ChipCounters, ChipCounters)>,
+    /// Each chip's supply sense channels at the end, in mV.
+    tiers: Vec<[Option<f32>; TIERS]>,
 }
 
 impl Diagnosis {
@@ -211,6 +216,7 @@ impl Diagnosis {
             domains: domains.clamp(1, cores.max(1)),
             readings,
             counters: alloc::vec![Default::default(); chips],
+            tiers: alloc::vec![[None; TIERS]; chips],
         }
     }
 
@@ -276,6 +282,18 @@ impl Diagnosis {
                 c.0 = counters;
             }
         }
+    }
+
+    /// `chip`'s supply sense channel `channel` read at the end, in mV.
+    pub fn set_tier(&mut self, chip: usize, channel: usize, mv: Option<f32>) {
+        if let Some(tier) = self.tiers.get_mut(chip).and_then(|t| t.get_mut(channel)) {
+            *tier = mv;
+        }
+    }
+
+    /// `chip`'s supply sense channels read at the end, in mV.
+    pub fn tiers(&self, chip: usize) -> [Option<f32>; TIERS] {
+        self.tiers.get(chip).copied().unwrap_or([None; TIERS])
     }
 
     /// The growth of `chip`'s own counters over the window.
@@ -364,9 +382,9 @@ impl Diagnosis {
         1024 + self.chips * (512 + self.cores * 56)
     }
 
-    /// The diagnosis as it is stored: its settings, each chip's counter growth and each core's
-    /// hits, nonces, invalid nonces and hash clock (`STORED_CORE` bytes a core), without the raw
-    /// counts.
+    /// The diagnosis as it is stored: its settings, each chip's counter growth and supply tiers,
+    /// and each core's hits, nonces, invalid nonces and hash clock (`STORED_CORE` bytes a core),
+    /// without the raw counts.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
             STORED_HEADER + self.chips * (STORED_CHIP + self.cores * STORED_CORE),
@@ -388,6 +406,9 @@ impl Diagnosis {
             let growth = self.counter_growth(chip);
             put32(&mut out, growth.hits.unwrap_or(NONE32));
             put32(&mut out, growth.errors.unwrap_or(NONE32));
+            for tier in self.tiers(chip) {
+                put16(&mut out, tenths(tier));
+            }
         }
         for r in &self.readings[..self.chips * self.cores] {
             put16(
@@ -397,14 +418,7 @@ impl Diagnosis {
             );
             put16(&mut out, r.returned.min(u32::from(u16::MAX)) as u16);
             out.push(r.invalid.min(u32::from(u8::MAX)) as u8);
-            let clock = r.clock_mhz.map(|c| c * 10.0 + 0.5);
-            put16(
-                &mut out,
-                match clock {
-                    Some(c) if c >= 0.0 && c < f32::from(NONE16) => c as u16,
-                    _ => NONE16,
-                },
-            );
+            put16(&mut out, tenths(r.clock_mhz));
         }
         out
     }
@@ -416,9 +430,15 @@ impl Diagnosis {
         readings: impl FnOnce(usize) -> Box<[CoreReading]>,
     ) -> Option<Self> {
         let mut r = Reader(bytes);
-        if r.take(2)? != MAGIC || r.u8()? != VERSION {
+        if r.take(2)? != MAGIC {
             return None;
         }
+        // version 1 kept no supply tiers
+        let stored_chip = match r.u8()? {
+            1 => STORED_CHIP_V1,
+            VERSION => STORED_CHIP,
+            _ => return None,
+        };
         let end = End::from_u8(r.u8()?)?;
         let asked_s = u32::from(r.u16()?);
         let duration_ms = u64::from(r.u32()?);
@@ -433,7 +453,7 @@ impl Diagnosis {
         if chips == 0 || cores == 0 || cores > 1024 || domains == 0 || domains > cores {
             return None;
         }
-        if r.0.len() != chips * (STORED_CHIP + cores * STORED_CORE) {
+        if r.0.len() != chips * (stored_chip + cores * STORED_CORE) {
             return None;
         }
         let buffer = readings(chips * cores);
@@ -454,6 +474,12 @@ impl Diagnosis {
                 },
             );
             d.set_counters(chip, true, ChipCounters { hits, errors });
+            if stored_chip == STORED_CHIP {
+                for channel in 0..TIERS {
+                    let tier = Some(r.u16()?).filter(|&v| v != NONE16);
+                    d.set_tier(chip, channel, tier.map(|v| f32::from(v) / 10.0));
+                }
+            }
         }
         for reading in d.readings[..chips * cores].iter_mut() {
             let hits = Some(r.u16()?).filter(|&h| h != NONE16);
@@ -481,12 +507,21 @@ impl Diagnosis {
 /// The stored form: its first bytes, its version, and the bytes of its header, of a chip and of
 /// a core.
 const MAGIC: [u8; 2] = *b"CD";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const STORED_HEADER: usize = 34;
-const STORED_CHIP: usize = 8;
+const STORED_CHIP: usize = 8 + 2 * TIERS;
+const STORED_CHIP_V1: usize = 8;
 pub const STORED_CORE: usize = 7;
 const NONE16: u16 = u16::MAX;
 const NONE32: u32 = u32::MAX;
+
+/// A value in tenths, as stored, `NONE16` without one or beyond.
+fn tenths(value: Option<f32>) -> u16 {
+    match value.map(|v| v * 10.0 + 0.5) {
+        Some(v) if v >= 0.0 && v < f32::from(NONE16) => v as u16,
+        _ => NONE16,
+    }
+}
 
 fn put16(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_le_bytes());
@@ -680,7 +715,20 @@ fn write_result<W: Write>(j: &mut JsonWriter<W>, d: &Diagnosis) {
         opt_num(j, growth.hits);
         j.key("errors");
         opt_num(j, growth.errors);
-        j.end_object();
+        j.end_object().key("tiers");
+        let tiers = d.tiers(chip);
+        if tiers.iter().all(Option::is_none) {
+            j.null();
+        } else {
+            j.begin_array();
+            for tier in tiers {
+                match tier {
+                    Some(mv) => j.fixed(f64::from(mv), 1),
+                    None => j.null(),
+                };
+            }
+            j.end_array();
+        }
         let mut counts = [0u32; Verdict::ALL.len()];
         let mut verdicts = Vec::with_capacity(d.cores);
         for core in 0..d.cores {
@@ -960,6 +1008,71 @@ mod tests {
             serde_json::Value::Null
         );
         assert_eq!(v["result"]["chips"][0]["core"][46][0], 120);
+    }
+
+    #[test]
+    fn tiers_stored_and_shown() {
+        let mut d = diagnosis();
+        d.set_tier(0, 0, Some(263.6));
+        d.set_tier(0, 1, Some(260.6));
+        d.set_tier(0, 3, Some(268.8));
+        d.set_tier(0, 9, Some(1.0));
+        let back = Diagnosis::decode(&d.encode(), |n| {
+            alloc::vec![CoreReading::default(); n].into_boxed_slice()
+        })
+        .unwrap();
+        assert_eq!(back.tiers(0), [Some(263.6), Some(260.6), None, Some(268.8)]);
+        let mut out = String::new();
+        let mut j = JsonWriter::new(&mut out);
+        write_json(
+            &mut j,
+            &View {
+                supported: true,
+                state: "completed",
+                reason: None,
+                progress: None,
+                result: Some(&back),
+            },
+        );
+        j.finish().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            v["result"]["chips"][0]["tiers"],
+            serde_json::json!([263.6, 260.6, null, 268.8])
+        );
+        // without a tier read, none shown
+        let mut out = String::new();
+        let mut j = JsonWriter::new(&mut out);
+        let plain = diagnosis();
+        write_json(
+            &mut j,
+            &View {
+                supported: true,
+                state: "completed",
+                reason: None,
+                progress: None,
+                result: Some(&plain),
+            },
+        );
+        j.finish().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["result"]["chips"][0]["tiers"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn version_1_still_read() {
+        // version 2 less each chip's tiers is version 1
+        let d = diagnosis();
+        let mut bytes = d.encode();
+        bytes[2] = 1;
+        let chip = STORED_HEADER + STORED_CHIP_V1;
+        bytes.drain(chip..chip + 2 * TIERS);
+        let back = Diagnosis::decode(&bytes, |n| {
+            alloc::vec![CoreReading::default(); n].into_boxed_slice()
+        })
+        .unwrap();
+        assert_eq!(back.tiers(0), [None; TIERS]);
+        assert_eq!(back.core(0, 46).errors(), d.core(0, 46).errors());
     }
 
     #[test]

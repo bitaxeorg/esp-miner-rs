@@ -439,6 +439,7 @@ body.dashboard-editing .dashboard [data-widget] { outline: 1px dashed var(--colo
 .sparkline-svg .nominal-line { stroke: var(--color-text-secondary); stroke-dasharray: 2 2; stroke-width: 1; opacity: .35; vector-effect: non-scaling-stroke; }
 .sparkline-svg .sparkline-path { fill: none; stroke: var(--color-primary); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
 .sparkline-value { position: absolute; bottom: 2px; left: 4px; z-index: 1; font-size: 10px; line-height: 1; color: var(--color-text-secondary); pointer-events: none; }
+.sparkline-tier { position: absolute; bottom: 2px; right: 4px; z-index: 1; font-size: 10px; line-height: 1; color: var(--color-text-secondary); pointer-events: none; }
 
 /* auto-tune */
 .at-status { margin-bottom: 1.25rem; display: flex; flex-direction: column; gap: .4rem; }
@@ -476,6 +477,7 @@ body.dashboard-editing .dashboard [data-widget] { outline: 1px dashed var(--colo
 .at-swatch.failed { border: 1px dashed #ef4444; background: color-mix(in srgb, #ef4444 14%, transparent); }
 .at-swatch.inuse { border: 2px solid var(--color-text-main); background: transparent; }
 .cd-summary { margin-bottom: .75rem; }
+.cd-note { margin-bottom: .75rem; }
 .cd-colour, #cd-form .field { max-width: 14rem; }
 .cd-chip { margin: 1rem 0; display: flex; flex-direction: column; gap: .35rem; }
 .cd-grid .cd-cell text { fill: #fff; font-size: 9px; pointer-events: none; }
