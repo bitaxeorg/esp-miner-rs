@@ -1064,6 +1064,13 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                 diag = start_diagnosis(&mut chain, shared, &model, seconds, frequency).await?;
             }
         }
+        #[cfg(feature = "lab")]
+        if diag.is_none() {
+            if let Some(script) = crate::lab::take() {
+                let output = run_lab(&mut chain, shared, &model, &script).await;
+                crate::lab::answer(output);
+            }
+        }
         // a new frequency waits for the end of a diagnosis, which it ends
         if let Some(target) = diag.is_none().then(|| NEW_FREQUENCY.try_take()).flatten() {
             match ramp.as_mut() {
@@ -1551,6 +1558,250 @@ async fn read_core_values<R: CoreRegister + Copy>(
         }
     }
     Ok(errors)
+}
+
+/// A core register by its number, for the lab commands.
+#[cfg(feature = "lab")]
+#[derive(Clone, Copy)]
+struct RawCoreReg(u8, u8);
+
+#[cfg(feature = "lab")]
+impl CoreRegister for RawCoreReg {
+    fn id(&self) -> u8 {
+        self.0
+    }
+    fn val(&self) -> u8 {
+        self.1
+    }
+}
+
+/// Runs a lab script (`crate::lab`) on the chain, each command echoed before its output.
+#[cfg(feature = "lab")]
+async fn run_lab(
+    chain: &mut AsicChain<'_, '_, '_>,
+    shared: SharedUart<'_, '_>,
+    model: &board::Asic,
+    script: &str,
+) -> alloc::string::String {
+    let mut out = alloc::string::String::new();
+    for line in script.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let _ = writeln!(out, "> {line}");
+        match lab_command(chain, shared, model, line, &mut out).await {
+            Ok(()) => {}
+            Err(LabError::Usage(usage)) => {
+                let _ = writeln!(out, "usage: {usage}");
+            }
+            Err(LabError::Chain(e)) => {
+                let _ = writeln!(out, "chain error: {e:?}");
+            }
+        }
+    }
+    out
+}
+
+#[cfg(feature = "lab")]
+enum LabError {
+    Usage(&'static str),
+    Chain(ChainError),
+}
+
+#[cfg(feature = "lab")]
+impl From<ChainError> for LabError {
+    fn from(e: ChainError) -> Self {
+        LabError::Chain(e)
+    }
+}
+
+/// Writes `values`, by core, as runs of cores with the same value.
+#[cfg(feature = "lab")]
+fn write_runs<T: PartialEq + Copy>(
+    out: &mut alloc::string::String,
+    values: &[Option<T>],
+    show: impl Fn(&mut alloc::string::String, T),
+) {
+    let mut start = 0;
+    while start < values.len() {
+        let mut end = start;
+        while end + 1 < values.len() && values[end + 1] == values[start] {
+            end += 1;
+        }
+        if end == start {
+            let _ = write!(out, "{start}:");
+        } else {
+            let _ = write!(out, "{start}-{end}:");
+        }
+        match values[start] {
+            Some(v) => show(out, v),
+            None => out.push('-'),
+        }
+        out.push(if end + 1 < values.len() { ' ' } else { '\n' });
+        start = end + 1;
+    }
+}
+
+#[cfg(feature = "lab")]
+async fn lab_command(
+    chain: &mut AsicChain<'_, '_, '_>,
+    shared: SharedUart<'_, '_>,
+    model: &board::Asic,
+    line: &str,
+    out: &mut alloc::string::String,
+) -> Result<(), LabError> {
+    use crate::lab::number;
+    let mut words = line.split_whitespace();
+    let command = words.next().unwrap_or("");
+    let args: heapless::Vec<&str, 6> = words.take(6).collect();
+    let arg = |i: usize, usage: &'static str| -> Result<u32, LabError> {
+        args.get(i)
+            .and_then(|a| number(a))
+            .ok_or(LabError::Usage(usage))
+    };
+    let interval = chain.asic_addr_interval;
+    let chips = chain.asic_cnt;
+    // a chip by its index, or every chip
+    let destination = |a: Option<&&str>, usage: &'static str| -> Result<Destination, LabError> {
+        match a {
+            Some(&"*") => Ok(Destination::All),
+            Some(a) => number(a)
+                .filter(|&i| (i as usize) < chips)
+                .map(|i| Destination::Chip((i as usize * interval) as u8))
+                .ok_or(LabError::Usage(usage)),
+            None => Err(LabError::Usage(usage)),
+        }
+    };
+    let chip = |usage: &'static str| -> Result<usize, LabError> {
+        arg(0, usage)
+            .ok()
+            .map(|i| i as usize)
+            .filter(|&i| i < chips)
+            .ok_or(LabError::Usage(usage))
+    };
+    match command {
+        "w" => {
+            const USAGE: &str = "w CHIP|* REG VALUE";
+            let dest = destination(args.first(), USAGE)?;
+            let reg = arg(1, USAGE)? as u8;
+            let value = arg(2, USAGE)?;
+            shared.send(&Command::write_reg(reg, value, dest)).await?;
+            let _ = writeln!(out, "ok");
+        }
+        "r" => {
+            const USAGE: &str = "r CHIP REG";
+            let i = chip(USAGE)?;
+            let reg = arg(1, USAGE)? as u8;
+            match chain.read_register(i, reg).await? {
+                Some(v) => {
+                    let _ = writeln!(out, "{v:#010x}");
+                }
+                None => {
+                    let _ = writeln!(out, "no answer");
+                }
+            }
+        }
+        "cw" => {
+            const USAGE: &str = "cw CHIP|* CORE|* REG VALUE";
+            let dest = destination(args.first(), USAGE)?;
+            let reg = arg(2, USAGE)? & 0x1F;
+            let value = arg(3, USAGE)? & 0xFF;
+            let word = match args.get(1) {
+                Some(&"*") => 0x8000_8000 | reg << 8 | value,
+                Some(core) => {
+                    let core = number(core).ok_or(LabError::Usage(USAGE))? & 0xFF;
+                    core << 16 | 0x8000 | reg << 8 | value
+                }
+                None => return Err(LabError::Usage(USAGE)),
+            };
+            shared
+                .send(&Command::write_reg(CoreRegisterControl::ADDR, word, dest))
+                .await?;
+            let _ = writeln!(out, "ok ({word:#010x})");
+        }
+        "cr" => {
+            const USAGE: &str = "cr CHIP CORE|* REG [DATA]";
+            let i = chip(USAGE)?;
+            let reg = RawCoreReg(
+                (arg(2, USAGE)? & 0x1F) as u8,
+                args.get(3).and_then(|a| number(a)).unwrap_or(0) as u8,
+            );
+            let mut values = alloc::vec![None; model.core_count()];
+            if !chain.enable_core_reads(true).await? {
+                let _ = writeln!(out, "the core read gate did not open");
+                return Ok(());
+            }
+            let read = match args.get(1) {
+                Some(&"*") => read_core_values(chain, i, reg, &mut values)
+                    .await
+                    .map(|_| ()),
+                Some(core) => {
+                    let core = number(core).ok_or(LabError::Usage(USAGE))? as u16;
+                    chain
+                        .read_core_register(i, Some(core), reg, &mut values)
+                        .await
+                        .map(|_| ())
+                }
+                None => Err(LabError::Usage(USAGE))?,
+            };
+            chain.enable_core_reads(false).await?;
+            read?;
+            write_runs(out, &values, |out, v| {
+                let _ = write!(out, "{v:#06x}");
+            });
+        }
+        "clk" => {
+            const USAGE: &str = "clk CHIP";
+            let i = chip(USAGE)?;
+            let address = (i * interval) as u8;
+            let mut counts = alloc::vec![None; model.core_count()];
+            if !chain.enable_core_reads(true).await? {
+                let _ = writeln!(out, "the core read gate did not open");
+                return Ok(());
+            }
+            write_cores(shared, address, RawCoreReg(3, 1)).await?;
+            Timer::after(CORE_MEASURE_DELAY).await;
+            let read = read_core_values(chain, i, RawCoreReg(4, 0), &mut counts).await;
+            write_cores(shared, address, RawCoreReg(3, 0)).await?;
+            chain.enable_core_reads(false).await?;
+            read?;
+            let clocks: alloc::vec::Vec<Option<u32>> = counts
+                .iter()
+                .map(|c| {
+                    c.and_then(|c| model.core_hash_clock_freq(c))
+                        .map(|f| (f.to_kHz() / 100) as u32)
+                })
+                .collect();
+            write_runs(out, &clocks, |out, tenths| {
+                let _ = write!(out, "{}.{}", tenths / 10, tenths % 10);
+            });
+        }
+        "adc" => {
+            const USAGE: &str = "adc CHIP CHANNEL";
+            let i = chip(USAGE)?;
+            let channel = arg(1, USAGE)? as u8;
+            match chain.read_chip_supply_voltage(i, channel).await? {
+                Some(mv) => {
+                    let _ = writeln!(out, "{mv:.1} mV");
+                }
+                None => {
+                    let _ = writeln!(out, "no reading");
+                }
+            }
+        }
+        "sleep" => {
+            const USAGE: &str = "sleep MS";
+            let ms = arg(0, USAGE)?.min(10_000);
+            Timer::after_millis(u64::from(ms)).await;
+            let _ = writeln!(out, "ok");
+        }
+        _ => {
+            return Err(LabError::Usage(
+                "w, r, cw, cr, clk, adc or sleep (see lab.rs)",
+            ))
+        }
+    }
+    Ok(())
 }
 
 /// Writes `reg` to every core of the chip at address `chip`.

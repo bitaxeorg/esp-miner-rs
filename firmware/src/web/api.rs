@@ -874,6 +874,31 @@ impl RequestHandlerService for CoresStart {
     }
 }
 
+/// `POST /api/lab/chain`: a lab script for the ASIC chain (`crate::lab`), its output as text.
+#[cfg(feature = "lab")]
+pub struct LabChain;
+
+#[cfg(feature = "lab")]
+impl RequestHandlerService for LabChain {
+    async fn call_request_handler_service<R: Read, W: ResponseWriter<Error = R::Error>>(
+        &self,
+        _state: &(),
+        _path_parameters: (),
+        mut request: Request<'_, R>,
+        response_writer: W,
+    ) -> Result<ResponseSent, W::Error> {
+        let reply = match read_body(&mut request).await {
+            Err(()) => Reply::text(StatusCode::BAD_REQUEST, "script too large\n"),
+            Ok(body) => match crate::lab::run(body).await {
+                Ok(output) => Reply::text(StatusCode::OK, &output),
+                Err(e) => Reply::text(StatusCode::SERVICE_UNAVAILABLE, e),
+            },
+        };
+        let connection = request.body_connection.finalize().await?;
+        reply.write_to(connection, response_writer).await
+    }
+}
+
 /// `POST /api/system/cores/stop`: ends the window now, the readings so far kept.
 pub async fn cores_stop() -> Reply {
     if crate::cores::stop().await {

@@ -264,6 +264,9 @@ tls = ["dep:embedded-tls", "dep:p256", "dep:p384", "dep:rsa", "dep:sha2"]
 datum = []
 # The setup service over Bluetooth LE while the setup access point is on.
 ble = ["dep:trouble-host", "dep:bt-hci", "esp-radio/ble", "esp-radio/coex"]
+# Lab commands for the ASIC chain over `POST /api/lab/chain` (src/lab.rs), for reverse
+# engineering on a bench: no board feature enables it, and neither CI nor the releases build it.
+lab = []
 
 [profile.dev]
 # Rust debug is too slow.

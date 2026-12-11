@@ -23,6 +23,8 @@ mod debug;
 #[cfg(any(feature = "display-oled", feature = "display-st7789"))]
 mod display;
 mod flash;
+#[cfg(feature = "lab")]
+mod lab;
 mod net;
 mod ota;
 mod pool;
@@ -152,6 +154,12 @@ async fn main(spawner: Spawner) -> ! {
     }
     ota::confirm().await;
     ota::check_firmware_change().await;
+    #[cfg(feature = "lab")]
+    crate::wlog!(
+        Warn,
+        "lab",
+        "lab build: POST /api/lab/chain writes the chips' registers, not for production"
+    );
 
     // The BOOT button (GPIO0, active low): held at boot, it starts the self-test; then it moves
     // the status screens on.
