@@ -96,10 +96,16 @@ pub const DOMAIN_LOW_FRACTION: f32 = 0.25;
 pub const DOMAIN_STOPPED_READINGS: u8 = 12;
 /// The best domain of a chip must reach this many GH/s for the others to be judged.
 pub const DOMAIN_MIN_BEST_GHS: f32 = 1.0;
+/// Where a chip reads one supply tier per hash domain (its core supply split into tiers in
+/// series), a low domain whose tier is this far below the median of the chip's other tiers has
+/// collapsed: it is stopped after [`DOMAIN_COLLAPSED_READINGS`] readings in a row.
+pub const DOMAIN_COLLAPSE_MV: f32 = 20.0;
+pub const DOMAIN_COLLAPSED_READINGS: u8 = 2;
 
 /// Watches the hash domains of each chip for one that stops hashing while the others go on: its
 /// rate below [`DOMAIN_LOW_FRACTION`] of the best domain of its chip for
-/// [`DOMAIN_STOPPED_READINGS`] readings in a row. `N` is the number of domains of all chips.
+/// [`DOMAIN_STOPPED_READINGS`] readings in a row, or for [`DOMAIN_COLLAPSED_READINGS`] when its
+/// supply tier has collapsed. `N` is the number of domains of all chips.
 pub struct DomainWatch<const N: usize> {
     /// Low readings in a row, per domain: chip × domains per chip + domain.
     low: [u8; N],
@@ -117,10 +123,24 @@ impl<const N: usize> DomainWatch<N> {
     /// row; its count starts again, so a domain that stays stopped is reported again that many
     /// readings later.
     pub fn reading(&mut self, chip: usize, per_chip: usize, domains: &[f32]) -> Option<usize> {
+        self.reading_with_tiers(chip, per_chip, domains, &[])
+    }
+
+    /// As [`DomainWatch::reading`], with the chip's supply tiers in mV, one per domain (NaN for a
+    /// tier not read; ignored unless there is one per domain): a low domain whose tier has
+    /// collapsed is reported after [`DOMAIN_COLLAPSED_READINGS`] readings.
+    pub fn reading_with_tiers(
+        &mut self,
+        chip: usize,
+        per_chip: usize,
+        domains: &[f32],
+        tiers: &[f32],
+    ) -> Option<usize> {
         if domains.len() < 2 {
             return None;
         }
         let best = domains.iter().copied().fold(0.0f32, f32::max);
+        let tiers = (tiers.len() == domains.len()).then_some(tiers);
         let mut stopped = None;
         for (d, &rate) in domains.iter().enumerate().take(per_chip) {
             let Some(low) = self.low.get_mut(chip * per_chip + d) else {
@@ -131,7 +151,12 @@ impl<const N: usize> DomainWatch<N> {
             } else {
                 *low = 0;
             }
-            if *low >= DOMAIN_STOPPED_READINGS {
+            let needed = if tiers.is_some_and(|t| collapsed(t, d)) {
+                DOMAIN_COLLAPSED_READINGS
+            } else {
+                DOMAIN_STOPPED_READINGS
+            };
+            if *low >= needed {
                 *low = 0;
                 stopped.get_or_insert(d);
             }
@@ -145,9 +170,64 @@ impl<const N: usize> DomainWatch<N> {
     }
 }
 
+/// Whether tier `d` is [`DOMAIN_COLLAPSE_MV`] below the median of the others read.
+fn collapsed(tiers: &[f32], d: usize) -> bool {
+    let Some(&own) = tiers.get(d).filter(|t| t.is_finite()) else {
+        return false;
+    };
+    let mut others: heapless::Vec<f32, 16> = tiers
+        .iter()
+        .enumerate()
+        .filter(|&(i, t)| i != d && t.is_finite())
+        .map(|(_, &t)| t)
+        .collect();
+    if others.is_empty() {
+        return false;
+    }
+    others.sort_unstable_by(f32::total_cmp);
+    let n = others.len();
+    let median = if n % 2 == 1 {
+        others[n / 2]
+    } else {
+        (others[n / 2 - 1] + others[n / 2]) / 2.0
+    };
+    own + DOMAIN_COLLAPSE_MV < median
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_collapsed_tier_is_reported_at_once() {
+        // the Gamma 600 of 2026-12-11: domain 0 stopped, its tier 228 mV, the others about 275
+        let mut watch = DomainWatch::<4>::default();
+        let rates = [0.0, 275.8, 292.0, 238.9];
+        let tiers = [228.0, 272.6, 278.0, 279.8];
+        for _ in 1..DOMAIN_COLLAPSED_READINGS {
+            assert_eq!(watch.reading_with_tiers(0, 4, &rates, &tiers), None);
+        }
+        assert_eq!(watch.reading_with_tiers(0, 4, &rates, &tiers), Some(0));
+        // a tier not read, or tiers that are not one per domain, leave the minute
+        let mut watch = DomainWatch::<4>::default();
+        let unread = [f32::NAN, 272.6, 278.0, 279.8];
+        let short = [228.0, 272.6];
+        for _ in 1..DOMAIN_STOPPED_READINGS {
+            assert_eq!(watch.reading_with_tiers(0, 4, &rates, &unread), None);
+        }
+        let mut watch = DomainWatch::<4>::default();
+        for _ in 1..DOMAIN_STOPPED_READINGS {
+            assert_eq!(watch.reading_with_tiers(0, 4, &rates, &short), None);
+        }
+        // a domain whose tier fell while it hashes is not stopped
+        let mut watch = DomainWatch::<4>::default();
+        for _ in 0..DOMAIN_STOPPED_READINGS {
+            assert_eq!(
+                watch.reading_with_tiers(0, 4, &[270.0, 275.8, 292.0, 238.9], &tiers),
+                None
+            );
+        }
+    }
 
     #[test]
     fn a_stopped_domain_is_reported_after_a_minute() {
@@ -163,6 +243,13 @@ mod tests {
             assert_eq!(watch.reading(0, 4, &rates), None);
         }
         assert_eq!(watch.reading(0, 4, &rates), Some(1));
+        // with the tiers of a chip hashing normally: still a minute
+        let mut watch = DomainWatch::<4>::default();
+        let tiers = [263.7, 260.6, 266.9, 268.9];
+        for _ in 1..DOMAIN_STOPPED_READINGS {
+            assert_eq!(watch.reading_with_tiers(0, 4, &rates, &tiers), None);
+        }
+        assert_eq!(watch.reading_with_tiers(0, 4, &rates, &tiers), Some(1));
     }
 
     #[test]

@@ -1277,7 +1277,12 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                 domain_watch.clear();
             } else {
                 for (i, chip) in chips.iter().enumerate() {
-                    if let Some(d) = domain_watch.reading(i, MAX_HASH_DOMAINS, &chip.domains) {
+                    if let Some(d) = domain_watch.reading_with_tiers(
+                        i,
+                        MAX_HASH_DOMAINS,
+                        &chip.domains,
+                        &chip.tiers,
+                    ) {
                         stopped.get_or_insert((i, d, chip.domains.clone(), chip.tiers.clone()));
                     }
                 }

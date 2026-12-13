@@ -20,6 +20,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - BM1370 boards: the supply voltage of each hash domain (the chip's core supply is four tiers in
   series, one per domain) on the dashboard's Hashrate Registers, in the Core Diagnosis beside each
   domain's errors, and in the log line of a hash domain that stopped.
+- BM1370 boards: a hash domain that stops is brought back up in about 10 s instead of a minute when
+  its supply voltage has collapsed, which also ends an auto-tune point sooner.
 
 ## 0.8.0 - 2026-12-10
 
