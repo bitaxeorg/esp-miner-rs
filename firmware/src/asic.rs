@@ -1305,20 +1305,20 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                         wlog!(
                             Warn,
                             "asic",
-                            "chip {} hash domain {} stopped (domains at {:?} GH/s): restarting the chain",
+                            "chip {} hash domain {} stopped (domains {} GH/s): restarting the chain",
                             chip,
                             domain,
-                            rates.as_slice()
+                            Whole(&rates)
                         );
                     } else {
                         wlog!(
                             Warn,
                             "asic",
-                            "chip {} hash domain {} stopped (domains at {:?} GH/s, supply tiers at {:?} mV): restarting the chain",
+                            "chip {} hash domain {} stopped (domains {} GH/s, tiers {} mV): restarting the chain",
                             chip,
                             domain,
-                            rates.as_slice(),
-                            chip_tiers.as_slice()
+                            Whole(&rates),
+                            Whole(&chip_tiers)
                         );
                     }
                     return Ok(());
@@ -1626,6 +1626,22 @@ async fn read_core_values<R: CoreRegister + Copy>(
         }
     }
     Ok(errors)
+}
+
+/// Values rounded to whole numbers, separated by spaces, so that a log line keeps to the web
+/// log's line length.
+struct Whole<'a>(&'a [f32]);
+
+impl core::fmt::Display for Whole<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for (i, v) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(" ")?;
+            }
+            write!(f, "{v:.0}")?;
+        }
+        Ok(())
+    }
 }
 
 /// A core register by its number, for the lab commands.
