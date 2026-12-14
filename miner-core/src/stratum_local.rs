@@ -16,11 +16,11 @@ use core::fmt::Write as _;
 use digest::{consts::U32, Digest};
 use heapless::{String, Vec};
 use stratum_local::{
-    build_miner_extranonce, build_txout, coinbase_weight_need, encode_frame, prepare_job_with,
-    stream_legacy_coinbase, validate_template_vouts, vout_compact_size_delta, CoinbaseParts,
-    JobPrepError, MiningJob as WireJob, StratumMessage, SubmitShare, MAINNET_MAGIC,
-    MAX_MINER_EXTRANONCE_LEN, MAX_SCRIPTSIG_LEN, MAX_TXOUT_LEN, REGTEST_MAGIC, SIGNET_MAGIC,
-    TESTNET4_MAGIC, TESTNET5_MAGIC, WITNESS_SCALE_FACTOR,
+    build_miner_extranonce, build_txout, encode_frame, prepare_job_with, stream_legacy_coinbase,
+    validate_job_additions, vout_compact_size_delta, CoinbaseParts, JobPrepError,
+    MiningJob as WireJob, StratumMessage, SubmitShare, MAINNET_MAGIC, MAX_MINER_EXTRANONCE_LEN,
+    MAX_SCRIPTSIG_LEN, MAX_TXOUT_LEN, REGTEST_MAGIC, SIGNET_MAGIC, TESTNET4_MAGIC, TESTNET5_MAGIC,
+    WITNESS_SCALE_FACTOR,
 };
 
 use crate::address::{Network, SCRIPT_LEN};
@@ -186,48 +186,17 @@ impl Job {
         payout_script: Option<&[u8]>,
         graffiti: &[u8],
     ) -> Result<(), JobPrepError> {
-        if self.nbits == 0 {
-            return Err(JobPrepError::ZeroNbits);
-        }
-        let template_sats = validate_template_vouts(&self.template_vouts, self.template_vout_count)
-            .ok_or(JobPrepError::MalformedTemplateVouts)?;
-        if self.unallocated_sats > 0 {
-            let sum_ok = self.unallocated_sats <= self.total_sats
-                && self
-                    .unallocated_sats
-                    .checked_add(template_sats)
-                    .is_some_and(|sum| sum == self.total_sats);
-            if !sum_ok {
-                return Err(JobPrepError::RewardBalanceMismatch);
-            }
-        }
         let graffiti = self.graffiti(graffiti);
         let mut vout_buf = [0u8; MAX_TXOUT_LEN];
-        let vouts = self.payout(payout_script, &mut vout_buf);
-        let rolled = self.rolled_len(
-            session_extranonce.len(),
-            graffiti.len(),
-            vouts.1.len(),
-            vouts.0,
-        );
-        let mut prefix = Vec::<u8, MAX_MINER_EXTRANONCE_LEN>::new();
-        let _ = prefix.extend_from_slice(session_extranonce);
-        let _ = prefix.extend_from_slice(&[0u8; ROLLED_LEN][..rolled]);
-        let mut en_buf = [0u8; MAX_MINER_EXTRANONCE_LEN];
-        let en_len = build_miner_extranonce(&prefix, &self.wire(), graffiti.len(), &mut en_buf)
-            .ok_or(JobPrepError::ScriptSigBounds)?;
-        let delta_cs = vout_compact_size_delta(self.template_vout_count, vouts.0);
-        let added_wu = (en_len + graffiti.len() + vouts.1.len() + delta_cs)
-            .saturating_mul(WITNESS_SCALE_FACTOR);
-        if added_wu > self.coinbase_weight_budget as usize {
-            return Err(JobPrepError::WeightBudgetExceeded);
-        }
-        self.template_vout_count
-            .checked_add(vouts.0)
-            .ok_or(JobPrepError::MalformedTemplateVouts)?;
-        let legacy_len =
-            stream_legacy_coinbase(&self.parts(&en_buf[..en_len], graffiti, vouts), |_| {});
-        coinbase_weight_need(legacy_len).ok_or(JobPrepError::InvalidCoinbaseWeight)?;
+        let (vout_count, vout_bytes) = self.payout(payout_script, &mut vout_buf);
+        validate_job_additions(
+            &self.wire(),
+            session_extranonce,
+            ROLLED_LEN,
+            vout_bytes,
+            vout_count,
+            graffiti,
+        )?;
         Ok(())
     }
 
@@ -398,7 +367,9 @@ impl Work {
         let graffiti = job.graffiti(&self.graffiti);
         let mut vout_buf = [0u8; MAX_TXOUT_LEN];
         let vouts = job.payout(self.payout_script.as_deref(), &mut vout_buf);
-        let len = stream_legacy_coinbase(&job.parts(&share.extranonce2, graffiti, vouts), |_| {});
+        let weight_need = job
+            .parts(&share.extranonce2, graffiti, vouts)
+            .weight_need()?;
         let submit = SubmitShare {
             share_id,
             target_id,
@@ -410,7 +381,7 @@ impl Work {
             miner_graffiti: graffiti,
             miner_vout_count: vouts.0,
             miner_vouts: vouts.1,
-            coinbase_weight_need: coinbase_weight_need(len)?,
+            coinbase_weight_need: weight_need,
         };
         encode_frame(&StratumMessage::SubmitShare(submit), buf).ok()
     }
