@@ -1,5 +1,7 @@
 //! Hashrate measured from the nonces the chips return, or from their hash counters.
 
+use core::num::NonZeroU32;
+
 /// Hashes behind one nonce at difficulty 1, on average.
 const HASHES_PER_DIFFICULTY: f64 = 4_294_967_296.0;
 
@@ -7,7 +9,8 @@ const HASHES_PER_DIFFICULTY: f64 = 4_294_967_296.0;
 ///
 /// The chips only return nonces at least as difficult as their ticket mask, so each nonce stands
 /// for `difficulty × 2^32` hashes on average. The hashrate is the hashes of the nonces in the
-/// window divided by the window, or by the time since the start while the window isn't full yet.
+/// window divided by the time its buckets cover: the full ones and the elapsed part of the
+/// current one, or the time since the start while the window isn't full yet.
 pub struct HashrateMeter<const N: usize> {
     counts: [u32; N],
     /// Bucket of `counts` the current time falls in.
@@ -44,7 +47,8 @@ impl<const N: usize> HashrateMeter<N> {
     /// Hashrate (GH/s) at `now_ms` of chips returning nonces at `difficulty`.
     pub fn ghs(&mut self, now_ms: u64, difficulty: u32) -> f64 {
         self.advance(now_ms);
-        let window_ms = (now_ms - self.start_ms).min(N as u64 * self.bucket_ms);
+        let covered_ms = (N as u64 - 1) * self.bucket_ms + (now_ms - self.bucket_start_ms);
+        let window_ms = (now_ms - self.start_ms).min(covered_ms);
         if window_ms == 0 {
             return 0.0;
         }
@@ -60,6 +64,87 @@ impl<const N: usize> HashrateMeter<N> {
         for _ in 0..elapsed.min(N as u64) {
             self.current = (self.current + 1) % N;
             self.counts[self.current] = 0;
+        }
+        self.bucket_start_ms += elapsed * self.bucket_ms;
+    }
+}
+
+/// Hash counter readings over a sliding window of `N` buckets of `bucket_ms` each.
+///
+/// Each reading brings the counts made since the reading before it (one per 2^32 hashes), so the
+/// hashrate is the counts in the window divided by the time they were made in: from the reading
+/// before the oldest bucket's first one to the last reading. It does not depend on the period of
+/// the readings nor on where they fall in the buckets, and holds its value between two readings.
+pub struct CounterMeter<const N: usize> {
+    counts: [u32; N],
+    /// Per bucket, the reading before its first one: the start of the time its counts cover.
+    since: [Option<NonZeroU32>; N],
+    /// The last reading.
+    last: Option<NonZeroU32>,
+    /// Bucket of `counts` the current time falls in.
+    current: usize,
+    /// Start of the current bucket (ms).
+    bucket_start_ms: u64,
+    bucket_ms: u64,
+    start_ms: u64,
+}
+
+impl<const N: usize> CounterMeter<N> {
+    /// A meter starting at `now_ms`, its window about `N × bucket_ms` long.
+    pub fn new(now_ms: u64, bucket_ms: u64) -> Self {
+        Self {
+            counts: [0; N],
+            since: [None; N],
+            last: None,
+            current: 0,
+            bucket_start_ms: now_ms,
+            bucket_ms: bucket_ms.max(1),
+            start_ms: now_ms,
+        }
+    }
+
+    /// Takes a reading at `now_ms` that counted `n` since the one before (0 for the first).
+    pub fn record(&mut self, now_ms: u64, n: u32) {
+        self.advance(now_ms);
+        let at = self.stamp(now_ms);
+        let since = &mut self.since[self.current];
+        if since.is_none() {
+            *since = Some(self.last.unwrap_or(at));
+        }
+        self.counts[self.current] = self.counts[self.current].saturating_add(n);
+        self.last = Some(at);
+    }
+
+    /// Hashrate (GH/s) of the counts in the window at `now_ms`, 0 before two readings.
+    pub fn ghs(&mut self, now_ms: u64) -> f64 {
+        self.advance(now_ms);
+        let (Some(last), Some(since)) = (
+            self.last,
+            (1..=N).find_map(|k| self.since[(self.current + k) % N]),
+        ) else {
+            return 0.0;
+        };
+        let span_ms = last.get().wrapping_sub(since.get());
+        if span_ms == 0 {
+            return 0.0;
+        }
+        let counts: u64 = self.counts.iter().map(|&c| u64::from(c)).sum();
+        counts as f64 * HASHES_PER_DIFFICULTY / (f64::from(span_ms) / 1000.0) / 1e9
+    }
+
+    /// `now_ms` since the start, wrapping after 49 days (spans are taken with `wrapping_sub`),
+    /// made odd so that it is never 0: 1 ms at most.
+    fn stamp(&self, now_ms: u64) -> NonZeroU32 {
+        NonZeroU32::MIN | (now_ms.wrapping_sub(self.start_ms) as u32)
+    }
+
+    /// Moves the current bucket to `now_ms`, emptying the buckets left behind.
+    fn advance(&mut self, now_ms: u64) {
+        let elapsed = now_ms.saturating_sub(self.bucket_start_ms) / self.bucket_ms;
+        for _ in 0..elapsed.min(N as u64) {
+            self.current = (self.current + 1) % N;
+            self.counts[self.current] = 0;
+            self.since[self.current] = None;
         }
         self.bucket_start_ms += elapsed * self.bucket_ms;
     }
@@ -310,12 +395,84 @@ mod tests {
     #[test]
     fn counted_hashes_give_the_hashrate() {
         // 525 MHz × 2040 small cores = 1071 GH/s: 249.4 counts per second, 1247 every 5 s
-        let mut meter = HashrateMeter::<6>::new(0, 10_000);
-        for t in 0..12 {
-            meter.record_n(t * 5_000, 1_247);
+        let mut meter = CounterMeter::<6>::new(0, 10_000);
+        meter.record(5_000, 0);
+        for t in 2..13 {
+            meter.record(t * 5_000, 1_247);
         }
-        // 12 × 1247 counts × 2^32 hashes in the 59.999 s since the start
-        assert_close(meter.ghs(60_000 - 1, 1), 1_071.18);
+        // 11 × 1247 counts × 2^32 hashes from the first reading to the last, 55 s
+        assert_close(meter.ghs(60_000 + 1), 1_071.16);
+    }
+
+    #[test]
+    fn counted_hashes_do_not_depend_on_where_the_readings_fall() {
+        // a reading every 5.08 s of 1267 counts: 249.41 counts per second, 1071.2 GH/s, read
+        // every second for 10 minutes, the readings drifting through the 10 s buckets
+        let rate = 1_267.0 * HASHES_PER_DIFFICULTY / 5.08 / 1e9;
+        let mut meter = CounterMeter::<6>::new(0, 10_000);
+        let mut next = 0;
+        let mut first = true;
+        for now in (0..600_000).step_by(20) {
+            if now == next {
+                meter.record(now, if first { 0 } else { 1_267 });
+                first = false;
+                next += 5_080;
+            }
+            if now >= 5_080 && now % 1_000 == 0 {
+                assert_close(meter.ghs(now), rate);
+            }
+        }
+    }
+
+    #[test]
+    fn one_reading_no_hashrate() {
+        let mut meter = CounterMeter::<60>::new(1_000, 60_000);
+        assert_eq!(meter.ghs(1_000), 0.0);
+        meter.record(6_000, 0);
+        assert_eq!(meter.ghs(9_000), 0.0);
+        // a second reading in the same bucket gives the rate between them
+        meter.record(11_000, 1_164);
+        assert_close(meter.ghs(12_000), 999.87);
+    }
+
+    #[test]
+    fn a_gap_in_the_readings_is_counted_by_the_reading_after_it() {
+        let mut meter = CounterMeter::<6>::new(0, 10_000);
+        meter.record(0, 0);
+        for t in 1..13 {
+            meter.record(t * 5_000, 1_000);
+        }
+        // no reading for 2 minutes: the value holds, the buckets empty
+        assert_close(meter.ghs(100_000), 858.99);
+        assert_close(meter.ghs(180_000), 0.0);
+        // the next reading counted the whole gap: the same rate over it
+        meter.record(185_000, 25_000);
+        assert_close(meter.ghs(186_000), 858.99);
+    }
+
+    #[test]
+    fn stopped_chips_read_zero_once_the_window_has_passed() {
+        let mut meter = CounterMeter::<6>::new(0, 10_000);
+        meter.record(0, 0);
+        for t in 1..13 {
+            meter.record(t * 5_000, 1_000);
+        }
+        for t in 13..30 {
+            meter.record(t * 5_000, 0);
+        }
+        assert_eq!(meter.ghs(150_000), 0.0);
+    }
+
+    #[test]
+    fn the_current_bucket_counts_for_its_elapsed_time() {
+        let mut meter = HashrateMeter::<6>::new(0, 10_000);
+        for t in 0..60 {
+            meter.record(t * 1_000);
+        }
+        // just after a bucket change: 50 nonces in the 50 s of the full buckets, one a second
+        assert_close(meter.ghs(60_000, 256), 1_099.51);
+        // 5 s later without a nonce: the same 50 in 55 s
+        assert_close(meter.ghs(65_000, 256), 999.56);
     }
 
     fn assert_close(actual: f64, expected: f64) {

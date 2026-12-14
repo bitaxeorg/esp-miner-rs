@@ -17,6 +17,10 @@ and the clients of the API (AxeOS, the swarm, apps) work with both.
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
 
+- The 1-minute hashrate no longer reads up to 17 % low, switching between two levels: each
+  hashrate is the hashes counted divided by the time they were counted in (the 10-minute and
+  1-hour ones read up to 0.8 % and 1.7 % low).
+
 ## 0.9.0 - 2026-12-14
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).

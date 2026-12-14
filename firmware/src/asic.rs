@@ -36,7 +36,7 @@ use miner_core::{
     },
     coredump::{self, CoreScan},
     debug::Report,
-    hashrate::{DomainWatch, HashCounters, HashrateMeter},
+    hashrate::{CounterMeter, DomainWatch, HashCounters, HashrateMeter},
     job::{JobBook, MiningJob},
     midstate::{self, MAX_MIDSTATES},
     regdump::{Dump, TxLog, PASSES, RX_MAX},
@@ -1021,9 +1021,9 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
     let mut domain_counters =
         HashCounters::<{ board::ASIC_COUNT as usize * MAX_HASH_DOMAINS }>::default();
     let mut counters_read = Instant::now();
-    let mut counted_1m = HashrateMeter::<6>::new(now, BUCKET_10S_MS);
-    let mut counted_10m = HashrateMeter::<60>::new(now, BUCKET_10S_MS);
-    let mut counted_1h = HashrateMeter::<60>::new(now, BUCKET_1MIN_MS);
+    let mut counted_1m = CounterMeter::<6>::new(now, BUCKET_10S_MS);
+    let mut counted_10m = CounterMeter::<60>::new(now, BUCKET_10S_MS);
+    let mut counted_1h = CounterMeter::<60>::new(now, BUCKET_1MIN_MS);
     // a hash domain that stops while the others of its chip go on
     let mut domain_watch =
         DomainWatch::<{ board::ASIC_COUNT as usize * MAX_HASH_DOMAINS }>::default();
@@ -1297,9 +1297,9 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                 }
             });
             let now = Instant::now().as_millis();
-            counted_1m.record_n(now, counts);
-            counted_10m.record_n(now, counts);
-            counted_1h.record_n(now, counts);
+            counted_1m.record(now, counts);
+            counted_10m.record(now, counts);
+            counted_1h.record(now, counts);
             next_counters = Instant::now() + COUNTER_PERIOD;
             if let Some((chip, domain, rates, chip_tiers)) = stopped {
                 let now_s = (Instant::now().as_secs() as u32).max(1);
@@ -1341,9 +1341,9 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
             let nonce_10m = meter_10m.ghs(now, 1);
             let (h1, h10, h60) = if board::HASH_COUNTERS {
                 (
-                    counted_1m.ghs(now, 1),
-                    counted_10m.ghs(now, 1),
-                    counted_1h.ghs(now, 1),
+                    counted_1m.ghs(now),
+                    counted_10m.ghs(now),
+                    counted_1h.ghs(now),
                 )
             } else {
                 (meter_1m.ghs(now, 1), nonce_10m, meter_1h.ghs(now, 1))
