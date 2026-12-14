@@ -38,6 +38,7 @@ pub struct Partition {
     pub usage_percent: Option<u8>,
 }
 
+#[derive(Clone)]
 pub struct Checksum {
     pub partition: String<16>,
     pub version: String<32>,
@@ -141,8 +142,58 @@ pub async fn partitions() -> Vec<Partition, 4> {
     list
 }
 
-/// The SHA-256 of the running image.
+/// The running image's checksum, once computed: the image does not change while it runs.
+static CHECKSUM: embassy_sync::blocking_mutex::Mutex<
+    embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex,
+    core::cell::RefCell<Option<Checksum>>,
+> = embassy_sync::blocking_mutex::Mutex::new(core::cell::RefCell::new(None));
+
+/// The SHA-256 of the running image (computed once: about 2 s for 4 MB).
 pub async fn checksum() -> Option<Checksum> {
+    if let Some(known) = CHECKSUM.lock(|c| c.borrow().clone()) {
+        return Some(known);
+    }
+    let computed = compute_checksum().await?;
+    CHECKSUM.lock(|c| *c.borrow_mut() = Some(computed.clone()));
+    Some(computed)
+}
+
+/// The running image's fingerprint, lowercase hex: the SHA-256 appended to it, which its builder
+/// computed and the bootloader checks; the hash of the whole image when none is appended.
+async fn fingerprint() -> Option<String<64>> {
+    let appended = {
+        let mut guard = flash::lock().await;
+        let storage = guard.as_mut()?;
+        let mut buffer = [0; PARTITION_TABLE_MAX_LEN];
+        let entry = read_partition_table(storage, &mut buffer)
+            .ok()?
+            .booted_partition()
+            .ok()
+            .flatten()?;
+        let size = image_size(storage, entry.offset(), entry.len())?;
+        let mut header = [0u8; 24];
+        storage.read(entry.offset(), &mut header).ok()?;
+        let mut hash = [0u8; 32];
+        if header[23] == 1 {
+            storage.read(entry.offset() + size - 32, &mut hash).ok()?;
+            Some(hash)
+        } else {
+            None
+        }
+    };
+    match appended {
+        Some(hash) => {
+            let mut hex = String::new();
+            for b in hash {
+                let _ = core::fmt::write(&mut hex, format_args!("{b:02x}"));
+            }
+            Some(hex)
+        }
+        None => checksum().await.map(|c| c.sha256),
+    }
+}
+
+async fn compute_checksum() -> Option<Checksum> {
     let mut guard = flash::lock().await;
     let storage = guard.as_mut()?;
     let mut buffer = [0; PARTITION_TABLE_MAX_LEN];
@@ -183,7 +234,7 @@ pub async fn checksum() -> Option<Checksum> {
 /// After the firmware changed (another image than at the last start, also one flashed over USB),
 /// the custom web interface is turned off: its pages may not match this firmware's API.
 pub async fn check_firmware_change() {
-    let Some(current) = checksum().await.map(|c| c.sha256) else {
+    let Some(current) = fingerprint().await else {
         return;
     };
     let (last, custom) = crate::settings::with(|s| (s.last_firmware.clone(), s.use_custom_www));

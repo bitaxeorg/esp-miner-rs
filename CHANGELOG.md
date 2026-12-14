@@ -40,6 +40,9 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - The first pool session after a start no longer fails with `ConnectionReset`, 2 s lost: the pool
   connects once the setup access point is off and the station has connected again (turning the
   access point off restarts the radio).
+- A start no longer hashes the whole firmware image (about 2 s with the flash held) to tell
+  whether the firmware changed: it reads the SHA-256 appended to the image; the Update page's
+  Verify computes the image's hash once and keeps it.
 
 ## 0.9.0 - 2026-12-14
 
