@@ -1506,6 +1506,7 @@ async fn start_diagnosis(
     let mut d = system::boxed_external(|| {
         Diagnosis::new(readings, chips, core_count, domains, seconds, frequency)
     });
+    d.set_small_cores(cores::small_cores());
     if !chain.enable_core_reads(true).await? {
         cores::interrupt("A chip did not answer").await;
         return Ok(None);

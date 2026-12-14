@@ -43,6 +43,15 @@ pub fn supported() -> bool {
     chip.core_read_gate().is_some() && chip.nonce_core(0).is_some()
 }
 
+/// The small cores of the board's chips' cores.
+pub fn small_cores() -> cd::SmallCores {
+    let chip = board::Asic::default();
+    cd::SmallCores {
+        per_core: chip.core_small_core_count(),
+        short: chip.short_cores(),
+    }
+}
+
 /// Why a diagnosis cannot start now, if it cannot.
 pub fn refusal() -> Option<&'static str> {
     let (fault, paused, chips) =
@@ -177,12 +186,13 @@ pub async fn load() {
     let Ok(bytes) = bytes else {
         return;
     };
-    let Some(diagnosis) = Diagnosis::decode(&bytes, |n| {
+    let Some(mut diagnosis) = Diagnosis::decode(&bytes, |n| {
         system::boxed_slice_external(n, CoreReading::default())
     }) else {
         error!("core diagnosis: the stored one is unreadable");
         return;
     };
+    diagnosis.set_small_cores(small_cores());
     info!(
         "core diagnosis: the last one ({} chip(s)) read back",
         diagnosis.chips()

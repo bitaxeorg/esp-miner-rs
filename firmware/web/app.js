@@ -1737,7 +1737,7 @@ function coresChip(r, chip, i, at) {
   const per = Math.ceil(chip.cores / chip.domains);
   const L = chip.tiers ? 200 : 150, cw = 22, ch = 26, gap = 2;
   const W = L + per * cw, H = chip.domains * (ch + gap);
-  const colour = coresColourOf(chip, at);
+  const colour = coresColourOf(chip, at, coresShare(r));
   let svg = "<div class='at-map-wrap'><svg class='cd-grid' viewBox='0 0 " + W + " " + H + "' width='" + W + "' height='" + H + "'>";
   for (let d = 0; d < chip.domains; d++) {
     const y = d * (ch + gap);
@@ -1757,19 +1757,30 @@ function coresChip(r, chip, i, at) {
         "Hits: " + (hits ?? "no answer"), "Nonces: " + at(core, "nonces") + (at(core, "invalid") ? ", " + at(core, "invalid") + " invalid" : ""),
         "Errors: " + (errors ?? "–") + (hits ? " (" + ((100 * errors) / hits).toFixed(1) + " %)" : ""),
         "Hash clock: " + (clock !== null ? clock.toFixed(1) + " MHz" : "–"),
+        ...(coresSmall(r, c) !== null ? ["Small cores: " + coresSmall(r, c) + " of " + r.smallCores + " (its hits judged by that share)"] : []),
         ...(r.restored ? [] : ["Count: " + (at(core, "start") ?? "–") + " → " + (at(core, "end") ?? "–")])];
       svg += "<g class='cd-cell cd-" + verdict + "'><title>" + escapeHtml(title.join("\n")) + "</title><rect x='" + (x + 1) +
-        "' y='" + (y + 1) + "' width='" + (cw - 2) + "' height='" + (ch - 2) + "' rx='2' style='fill:" + colour(core) + "'/>" +
+        "' y='" + (y + 1) + "' width='" + (cw - 2) + "' height='" + (ch - 2) + "' rx='2' style='fill:" + colour(core, c) + "'/>" +
         "<text x='" + (x + cw / 2) + "' y='" + (y + ch / 2 + 3) + "' text-anchor='middle'>" + c + "</text></g>";
     });
   }
   return out + svg + "</svg></div></div>";
 }
-function coresColourOf(chip, at) {
+// the small cores of core c when it has fewer than the others, else null
+function coresSmall(r, c) {
+  const short = (r.shortCores || []).find(([k]) => k === c);
+  return short ? short[1] : null;
+}
+// the share of a full core's hits core c is expected to find
+function coresShare(r) {
+  return (c) => (coresSmall(r, c) !== null && r.smallCores ? coresSmall(r, c) / r.smallCores : 1);
+}
+function coresColourOf(chip, at, share) {
   const hue = (t) => "hsl(" + (120 * Math.max(0, Math.min(1, t))).toFixed(0) + ",55%,34%)";
   const grey = "var(--color-bg-hover)";
   if (coresColour === "hits") {
-    return (core) => at(core, "hits") === null || !chip.medianHits ? grey : hue((at(core, "hits") / chip.medianHits - 0.5) * 2);
+    return (core, c) => at(core, "hits") === null || !chip.medianHits ? grey :
+      hue((at(core, "hits") / (chip.medianHits * share(c)) - 0.5) * 2);
   }
   if (coresColour === "errors") {
     return (core) => !at(core, "hits") ? grey : hue(1 - at(core, "errors") / at(core, "hits") / 0.2);

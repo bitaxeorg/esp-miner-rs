@@ -28,6 +28,9 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   refused, and the shares found while 16 await the pool's answer wait instead of being dropped.
 - Stratum Local: a pool that refuses the credentials is not tried again until the pool settings
   change, and the fallback pool, when there is one, takes its place.
+- Core Diagnosis: the cores that have fewer small cores than the others (cores 15 and 127 of the
+  BM1370, 111 of the BM1366, 79 of the BM1368) are judged by their share of a core's hits, where a
+  long diagnosis called them slow.
 
 ## 0.8.0 - 2026-12-10
 

@@ -17,12 +17,52 @@ pub const DURATION_RANGE_S: (u32, u32) = (10, 3600);
 /// A core is in error from this many errors, when they are also `ERROR_PERCENT` of its hits.
 pub const ERROR_MIN: u32 = 5;
 pub const ERROR_PERCENT: u32 = 10;
-/// A core is slow below its chip's median hits by more than this many standard deviations of a
-/// Poisson count, and dead without a hit, once the median is at least `MIN_MEDIAN_HITS`.
+/// A core is slow below the hits its chip's median gives it (its share of a core of all its small
+/// cores) by more than this many standard deviations of a Poisson count, and dead without a hit,
+/// once the median is at least `MIN_MEDIAN_HITS`.
 pub const SLOW_SIGMAS: u32 = 4;
 pub const MIN_MEDIAN_HITS: u32 = 10;
 /// A core's hash clock is off beyond this share of its chip's median, in %.
 pub const CLOCK_PERCENT: f32 = 5.0;
+/// The small cores of a chip's cores: `per_core` each, but the cores `short` lists, as (core,
+/// its small cores), which have fewer. A core finds hits in proportion to its small cores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmallCores {
+    pub per_core: usize,
+    pub short: &'static [(usize, usize)],
+}
+
+impl SmallCores {
+    /// Every core alike.
+    pub const UNIFORM: Self = Self {
+        per_core: 1,
+        short: &[],
+    };
+
+    /// The small cores of core `core`.
+    pub fn of(&self, core: usize) -> usize {
+        self.short
+            .iter()
+            .find(|&&(c, _)| c == core)
+            .map_or(self.per_core, |&(_, n)| n)
+    }
+
+    /// `hits` of a core of `small` small cores, scaled to a core of `per_core`.
+    fn scaled_to_full(&self, hits: u32, small: usize) -> Option<u32> {
+        if small == 0 {
+            return None;
+        }
+        let full = u64::from(hits) * self.per_core as u64 / small as u64;
+        Some(full.min(u64::from(u32::MAX)) as u32)
+    }
+
+    /// What core `core` is expected to find when a core of `per_core` small cores finds `hits`.
+    fn expected(&self, core: usize, hits: u32) -> u32 {
+        let per_core = self.per_core.max(1) as u64;
+        (u64::from(hits) * self.of(core) as u64 / per_core) as u32
+    }
+}
+
 /// The supply sense channels read per chip at the end: on the BM1370 the supply tiers of its four
 /// hash domains, in series.
 pub const TIERS: usize = 4;
@@ -151,7 +191,8 @@ impl End {
 /// A chip's figures the verdicts of its cores rest on.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ChipStats {
-    /// The median of its cores' hits and hash clocks, of those that have one.
+    /// The median of its cores' hits, each scaled to a core of all its small cores, and of their
+    /// hash clocks, of those that have one.
     pub median_hits: Option<u32>,
     pub median_clock_mhz: Option<f32>,
 }
@@ -178,6 +219,7 @@ pub struct Diagnosis {
     chips: usize,
     cores: usize,
     domains: usize,
+    small_cores: SmallCores,
     /// `chips × cores` readings, chip by chip.
     readings: Box<[CoreReading]>,
     counters: Vec<(ChipCounters, ChipCounters)>,
@@ -214,6 +256,7 @@ impl Diagnosis {
             chips,
             cores,
             domains: domains.clamp(1, cores.max(1)),
+            small_cores: SmallCores::UNIFORM,
             readings,
             counters: alloc::vec![Default::default(); chips],
             tiers: alloc::vec![[None; TIERS]; chips],
@@ -230,6 +273,16 @@ impl Diagnosis {
 
     pub fn domains(&self) -> usize {
         self.domains
+    }
+
+    /// The chips' small cores, every core alike until set: the verdicts expect a core with fewer
+    /// small cores to find fewer hits.
+    pub fn set_small_cores(&mut self, small_cores: SmallCores) {
+        self.small_cores = small_cores;
+    }
+
+    pub fn small_cores(&self) -> SmallCores {
+        self.small_cores
     }
 
     /// The hash domain of core `core`.
@@ -337,7 +390,14 @@ impl Diagnosis {
 
     pub fn stats(&self, chip: usize) -> ChipStats {
         let readings = self.chip_readings(chip);
-        let mut hits: Vec<u32> = readings.iter().filter_map(CoreReading::hits).collect();
+        let mut hits: Vec<u32> = readings
+            .iter()
+            .enumerate()
+            .filter_map(|(core, r)| {
+                let small = self.small_cores.of(core);
+                self.small_cores.scaled_to_full(r.hits()?, small)
+            })
+            .collect();
         let mut clocks: Vec<f32> = readings.iter().filter_map(|r| r.clock_mhz).collect();
         hits.sort_unstable();
         clocks.sort_unstable_by(f32::total_cmp);
@@ -361,7 +421,8 @@ impl Diagnosis {
         if errors >= ERROR_MIN && errors * 100 >= ERROR_PERCENT * hits {
             return Verdict::Errors;
         }
-        if judged && hits + SLOW_SIGMAS * median.isqrt() < median {
+        let expected = self.small_cores.expected(core, median);
+        if judged && hits + SLOW_SIGMAS * expected.isqrt() < expected {
             return Verdict::Slow;
         }
         if let (Some(clock), Some(median_clock)) = (r.clock_mhz, stats.median_clock_mhz) {
@@ -379,7 +440,7 @@ impl Diagnosis {
 
     /// Bytes `write_json` needs at most, about.
     pub fn json_capacity(&self) -> usize {
-        1024 + self.chips * (512 + self.cores * 56)
+        1024 + self.small_cores.short.len() * 16 + self.chips * (512 + self.cores * 56)
     }
 
     /// The diagnosis as it is stored: its settings, each chip's counter growth and supply tiers,
@@ -692,8 +753,13 @@ fn write_result<W: Write>(j: &mut JsonWriter<W>, d: &Diagnosis) {
         .field_num("unattributed", d.unattributed)
         .field_num("droppedBytes", d.dropped_bytes)
         .field_num("rxErrors", d.rx_errors)
-        .key("fields")
+        .field_num("smallCores", d.small_cores.per_core)
+        .key("shortCores")
         .begin_array();
+    for &(core, small) in d.small_cores.short {
+        j.begin_array().num(core).num(small).end_array();
+    }
+    j.end_array().key("fields").begin_array();
     for field in FIELDS {
         j.str(field);
     }
@@ -858,6 +924,75 @@ mod tests {
         assert_eq!(v(5), Verdict::Ok);
     }
 
+    /// 128 cores of 16 small cores but cores 15 and 127, which have 12: 1,200 hits for a full core.
+    const SHORT: SmallCores = SmallCores {
+        per_core: 16,
+        short: &[(15, 12), (127, 12)],
+    };
+
+    #[test]
+    fn a_core_with_fewer_small_cores_is_expected_to_find_fewer_hits() {
+        let readings = alloc::vec![CoreReading::default(); CORES].into_boxed_slice();
+        let mut d = Diagnosis::new(readings, 1, CORES, 4, 600, 550.0);
+        d.set_small_cores(SHORT);
+        assert_eq!((SHORT.of(15), SHORT.of(16), SHORT.of(127)), (12, 16, 12));
+        let mut end = [Some(1200u16); CORES];
+        // cores 15 and 127 find their 3/4; core 20 has every small core, and as few hits
+        end[15] = Some(900);
+        end[127] = Some(890);
+        end[20] = Some(900);
+        d.set_counts(0, false, &[Some(0); CORES]);
+        d.set_counts(0, true, &end);
+        // every hit returned
+        for (core, hits) in end.iter().enumerate() {
+            d.readings[core].returned = u32::from(hits.unwrap());
+        }
+        let stats = d.stats(0);
+        assert_eq!(stats.median_hits, Some(1200));
+        assert_eq!(d.verdict(0, 15, &stats), Verdict::Ok);
+        assert_eq!(d.verdict(0, 127, &stats), Verdict::Ok);
+        assert_eq!(d.verdict(0, 20, &stats), Verdict::Slow);
+        // without the short cores known, they read slow too
+        d.set_small_cores(SmallCores::UNIFORM);
+        let stats = d.stats(0);
+        assert_eq!(d.verdict(0, 15, &stats), Verdict::Slow);
+        assert_eq!(d.verdict(0, 127, &stats), Verdict::Slow);
+        // and slow below their own share
+        d.set_small_cores(SHORT);
+        let mut end = [Some(1200u16); CORES];
+        end[15] = Some(700);
+        d.set_counts(0, true, &end);
+        d.readings[15].returned = 700;
+        let stats = d.stats(0);
+        assert_eq!(d.verdict(0, 15, &stats), Verdict::Slow);
+    }
+
+    #[test]
+    fn the_short_cores_in_the_json() {
+        let mut d = diagnosis();
+        d.set_small_cores(SHORT);
+        let mut out = String::with_capacity(d.json_capacity());
+        let mut j = JsonWriter::new(&mut out);
+        write_json(
+            &mut j,
+            &View {
+                supported: true,
+                state: "completed",
+                reason: None,
+                progress: None,
+                result: Some(&d),
+            },
+        );
+        j.finish().unwrap();
+        assert!(out.len() <= d.json_capacity(), "{} bytes", out.len());
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["result"]["smallCores"], 16);
+        assert_eq!(
+            v["result"]["shortCores"],
+            serde_json::json!([[15, 12], [127, 12]])
+        );
+    }
+
     #[test]
     fn a_few_errors_or_a_short_window_judge_nothing() {
         let readings = alloc::vec![CoreReading::default(); 4].into_boxed_slice();
@@ -929,6 +1064,8 @@ mod tests {
         assert_eq!(r["end"], "completed");
         assert_eq!(r["rxErrors"], 0);
         assert_eq!(r["fields"][5], "verdict");
+        assert_eq!(r["smallCores"], 1);
+        assert_eq!(r["shortCores"], serde_json::json!([]));
         let chip = &r["chips"][0];
         assert_eq!(chip["medianHits"], 120);
         assert_eq!(chip["counters"]["hits"], 15_010);
