@@ -7,6 +7,8 @@ use heapless::{String, Vec};
 
 /// Entries kept, and the slots they are stored in.
 pub const SCOREBOARD_SIZE: usize = 20;
+/// The longest job ID or extranonce2 kept, in characters: the stored form's fields hold 31.
+pub const FIELD_MAX: usize = 31;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -20,6 +22,12 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// A job ID or extranonce2 as kept: its first [`FIELD_MAX`] characters.
+    pub fn field(s: &str) -> String<32> {
+        let end = s.char_indices().nth(FIELD_MAX).map_or(s.len(), |(i, _)| i);
+        String::try_from(&s[..end]).unwrap_or_default()
+    }
+
     /// The stored form: `difficulty;job;extranonce2;ntime;nonce;version bits`, difficulty with
     /// one decimal, the numbers in decimal.
     pub fn encode(&self) -> String<128> {
@@ -281,5 +289,19 @@ mod tests {
         assert!(!stored(&mut board)[1].is_empty());
         assert!(board.consider(entry(2.0)));
         assert!(!stored(&mut board)[3].is_empty());
+    }
+
+    #[test]
+    fn long_fields_are_cut_to_31_characters() {
+        let job = "0123456789abcdef0123456789abcdef0123456789";
+        assert_eq!(Entry::field(job).as_str(), &job[..31]);
+        assert_eq!(Entry::field("6a1f").as_str(), "6a1f");
+        let mut e = entry(3.0);
+        e.job_id = Entry::field(job);
+        e.extranonce2 = Entry::field(&job[..32]);
+        let stored = e.encode();
+        assert_eq!(stored.split(';').nth(1).unwrap().len(), 31);
+        assert_eq!(stored.split(';').nth(2).unwrap().len(), 31);
+        assert_eq!(Entry::decode(&stored), Some(e));
     }
 }

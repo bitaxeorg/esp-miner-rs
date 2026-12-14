@@ -30,6 +30,9 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   were in hexadecimal, so a board moving between the two firmwares lost or garbled its scoreboard),
   and a new best nonce rewrites only the slot of the one it pushes out; a scoreboard saved by an
   earlier esp-miner-rs is read and saved again in decimal.
+- A best nonce whose job ID or extranonce2 is longer than 31 characters is kept with their first
+  31, the most ESP-Miner reads; a job ID longer than 32 was stored empty, and either field of
+  32 characters made the entry unreadable by ESP-Miner.
 
 ## 0.9.0 - 2026-12-14
 

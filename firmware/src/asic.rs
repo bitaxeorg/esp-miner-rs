@@ -2121,14 +2121,14 @@ fn handle_response(
 }
 
 fn score_entry(job: &MiningJob, nonce: u32, difficulty: f64, version_bits: Option<u32>) -> Entry {
-    let mut extranonce2 = String::new();
+    let mut extranonce2 = String::<64>::new();
     for b in &job.extranonce2 {
         let _ = write!(extranonce2, "{b:02x}");
     }
     Entry {
         difficulty,
-        job_id: String::try_from(job.pool_job_id.as_str()).unwrap_or_default(),
-        extranonce2,
+        job_id: Entry::field(&job.pool_job_id),
+        extranonce2: Entry::field(&extranonce2),
         ntime: job.ntime,
         nonce,
         version_bits: version_bits.unwrap_or(0),
