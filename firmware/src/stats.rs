@@ -56,28 +56,18 @@ pub fn init(psram: Option<&'static mut [u8]>) -> Option<&'static mut [u8]> {
     rest
 }
 
-struct Board {
-    board: Scoreboard,
-    changed: bool,
-}
-
-static BOARD: Mutex<CriticalSectionRawMutex, RefCell<Board>> = Mutex::new(RefCell::new(Board {
-    board: Scoreboard::new(),
-    changed: false,
-}));
+static BOARD: Mutex<CriticalSectionRawMutex, RefCell<Scoreboard>> =
+    Mutex::new(RefCell::new(Scoreboard::new()));
 
 /// Offers a valid nonce to the scoreboard.
 pub fn score(entry: Entry) {
     BOARD.lock(|b| {
-        let mut b = b.borrow_mut();
-        if b.board.consider(entry) {
-            b.changed = true;
-        }
+        b.borrow_mut().consider(entry);
     });
 }
 
 pub fn with_scoreboard<R>(f: impl FnOnce(&Scoreboard) -> R) -> R {
-    BOARD.lock(|b| f(&b.borrow().board))
+    BOARD.lock(|b| f(&b.borrow()))
 }
 
 pub fn with_ring<R>(f: impl FnOnce(&StatsRing<STATS_LIMIT>) -> R) -> Option<R> {
@@ -131,12 +121,7 @@ pub async fn stats_task() {
     // the saved best difficulty and scoreboard
     let (best, entries) = settings::with(|s| (s.best_diff, s.scoreboard.clone()));
     status::update(|s| s.best_difficulty_ever = best as f64);
-    BOARD.lock(|b| {
-        let mut b = b.borrow_mut();
-        for e in entries.iter().filter_map(|e| Entry::decode(e)) {
-            b.board.consider(e);
-        }
-    });
+    BOARD.lock(|b| *b.borrow_mut() = Scoreboard::load(entries.iter().map(|e| e.as_str())));
 
     let mut last_sample: Option<Instant> = None;
     let mut last_save = Instant::now();
@@ -185,21 +170,13 @@ pub async fn stats_task() {
         if last_save.elapsed() >= SAVE_PERIOD {
             last_save = Instant::now();
             let best = status::with(|s| s.best_difficulty_ever) as u64;
-            let changed = BOARD.lock(|b| core::mem::take(&mut b.borrow_mut().changed));
-            let mut stored: [alloc::string::String; miner_core::scoreboard::SCOREBOARD_SIZE] =
-                Default::default();
-            if changed {
-                with_scoreboard(|board| {
-                    for (slot, e) in stored.iter_mut().zip(board.entries()) {
-                        *slot = e.encode().as_str().into();
-                    }
-                });
-            }
-            if changed || best > settings::with(|s| s.best_diff) {
+            // only the slots that changed are written
+            let changes = BOARD.lock(|b| b.borrow_mut().take_changes());
+            if !changes.is_empty() || best > settings::with(|s| s.best_diff) {
                 let _ = settings::update(|s| {
                     s.best_diff = s.best_diff.max(best);
-                    if changed {
-                        s.scoreboard = stored;
+                    for (slot, text) in &changes {
+                        s.scoreboard[*slot] = text.as_str().into();
                     }
                 })
                 .await;

@@ -26,6 +26,10 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   that refuses `mining.configure`, `subscribe` or `authorize`, ends the session at once (it held
   up to 5 minutes before), so the fallback pool takes over sooner; a session counts as working for
   the failover from its first job, as ESP-Miner's (#2164).
+- The scoreboard is stored as ESP-Miner stores it, its nonces and version bits in decimal (they
+  were in hexadecimal, so a board moving between the two firmwares lost or garbled its scoreboard),
+  and a new best nonce rewrites only the slot of the one it pushes out; a scoreboard saved by an
+  earlier esp-miner-rs is read and saved again in decimal.
 
 ## 0.9.0 - 2026-12-14
 
