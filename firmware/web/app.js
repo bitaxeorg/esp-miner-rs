@@ -942,6 +942,9 @@ const CHART_INFO = {
   fanSpeed: ["fanspeed"], fanRpm: ["fanrpm"], fan2Rpm: ["fan2rpm"], wifiRssi: ["wifiRSSI"], freeHeap: ["freeHeap"],
   responseTimeMin: ["responseTime"], responseTimeMax: ["responseTime"],
 };
+// The info document gives 0 for a sensor the board lacks: no point then, so that its series is not
+// offered.
+const CHART_ZERO_IS_ABSENT = new Set(["asicTemp2", "vrTemp", "fan2Rpm"]);
 const CHART_POINTS = 720;
 let chart = null;
 
@@ -984,7 +987,8 @@ async function chartPoll() {
     const point = { t: Date.now() };
     for (const [label, [key, div]] of Object.entries(CHART_INFO)) {
       const v = info[key];
-      point[label] = typeof v === "number" ? v / (div || 1) : null;
+      const absent = typeof v !== "number" || (v === 0 && CHART_ZERO_IS_ABSENT.has(label));
+      point[label] = absent ? null : v / (div || 1);
     }
     chart.live.push(point);
     if (chart.live.length > CHART_POINTS) chart.live.shift();

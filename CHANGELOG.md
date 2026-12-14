@@ -20,6 +20,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - The 1-minute hashrate no longer reads up to 17 % low, switching between two levels: each
   hashrate is the hashes counted divided by the time they were counted in (the 10-minute and
   1-hour ones read up to 0.8 % and 1.7 % low).
+- The dashboard chart no longer offers the series of a sensor the board lacks (ASIC Temp 2, VR
+  Temp, Fan 2 RPM), which it drew at 0 while the statistics are off.
 
 ## 0.9.0 - 2026-12-14
 
