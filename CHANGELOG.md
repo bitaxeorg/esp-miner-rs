@@ -43,6 +43,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - A start no longer hashes the whole firmware image (about 2 s with the flash held) to tell
   whether the firmware changed: it reads the SHA-256 appended to the image; the Update page's
   Verify computes the image's hash once and keeps it.
+- A pool session over TLS no longer overflows the stack, which froze the board once the pool's
+  certificate was checked.
 
 ## 0.9.0 - 2026-12-14
 

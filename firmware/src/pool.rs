@@ -8,7 +8,11 @@ mod sv2;
 #[cfg(feature = "tls")]
 pub(crate) mod tls;
 
-use core::{cell::Cell, convert::Infallible, fmt::Write, net::Ipv4Addr, str::FromStr};
+use alloc::boxed::Box;
+use core::{
+    cell::Cell, convert::Infallible, fmt::Write, future::Future, net::Ipv4Addr, pin::Pin,
+    str::FromStr,
+};
 
 use defmt::{info, warn};
 use embassy_futures::select::{select, Either};
@@ -35,7 +39,7 @@ use miner_core::{
 };
 use stratum_v1::{Client, Extensions, Message, VersionRolling};
 
-use crate::{board, net, settings, status, wlog};
+use crate::{board, net, settings, status, system, wlog};
 
 /// Jobs rolled from the pool work, ready for the chips.
 pub static JOBS: Channel<CriticalSectionRawMutex, MiningJob, 2> = Channel::new();
@@ -93,6 +97,9 @@ where
 {
     crate::system::boxed_external(|| StratumClient::new(connection))
 }
+
+/// A pool session, until it ends.
+type BoxedSession<'a> = Pin<Box<dyn Future<Output = Result<Infallible, SessionError>> + 'a>>;
 
 pub(crate) enum SessionError {
     Dns(DnsError),
@@ -402,19 +409,28 @@ pub async fn pool_task(
         // Stratum V1
         let mut authorized = false;
         let (rx, tx) = (&mut rx_buf[..], &mut tx_buf[..]);
-        let session = async {
-            let Err(e) = if pool.is_datum() {
-                #[cfg(feature = "datum")]
-                let ended =
-                    datum::session(stack, pool, psram.as_deref_mut(), &mut authorized).await;
-                #[cfg(not(feature = "datum"))]
-                let ended = Err::<Infallible, _>(SessionError::NoDatum);
-                ended
-            } else if pool.is_sl() {
-                local::session(stack, rx, tx, pool, &mut authorized).await
-            } else if pool.is_sv2() {
-                sv2::session(stack, rx, tx, pool, &mut authorized).await
-            } else {
+        // Each kind of session in PSRAM and polled through a trait object: its state leaves the
+        // task's future, in the internal RAM the main stack would lose, and its frame is not
+        // merged with the other kinds' into one, below which a TLS handshake overflowed the stack.
+        let running: BoxedSession<'_> = if pool.is_datum() {
+            #[cfg(feature = "datum")]
+            let ended: BoxedSession<'_> = Box::into_pin(system::boxed_external(|| {
+                datum::session(stack, pool, psram.as_deref_mut(), &mut authorized)
+            }));
+            #[cfg(not(feature = "datum"))]
+            let ended: BoxedSession<'_> =
+                Box::pin(async { Err::<Infallible, _>(SessionError::NoDatum) });
+            ended
+        } else if pool.is_sl() {
+            Box::into_pin(system::boxed_external(|| {
+                local::session(stack, rx, tx, pool, &mut authorized)
+            }))
+        } else if pool.is_sv2() {
+            Box::into_pin(system::boxed_external(|| {
+                sv2::session(stack, rx, tx, pool, &mut authorized)
+            }))
+        } else {
+            Box::into_pin(system::boxed_external(|| {
                 session(
                     stack,
                     rx,
@@ -424,8 +440,10 @@ pub async fn pool_task(
                     psram.as_deref_mut(),
                     &mut authorized,
                 )
-                .await
-            };
+            }))
+        };
+        let session = async {
+            let Err(e) = running.await;
             e
         };
         let outcome = match check {
