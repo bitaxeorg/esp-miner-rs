@@ -50,8 +50,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   four were taken.
 - The swarm reads the device list AxeOS leaves in the browser (a board coming from ESP-Miner
   showed `[object Object]`), and no longer lists a device twice under its name and its address.
-- SHA-256 runs on the chip's SHA accelerator: the firmware image is 57 KB smaller, and the
-  Update page's Verify takes 0.8 s instead of 1.8 s.
+- SHA-256 and SHA-512 run on the chip's SHA accelerator, SHA-1 in a loop: the firmware image is
+  70 KB smaller, and the Update page's Verify takes 0.8 s instead of 1.8 s.
 - The web interface has AxeOS's favicon (the browser asked for one and got a 404).
 
 ## 0.9.0 - 2026-12-14

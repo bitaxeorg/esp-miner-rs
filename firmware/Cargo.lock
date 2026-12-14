@@ -1802,6 +1802,7 @@ dependencies = [
  "fugit 0.6.0",
  "heapless 0.9.3",
  "ina260",
+ "lhash",
  "miner-core",
  "miniz_oxide",
  "p256",
@@ -2658,8 +2659,7 @@ dependencies = [
 [[package]]
 name = "lhash"
 version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "744a4c881f502e98c2241d2e5f50040ac73b30194d64452bb6260393b53f0dc9"
+source = "git+https://github.com/GPTechinno/lhash?branch=sha1-compact#cf802c85bd41ba4b3b94081ff6db03976dbbf34e"
 
 [[package]]
 name = "libc"
@@ -3614,8 +3614,7 @@ dependencies = [
 [[package]]
 name = "sha2"
 version = "0.10.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+source = "git+https://github.com/GPTechinno/hashes?branch=sha2-0.10-extern#127e3ef19ae22eb173c980ee5522c37cf9b6b20d"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
