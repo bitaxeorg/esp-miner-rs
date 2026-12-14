@@ -22,6 +22,10 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   domain's errors, and in the log line of a hash domain that stopped.
 - BM1370 boards: a hash domain that stops is brought back up in about 10 s instead of a minute when
   its supply voltage has collapsed, which also ends an auto-tune point sooner.
+- Stratum Local follows the protocol more strictly (mutatrum's #2): a share keeps the target of its
+  job when the pool changes the difficulty, a job that breaks the protocol's rules is refused, a
+  malformed message ends the session, a payout address on another network than the pool's is
+  refused, and the shares found while 16 await the pool's answer wait instead of being dropped.
 
 ## 0.8.0 - 2026-12-10
 
