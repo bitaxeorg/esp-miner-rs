@@ -7,8 +7,8 @@
 //! miner builds the coinbase, with its payout output and graffiti, and rolls an extranonce after
 //! the prefix the server gave its session.
 //!
-//! The SHA-256 of the merkle roots is `D`, any [`Digest`] with a 32-byte output: software, or a
-//! chip's accelerator.
+//! The SHA-256 of the merkle roots is `D`, any [`Digest`] with a 32-byte output, such as
+//! [`Sha256`].
 
 use alloc::vec::Vec as AllocVec;
 use core::fmt::Write as _;
@@ -31,6 +31,29 @@ use crate::share::Share;
 pub use stratum_local::{
     difficulty_from_target, MAX_SESSION_EXTRANONCE_LEN, MAX_USER_IDENTITY_LEN,
 };
+
+/// SHA-256 as a [`Digest`], over `bitcoin_hashes`'s engine.
+#[derive(Clone, Default)]
+pub struct Sha256(bitcoin_hashes::sha256::HashEngine);
+
+impl digest::HashMarker for Sha256 {}
+
+impl digest::OutputSizeUser for Sha256 {
+    type OutputSize = U32;
+}
+
+impl digest::Update for Sha256 {
+    fn update(&mut self, data: &[u8]) {
+        bitcoin_hashes::HashEngine::input(&mut self.0, data);
+    }
+}
+
+impl digest::FixedOutput for Sha256 {
+    fn finalize_into(self, out: &mut digest::Output<Self>) {
+        let hash = bitcoin_hashes::sha256::Hash::from_engine(self.0);
+        out.copy_from_slice(hash.as_byte_array());
+    }
+}
 
 /// Whether a server's `networkMagic` matches the chain of a payout address.
 pub fn network_matches(network: Network, magic: u32) -> bool {

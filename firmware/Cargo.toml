@@ -11,7 +11,9 @@ keywords = ["embedded", "embedded-hal", "esp", "esp32s3", "no-std"]
 categories = ["embedded", "no-std", "bitcoin"]
 
 [dependencies]
-bitcoin_hashes = { version = "1.2", default-features = false }
+bitcoin_hashes = { version = "1.2", default-features = false, features = ["sha256-extern"] }
+# secp256k1's, for the Stratum V2 handshake: its SHA-256 on the accelerator too
+bitcoin_hashes_013 = { package = "bitcoin_hashes", version = "0.13", default-features = false, features = ["sha256-extern"] }
 bm1366 = { version = "0.5.3", features = ["defmt"], optional = true }
 bm1368 = { version = "0.5.2", features = ["defmt"], optional = true }
 bm1370 = { version = "0.5.3", features = ["defmt"], optional = true }
@@ -111,6 +113,8 @@ ssd1306 = { version = "0.10.0", optional = true, features = ["async"] }
 rand_core = "0.6"
 # small precomputed tables (the Stratum V2 handshake), instead of 1 MB of flash
 secp256k1 = { version = "0.28.2", default-features = false, features = ["lowmemory"] }
+# libsecp256k1's SHA-256 on the accelerator (src/sha.rs)
+secp256k1-sys = { version = "0.9.2", default-features = false, features = ["sha256-extern"] }
 serde = { version = "1.0.228", default-features = false, features = ["derive"] }
 serde-json-core = { version = "0.7.0", default-features = false }
 smbus-adapter = { version = "0.1.1", optional = true }
@@ -297,3 +301,11 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.embedded-tls]
 opt-level = "z"
+
+[patch.crates-io]
+# bitcoin_hashes 1.2.0, 0.13.1 and secp256k1-sys 0.9.2 with a `sha256-extern` feature, their
+# SHA-256 compression the one the firmware gives (src/sha.rs): branches of the forks, from their
+# tags `bitcoin_hashes-1.2.0`, `bitcoin_hashes-0.13.1` and `secp256k1-sys-0.9.2`
+bitcoin_hashes = { git = "https://github.com/GPTechinno/rust-bitcoin", branch = "hashes-1.2-sha256-extern" }
+bitcoin_hashes_013 = { package = "bitcoin_hashes", git = "https://github.com/GPTechinno/rust-bitcoin", branch = "hashes-0.13-sha256-extern" }
+secp256k1-sys = { git = "https://github.com/GPTechinno/rust-secp256k1", branch = "secp256k1-sys-0.9-sha256-extern" }

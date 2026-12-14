@@ -10,13 +10,13 @@ use embassy_futures::select::{select3, Either3};
 use embassy_net::{tcp::TcpSocket, Stack};
 use embassy_time::{with_timeout, Duration, Instant, Timer};
 use embedded_io_async::Write;
-use esp_hal::sha::Sha256Context;
 use heapless::String;
 use miner_core::{
     address,
     pool_config::PoolConfig,
     stratum_local::{
-        difficulty_from_target, network_matches, parse_job_id, Job, Work, MAX_USER_IDENTITY_LEN,
+        difficulty_from_target, network_matches, parse_job_id, Job, Sha256, Work,
+        MAX_USER_IDENTITY_LEN,
     },
     units::network_difficulty,
 };
@@ -159,7 +159,7 @@ pub(super) async fn session(
             return Err(SessionError::Reconfigured);
         }
         while !JOBS.is_full() && target.ready_for_jobs(nominal) {
-            match work.roll::<Sha256Context>() {
+            match work.roll::<Sha256>() {
                 Ok(Some(job)) => {
                     let _ = JOBS.try_send(job);
                 }

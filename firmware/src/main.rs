@@ -32,6 +32,7 @@ mod power;
 mod release;
 mod selftest;
 mod settings;
+mod sha;
 mod stats;
 mod status;
 mod system;
@@ -75,6 +76,8 @@ macro_rules! mk_static {
 async fn main(spawner: Spawner) -> ! {
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
+    // every SHA-256 runs on the accelerator
+    sha::init(peripherals.SHA);
 
     // PSRAM, on the modules that have it: a DATUM session keeps its block templates there.
     let psram = mk_static!(
@@ -106,16 +109,6 @@ async fn main(spawner: Spawner) -> ! {
     esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
 
     flash::init(peripherals.FLASH).await;
-    // The SHA accelerator, through the work queue that hashes for `esp_hal::sha::Sha256Context`
-    // (the merkle roots of Stratum Local)
-    let sha = mk_static!(
-        esp_hal::sha::ShaBackend<'static>,
-        esp_hal::sha::ShaBackend::new(peripherals.SHA)
-    );
-    mk_static!(
-        esp_hal::sha::ShaWorkQueueDriver<'static, 'static>,
-        sha.start()
-    );
     settings::load().await;
     autotune::load().await;
     cores::load().await;

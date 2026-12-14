@@ -1,6 +1,5 @@
 extern crate std;
 
-use sha2::Sha256;
 use stratum_local::{
     build_block_header, decode_frame, validate_share_protocol, MiningJob as WireJob, StratumMessage,
 };
@@ -271,4 +270,15 @@ fn network_magic_matches_address_network() {
     assert!(!network_matches(Network::Test, MAINNET_MAGIC));
     assert!(network_matches(Network::Regtest, REGTEST_MAGIC));
     assert!(!network_matches(Network::Regtest, MAINNET_MAGIC));
+}
+
+#[test]
+fn sha256_digest_matches_sha2() {
+    use digest::Digest as _;
+    for len in [0usize, 1, 55, 56, 63, 64, 65, 119, 128, 1000] {
+        let data: AllocVec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+        let ours = Sha256::digest(&data);
+        let theirs = sha2::Sha256::digest(&data);
+        assert_eq!(ours.as_slice(), theirs.as_slice(), "{len} bytes");
+    }
 }
