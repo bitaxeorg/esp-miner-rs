@@ -48,6 +48,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - The web interface serves 8 connections at once instead of 4 and closes idle ones sooner:
   AxeOS's swarm, its Edit above all, and several open pages were refused a connection once the
   four were taken.
+- The swarm reads the device list AxeOS leaves in the browser (a board coming from ESP-Miner
+  showed `[object Object]`), and no longer lists a device twice under its name and its address.
 
 ## 0.9.0 - 2026-12-14
 

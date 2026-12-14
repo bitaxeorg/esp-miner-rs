@@ -284,6 +284,8 @@ function pickColor(color) {
 
 // swarm: devices kept in this browser, read from their own API
 const SWARM_KEY = "SWARM_DATA";
+// AxeOS keeps its list under the same key, as objects, and only while this holds its version
+const SWARM_VERSION_KEY = "SWARM_VERSION";
 const SWARM_SORTING_KEY = "SWARM_SORTING";
 const SWARM_GRID_VIEW_KEY = "SWARM_GRID_VIEW";
 const SWARM_REFRESH_TIME_KEY = "SWARM_REFRESH_TIME";
@@ -295,11 +297,26 @@ let swarm = [];
 let swarmTimer = null;
 
 function swarmLoad() {
-  try { swarm = JSON.parse(localStorage.getItem(SWARM_KEY) || "[]"); } catch (_) { swarm = []; }
+  let stored = [];
+  try { stored = JSON.parse(localStorage.getItem(SWARM_KEY) || "[]"); } catch (_) {}
+  if (!Array.isArray(stored)) stored = [];
+  // an address, or a device of AxeOS's list
+  swarm = [];
+  for (const entry of stored) {
+    const address = typeof entry === "string" ? entry : entry && (entry.connectionAddress || entry.ipv4 || entry.address);
+    if (typeof address === "string" && address && !swarm.includes(address)) swarm.push(address);
+  }
   if (!swarm.includes(location.host)) swarm.unshift(location.host);
 }
 function swarmSave() {
-  try { localStorage.setItem(SWARM_KEY, JSON.stringify(swarm)); } catch (_) {}
+  try {
+    localStorage.setItem(SWARM_KEY, JSON.stringify(swarm));
+    localStorage.removeItem(SWARM_VERSION_KEY);
+  } catch (_) {}
+}
+// whether `info` is a device of the swarm already, under another address
+function swarmKnown(info) {
+  return swarmLast.some((r) => r.info && ((info.macAddr && r.info.macAddr === info.macAddr) || (info.ipv4 && r.info.ipv4 === info.ipv4)));
 }
 function swarmInit() {
   swarmLoad();
@@ -318,11 +335,16 @@ function swarmInit() {
   swarmRefresh();
   swarmTimer = setInterval(swarmTick, 1000);
 }
-function swarmAdd() {
+async function swarmAdd() {
   const input = document.getElementById("swarm-address");
   const address = input.value.trim().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
   if (!address) return;
-  if (!swarm.includes(address)) swarm.push(address);
+  const info = swarm.includes(address) ? null : await swarmFetch(address, 5000);
+  if (swarm.includes(address) || (info && swarmKnown(info))) {
+    showToast("warning", "Device already added to the swarm.");
+    return;
+  }
+  swarm.push(address);
   swarmSave();
   input.value = "";
   swarmRefresh();
@@ -360,16 +382,21 @@ async function swarmScan(button) {
   const ip = (document.getElementById("swarm").dataset.ip || "").split(".");
   if (ip.length !== 4) return;
   button.disabled = true;
+  if (swarmLast.length < swarm.length) await swarmRefresh();
   const prefix = ip.slice(0, 3).join(".") + ".";
   const found = [];
   const addresses = [];
   for (let i = 1; i < 255; i++) addresses.push(prefix + i);
   for (let i = 0; i < addresses.length; i += 32) {
     const batch = addresses.slice(i, i + 32);
-    const results = await Promise.all(batch.map((a) => swarmFetch(a, 3000).then((info) => (info && info.ASICModel ? a : null))));
-    results.forEach((a) => a && found.push(a));
+    const results = await Promise.all(batch.map((a) => swarmFetch(a, 3000).then((info) => (info && info.ASICModel ? { address: a, info } : null))));
+    results.forEach((r) => r && found.push(r));
   }
-  found.forEach((a) => { if (!swarm.includes(a)) swarm.push(a); });
+  for (const r of found) {
+    if (swarm.includes(r.address) || swarmKnown(r.info)) continue;
+    swarm.push(r.address);
+    swarmLast.push(r);
+  }
   swarmSave();
   button.disabled = false;
   showToast("success", found.length + " device(s) found");
@@ -405,7 +432,18 @@ async function swarmPost(address, action) {
 async function swarmRefresh() {
   const button = document.getElementById("swarm-refresh");
   if (button) button.textContent = "Refreshing...";
-  swarmLast = await Promise.all(swarm.map((a) => swarmFetch(a, 5000).then((info) => ({ address: a, info }))));
+  const fetched = await Promise.all(swarm.map((a) => swarmFetch(a, 5000).then((info) => ({ address: a, info }))));
+  // a device listed under two addresses keeps the first
+  swarmLast = [];
+  const twice = [];
+  for (const r of fetched) {
+    if (r.info && swarmKnown(r.info)) twice.push(r.address);
+    else swarmLast.push(r);
+  }
+  if (twice.length) {
+    swarm = swarm.filter((a) => !twice.includes(a));
+    swarmSave();
+  }
   swarmCountdown = swarmRefreshTime;
   swarmRender();
 }
