@@ -4,6 +4,10 @@
 //!
 //! A primary that answers the check but fails its sessions again is checked half as often each
 //! time, up to [`MAX_CHECK_MS`], until it gives work.
+//!
+//! A pool that refuses the credentials is not tried again until the settings change: a refused
+//! primary leaves the fallback in its place, unchecked, and a refused fallback leaves the
+//! primary alone.
 
 /// Failed sessions in a row after which a pool is given up for a while.
 pub const ATTEMPTS: u32 = 3;
@@ -43,6 +47,8 @@ pub enum End {
     Failed,
     /// The primary answered its check, during a session on the fallback.
     PrimaryBack,
+    /// The pool refused the credentials.
+    Refused,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -52,6 +58,10 @@ pub struct Failover {
     check_ms: u64,
     /// The primary is being tried again after it answered a check, and gave no work yet.
     trying_primary: bool,
+    /// The primary refused the credentials.
+    primary_refused: bool,
+    /// The fallback refused the credentials.
+    fallback_refused: bool,
 }
 
 impl Default for Failover {
@@ -67,12 +77,17 @@ impl Failover {
             failures: 0,
             check_ms: RECOVERY_MS,
             trying_primary: false,
+            primary_refused: false,
+            fallback_refused: false,
         }
     }
 
     /// The pool for the next session. `forced`: the user asks for the fallback; `primary` and
-    /// `fallback`: whether each pool is configured (a fallback that is the primary is not).
+    /// `fallback`: whether each pool is configured (a fallback that is the primary is not). A
+    /// pool that refused the credentials counts as not configured.
     pub fn choose(&self, forced: bool, primary: bool, fallback: bool) -> Choice {
+        let primary = primary && !self.primary_refused;
+        let fallback = fallback && !self.fallback_refused;
         if forced {
             return if fallback {
                 Choice::Fallback {
@@ -97,10 +112,27 @@ impl Failover {
     /// Records the end of a session on `choice`, and returns how long to wait before the next
     /// one (ms). `fallback`: whether a fallback pool is configured.
     pub fn ended(&mut self, choice: Choice, end: End, fallback: bool) -> u64 {
+        let fallback = fallback && !self.fallback_refused;
         if end == End::PrimaryBack {
             self.on_fallback = false;
             self.failures = 0;
             self.trying_primary = true;
+            return 0;
+        }
+        if end == End::Refused {
+            self.failures = 0;
+            match choice {
+                Choice::Primary => {
+                    self.primary_refused = true;
+                    self.trying_primary = false;
+                    self.on_fallback = true;
+                }
+                Choice::Fallback { .. } => {
+                    self.fallback_refused = true;
+                    self.on_fallback = false;
+                }
+                Choice::Nothing => {}
+            }
             return 0;
         }
         if choice == Choice::Nothing {
@@ -129,6 +161,11 @@ impl Failover {
         } else {
             RECOVERY_MS
         }
+    }
+
+    /// Whether a pool refused the credentials since the settings last changed.
+    pub fn refused(&self) -> bool {
+        self.primary_refused || self.fallback_refused
     }
 
     /// The pool settings changed: start again from the primary.
@@ -240,5 +277,58 @@ mod tests {
         }
         f.reset();
         assert_eq!(f.choose(false, true, true), Choice::Primary);
+    }
+
+    const FALLBACK_ALONE: Choice = Choice::Fallback {
+        check_primary_ms: None,
+    };
+
+    #[test]
+    fn a_refused_primary_leaves_the_fallback_unchecked() {
+        let mut f = Failover::new();
+        assert_eq!(f.ended(Choice::Primary, End::Refused, true), 0);
+        assert!(f.refused());
+        assert_eq!(f.choose(false, true, true), FALLBACK_ALONE);
+        // the fallback stays, failing or not: the primary is not tried again
+        assert_eq!(f.ended(FALLBACK_ALONE, End::HadWork, true), RETRY_MS);
+        for _ in 0..ATTEMPTS - 1 {
+            assert_eq!(f.ended(FALLBACK_ALONE, End::Failed, true), RETRY_MS);
+        }
+        assert_eq!(f.ended(FALLBACK_ALONE, End::Failed, true), RECOVERY_MS);
+        assert_eq!(f.choose(false, true, true), FALLBACK_ALONE);
+        // until the settings change
+        f.reset();
+        assert!(!f.refused());
+        assert_eq!(f.choose(false, true, true), Choice::Primary);
+    }
+
+    #[test]
+    fn a_refused_pool_with_nothing_else_leaves_nothing() {
+        let mut f = Failover::new();
+        f.ended(Choice::Primary, End::Refused, false);
+        assert_eq!(f.choose(false, true, false), Choice::Nothing);
+        // a fallback the user asks for, refused
+        let mut f = Failover::new();
+        f.ended(FALLBACK_ALONE, End::Refused, true);
+        assert_eq!(f.choose(true, true, true), Choice::Nothing);
+    }
+
+    #[test]
+    fn a_refused_fallback_leaves_the_primary_alone() {
+        let mut f = Failover::new();
+        for _ in 0..ATTEMPTS {
+            f.ended(Choice::Primary, End::Failed, true);
+        }
+        assert_eq!(f.ended(FALLBACK_CHECKING, End::Refused, true), 0);
+        assert_eq!(f.choose(false, true, true), Choice::Primary);
+        // a failing primary then waits, with no fallback to go to
+        for _ in 0..ATTEMPTS - 1 {
+            assert_eq!(f.ended(Choice::Primary, End::Failed, true), RETRY_MS);
+        }
+        assert_eq!(f.ended(Choice::Primary, End::Failed, true), RECOVERY_MS);
+        assert_eq!(f.choose(false, true, true), Choice::Primary);
+        // and when it refuses too, there is nothing left
+        f.ended(Choice::Primary, End::Refused, true);
+        assert_eq!(f.choose(false, true, true), Choice::Nothing);
     }
 }

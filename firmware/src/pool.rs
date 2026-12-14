@@ -349,6 +349,17 @@ pub async fn pool_task(
                     .zip(primary.as_ref())
                     .map(|(ms, primary)| (Duration::from_millis(ms), primary)),
             ),
+            _ if failover.refused() => {
+                wlog!(
+                    Error,
+                    "pool",
+                    "no pool left to mine on: waiting for new pool settings"
+                );
+                status::update(|s| s.pool_connected = false);
+                RECONNECT.wait().await;
+                failover.reset();
+                continue;
+            }
             _ => {
                 wlog!(Error, "pool", "no pool configured");
                 status::update(|s| s.pool_connected = false);
@@ -414,14 +425,17 @@ pub async fn pool_task(
             Ok(()) => End::PrimaryBack,
             Err(e) => {
                 wlog!(Error, "pool", "session ended: {}", e);
-                if authorized {
+                if matches!(e, SessionError::Unauthorized(_)) {
+                    // not tried again with the same credentials
+                    End::Refused
+                } else if authorized {
                     End::HadWork
                 } else {
                     End::Failed
                 }
             }
         };
-        if choice == Choice::Primary && end == End::Failed {
+        if choice == Choice::Primary && matches!(end, End::Failed | End::Refused) {
             if let Err(e) = &outcome {
                 primary_error.clear();
                 let _ = write!(primary_error, "{e}");
@@ -438,12 +452,6 @@ pub async fn pool_task(
         SHARES.clear();
         CLEAN_JOBS.signal(());
         if matches!(outcome, Err(SessionError::Reconfigured)) {
-            failover.reset();
-            continue;
-        }
-        if matches!(outcome, Err(SessionError::Unauthorized(_))) {
-            // Section 2.1: do not retry with the same credentials; wait until settings change.
-            RECONNECT.wait().await;
             failover.reset();
             continue;
         }

@@ -26,6 +26,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   job when the pool changes the difficulty, a job that breaks the protocol's rules is refused, a
   malformed message ends the session, a payout address on another network than the pool's is
   refused, and the shares found while 16 await the pool's answer wait instead of being dropped.
+- Stratum Local: a pool that refuses the credentials is not tried again until the pool settings
+  change, and the fallback pool, when there is one, takes its place.
 
 ## 0.8.0 - 2026-12-10
 
