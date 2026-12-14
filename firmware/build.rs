@@ -7,7 +7,13 @@
 use std::{env, fs, path::Path};
 
 /// Files of `web/` served gzipped.
-const WEB_ASSETS: [&str; 4] = ["htmx.min.js", "style.css", "app.js", "recovery.html"];
+const WEB_ASSETS: [&str; 5] = [
+    "htmx.min.js",
+    "style.css",
+    "app.js",
+    "recovery.html",
+    "favicon.ico",
+];
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");

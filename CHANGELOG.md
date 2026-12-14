@@ -52,6 +52,7 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   showed `[object Object]`), and no longer lists a device twice under its name and its address.
 - SHA-256 runs on the chip's SHA accelerator: the firmware image is 57 KB smaller, and the
   Update page's Verify takes 0.8 s instead of 1.8 s.
+- The web interface has AxeOS's favicon (the browser asked for one and got a 404).
 
 ## 0.9.0 - 2026-12-14
 

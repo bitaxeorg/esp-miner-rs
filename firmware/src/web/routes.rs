@@ -122,6 +122,7 @@ fn route<'a, R: Read + 'a, W: ResponseWriter<Error = R::Error> + 'a>(
         ("GET", "/style.css") => Box::pin(reply(r, w, assets::style)),
         ("GET", "/app.js") => Box::pin(reply(r, w, assets::app)),
         ("GET", "/logo.svg") => Box::pin(reply(r, w, assets::logo)),
+        ("GET", "/favicon.ico") => Box::pin(reply(r, w, assets::favicon)),
         ("GET", "/fonts/Nippo-Regular.woff2") => Box::pin(reply(r, w, assets::font)),
         ("GET", "/recovery") => Box::pin(reply(r, w, assets::recovery)),
         // the pools by index
@@ -204,7 +205,7 @@ fn setup_route<'a, R: Read + 'a, W: ResponseWriter<Error = R::Error> + 'a>(
         ("GET", "/") => Box::pin(query(r, w, setup::show)),
         ("POST", "/") => Box::pin(form(r, w, setup::save)),
         ("GET", "/recovery") => Box::pin(reply(r, w, assets::recovery)),
-        ("GET", "/favicon.ico") => Box::pin(not_found(r, w)),
+        ("GET", "/favicon.ico") => Box::pin(reply(r, w, assets::favicon)),
         ("GET", _) => Box::pin(reply(r, w, || core::future::ready(setup::to_setup()))),
         _ => Box::pin(not_found(r, w)),
     }
