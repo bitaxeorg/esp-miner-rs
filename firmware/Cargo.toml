@@ -70,7 +70,7 @@ bt-hci = { version = "0.9", default-features = false, features = ["defmt"], opti
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "sha256"], optional = true }
 p384 = { version = "0.13", default-features = false, features = ["ecdsa", "sha384"], optional = true }
 rsa = { version = "0.9.9", default-features = false, features = ["sha2"], optional = true }
-sha2 = { version = "0.10", default-features = false, optional = true }
+sha2 = { version = "0.10", default-features = false, optional = true, features = ["force-soft-compact"] }
 emc2101 = { version = "4.2.0", default-features = false, optional = true, features = [
     "async",
     "defmt",
