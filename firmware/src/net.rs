@@ -45,6 +45,10 @@ static SCAN_REQUEST: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 static SCAN_RESULT: Signal<CriticalSectionRawMutex, Option<Vec<Network, SCAN_MAX>>> = Signal::new();
 /// Signaled when the station gets an address: the access point goes off.
 static STATION_UP: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// Signaled each time the station connects.
+static CONNECTED: Signal<CriticalSectionRawMutex, ()> = Signal::new();
+/// The longest the station's address is held back while the access point goes off.
+const SWITCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Tasks waiting on [`STATION_ADDRESS`].
 const STATION_WAITERS: usize = 3;
 /// The station's address, `None` without one. A stack keeps one waker for its configuration, so
@@ -221,15 +225,22 @@ pub async fn address_task(stack: Stack<'static>) {
     loop {
         let address = stack.config_v4().map(|c| c.address);
         if address != last {
-            last = address;
             if let Some(a) = address {
                 wlog!(Info, "wifi", "address {}", a);
+                if status::with(|s| s.ap_enabled) {
+                    // The access point goes off first: that restarts the radio, which drops the
+                    // station and its address. The address is given to the other tasks once the
+                    // station has connected again, so that no connection starts meanwhile.
+                    CONNECTED.reset();
+                    STATION_UP.signal(());
+                    let _ = with_timeout(SWITCH_TIMEOUT, CONNECTED.wait()).await;
+                    Timer::after(ADDRESS_CHECK).await;
+                    continue;
+                }
             }
+            last = address;
             status::update(|s| s.ipv4 = address);
             station.send(address);
-            if address.is_some() {
-                STATION_UP.signal(());
-            }
         }
         Timer::after(ADDRESS_CHECK).await;
     }
@@ -288,6 +299,7 @@ pub async fn connection_task(mut controller: WifiController<'static>, configured
                 retries = 0;
                 set_wifi_status("Connected!");
                 wlog!(Info, "wifi", "connected");
+                CONNECTED.signal(());
                 // Switching the access point changes the Wi-Fi mode, which restarts the radio:
                 // the station connects again, and that is not a disconnection.
                 let switched = loop {

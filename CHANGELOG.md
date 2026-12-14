@@ -37,6 +37,9 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   written, a few samples at a time, instead of being built whole in memory first: once the history
   was full, about 12 minutes after a start, the reply took up to 128 KiB, and a dashboard left open
   could restart the board on an out-of-memory panic.
+- The first pool session after a start no longer fails with `ConnectionReset`, 2 s lost: the pool
+  connects once the setup access point is off and the station has connected again (turning the
+  access point off restarts the radio).
 
 ## 0.9.0 - 2026-12-14
 
