@@ -2200,15 +2200,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "extensions_sv2"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46a995c8fc307081782555acc5814bbe3f3313d426614591a04f05b99251f923"
-dependencies = [
- "binary_sv2",
-]
-
-[[package]]
 name = "fans"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2628,15 +2619,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "job_declaration_sv2"
-version = "11.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a9682b1917e12ea6bd2a1c19b583664c93c309d341f6655c8b2fda1cd7ba0be0"
-dependencies = [
- "binary_sv2",
-]
-
-[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2801,7 +2783,6 @@ dependencies = [
  "heapless 0.9.3",
  "mining_sv2",
  "noise_sv2",
- "parsers_sv2",
  "qrcodegen-no-heap",
  "rand_core 0.6.4",
  "secp256k1",
@@ -2999,21 +2980,6 @@ dependencies = [
  "elliptic-curve",
  "primeorder",
  "sha2 0.10.9",
-]
-
-[[package]]
-name = "parsers_sv2"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d1a2b77ae198d8c3955e1b2aaed239243743920b4b6809f479c587a4d52c581"
-dependencies = [
- "binary_sv2",
- "common_messages_sv2",
- "extensions_sv2",
- "framing_sv2",
- "job_declaration_sv2",
- "mining_sv2",
- "template_distribution_sv2",
 ]
 
 [[package]]
@@ -3863,15 +3829,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
-]
-
-[[package]]
-name = "template_distribution_sv2"
-version = "8.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7599da308c9c40336a3b241ba97abc8e567182a93344f5415e4663fec6eb26f0"
-dependencies = [
- "binary_sv2",
 ]
 
 [[package]]

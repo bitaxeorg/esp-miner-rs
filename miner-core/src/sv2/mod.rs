@@ -19,26 +19,35 @@ pub mod work;
 
 use alloc::vec::Vec as AllocVec;
 
-use binary_sv2::{GetSize, Serialize, Str0255, B032, U256};
+use binary_sv2::{from_bytes, Deserialize, GetSize, Serialize, Str0255, B032, U256};
 use codec_sv2::{
     Decoded, Decrypted, Handshake, InitiatorSent, MessageFrame, NoiseDecoder, NoiseEncoder,
     TransportDecryptState, TransportEncryptState,
 };
 use common_messages_sv2::{
-    Protocol, SetupConnection, CHANNEL_BIT_SETUP_CONNECTION, MESSAGE_TYPE_SETUP_CONNECTION,
+    ChannelEndpointChanged, Protocol, Reconnect, SetupConnection, SetupConnectionError,
+    SetupConnectionSuccess, CHANNEL_BIT_SETUP_CONNECTION, MESSAGE_TYPE_CHANNEL_ENDPOINT_CHANGED,
+    MESSAGE_TYPE_RECONNECT, MESSAGE_TYPE_SETUP_CONNECTION, MESSAGE_TYPE_SETUP_CONNECTION_ERROR,
+    MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS,
 };
 use embedded_io_async::{Read, ReadReady, Write};
 use heapless::{String, Vec};
 use mining_sv2::{
-    OpenExtendedMiningChannel, OpenStandardMiningChannel, SubmitSharesExtended,
-    SubmitSharesStandard, CHANNEL_BIT_OPEN_EXTENDED_MINING_CHANNEL,
-    CHANNEL_BIT_OPEN_STANDARD_MINING_CHANNEL, CHANNEL_BIT_SUBMIT_SHARES_EXTENDED,
-    CHANNEL_BIT_SUBMIT_SHARES_STANDARD, MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL,
-    MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL, MESSAGE_TYPE_SUBMIT_SHARES_EXTENDED,
-    MESSAGE_TYPE_SUBMIT_SHARES_STANDARD,
+    CloseChannel, NewExtendedMiningJob, NewMiningJob, OpenExtendedMiningChannel,
+    OpenExtendedMiningChannelSuccess, OpenMiningChannelError, OpenStandardMiningChannel,
+    OpenStandardMiningChannelSuccess, SetExtranoncePrefix, SetNewPrevHash, SetTarget,
+    SubmitSharesError, SubmitSharesExtended, SubmitSharesStandard, SubmitSharesSuccess,
+    CHANNEL_BIT_OPEN_EXTENDED_MINING_CHANNEL, CHANNEL_BIT_OPEN_STANDARD_MINING_CHANNEL,
+    CHANNEL_BIT_SUBMIT_SHARES_EXTENDED, CHANNEL_BIT_SUBMIT_SHARES_STANDARD,
+    MESSAGE_TYPE_CLOSE_CHANNEL, MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH,
+    MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB, MESSAGE_TYPE_NEW_MINING_JOB,
+    MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL, MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS,
+    MESSAGE_TYPE_OPEN_MINING_CHANNEL_ERROR, MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL,
+    MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL_SUCCESS, MESSAGE_TYPE_SET_EXTRANONCE_PREFIX,
+    MESSAGE_TYPE_SET_TARGET, MESSAGE_TYPE_SUBMIT_SHARES_ERROR, MESSAGE_TYPE_SUBMIT_SHARES_EXTENDED,
+    MESSAGE_TYPE_SUBMIT_SHARES_STANDARD, MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS,
 };
 use noise_sv2::{Initiator, INITIATOR_EXPECTED_HANDSHAKE_MESSAGE_SIZE};
-use parsers_sv2::{CommonMessages, Mining};
 use rand_core::{CryptoRng, RngCore};
 
 use crate::{
@@ -61,6 +70,58 @@ const MIN_EXTRANONCE_SIZE: u16 = 4;
 const FIRST_MINING_MESSAGE_TYPE: u8 = 0x10;
 /// Request id of the channel opening.
 const OPEN_REQUEST_ID: u32 = 1;
+
+/// The messages a client acts on, as the pool sends them.
+enum Received<'a> {
+    SetupConnectionSuccess(SetupConnectionSuccess),
+    SetupConnectionError(SetupConnectionError<'a>),
+    Reconnect,
+    OpenStandardMiningChannelSuccess(OpenStandardMiningChannelSuccess<'a>),
+    OpenExtendedMiningChannelSuccess(OpenExtendedMiningChannelSuccess<'a>),
+    OpenMiningChannelError(OpenMiningChannelError<'a>),
+    NewMiningJob(NewMiningJob<'a>),
+    NewExtendedMiningJob(NewExtendedMiningJob<'a>),
+    SetNewPrevHash(SetNewPrevHash<'a>),
+    SetTarget(SetTarget<'a>),
+    SetExtranoncePrefix(SetExtranoncePrefix<'a>),
+    SubmitSharesSuccess(SubmitSharesSuccess),
+    SubmitSharesError(SubmitSharesError<'a>),
+    CloseChannel(CloseChannel<'a>),
+}
+
+impl<'a> Received<'a> {
+    /// Decodes a message of type `msg_type`; `None` for any other type, or a payload that does
+    /// not decode as its type.
+    fn decode(msg_type: u8, payload: &'a mut [u8]) -> Option<Self> {
+        fn de<'a, M: Deserialize<'a>>(payload: &'a mut [u8]) -> Option<M> {
+            from_bytes(payload).ok()
+        }
+        Some(match msg_type {
+            MESSAGE_TYPE_SETUP_CONNECTION_SUCCESS => Self::SetupConnectionSuccess(de(payload)?),
+            MESSAGE_TYPE_SETUP_CONNECTION_ERROR => Self::SetupConnectionError(de(payload)?),
+            MESSAGE_TYPE_RECONNECT => de::<Reconnect>(payload).map(|_| Self::Reconnect)?,
+            MESSAGE_TYPE_CHANNEL_ENDPOINT_CHANGED => {
+                de::<ChannelEndpointChanged>(payload).map(|_| Self::Reconnect)?
+            }
+            MESSAGE_TYPE_OPEN_STANDARD_MINING_CHANNEL_SUCCESS => {
+                Self::OpenStandardMiningChannelSuccess(de(payload)?)
+            }
+            MESSAGE_TYPE_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS => {
+                Self::OpenExtendedMiningChannelSuccess(de(payload)?)
+            }
+            MESSAGE_TYPE_OPEN_MINING_CHANNEL_ERROR => Self::OpenMiningChannelError(de(payload)?),
+            MESSAGE_TYPE_NEW_MINING_JOB => Self::NewMiningJob(de(payload)?),
+            MESSAGE_TYPE_NEW_EXTENDED_MINING_JOB => Self::NewExtendedMiningJob(de(payload)?),
+            MESSAGE_TYPE_MINING_SET_NEW_PREV_HASH => Self::SetNewPrevHash(de(payload)?),
+            MESSAGE_TYPE_SET_TARGET => Self::SetTarget(de(payload)?),
+            MESSAGE_TYPE_SET_EXTRANONCE_PREFIX => Self::SetExtranoncePrefix(de(payload)?),
+            MESSAGE_TYPE_SUBMIT_SHARES_SUCCESS => Self::SubmitSharesSuccess(de(payload)?),
+            MESSAGE_TYPE_SUBMIT_SHARES_ERROR => Self::SubmitSharesError(de(payload)?),
+            MESSAGE_TYPE_CLOSE_CHANNEL => Self::CloseChannel(de(payload)?),
+            _ => return None,
+        })
+    }
+}
 
 /// The kind of mining channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,12 +350,12 @@ impl<T: Read + ReadReady + Write> Client<T> {
         )
         .await?;
         let (msg_type, mut payload) = self.recv().await?;
-        match CommonMessages::try_from((msg_type, &mut payload[..])) {
-            Ok(CommonMessages::SetupConnectionSuccess(m)) => {
+        match Received::decode(msg_type, &mut payload[..]) {
+            Some(Received::SetupConnectionSuccess(m)) => {
                 self.version_rolling = m.flags & REQUIRES_FIXED_VERSION == 0;
                 Ok(())
             }
-            Ok(CommonMessages::SetupConnectionError(m)) => {
+            Some(Received::SetupConnectionError(m)) => {
                 Err(Error::SetupRejected(code(&m.error_code)))
             }
             _ => Err(Error::Unexpected(msg_type)),
@@ -339,8 +400,8 @@ impl<T: Read + ReadReady + Write> Client<T> {
         if msg_type < FIRST_MINING_MESSAGE_TYPE {
             return Err(Error::Unexpected(msg_type));
         }
-        match Mining::try_from((msg_type, &mut payload[..])) {
-            Ok(Mining::OpenStandardMiningChannelSuccess(m)) => {
+        match Received::decode(msg_type, &mut payload[..]) {
+            Some(Received::OpenStandardMiningChannelSuccess(m)) => {
                 self.opened(
                     m.channel_id,
                     m.group_channel_id,
@@ -350,7 +411,7 @@ impl<T: Read + ReadReady + Write> Client<T> {
                 );
                 Ok(())
             }
-            Ok(Mining::OpenExtendedMiningChannelSuccess(m)) => {
+            Some(Received::OpenExtendedMiningChannelSuccess(m)) => {
                 self.opened(
                     m.channel_id,
                     m.group_channel_id,
@@ -360,7 +421,7 @@ impl<T: Read + ReadReady + Write> Client<T> {
                 );
                 Ok(())
             }
-            Ok(Mining::OpenMiningChannelError(m)) => {
+            Some(Received::OpenMiningChannelError(m)) => {
                 Err(Error::ChannelRejected(code(&m.error_code)))
             }
             _ => Err(Error::Unexpected(msg_type)),
@@ -447,18 +508,12 @@ impl<T: Read + ReadReady + Write> Client<T> {
     }
 
     fn handle(&mut self, msg_type: u8, payload: &mut [u8]) -> Result<Option<Event>, Error> {
-        if msg_type < FIRST_MINING_MESSAGE_TYPE {
-            return Ok(match CommonMessages::try_from((msg_type, payload)) {
-                Ok(CommonMessages::Reconnect(_))
-                | Ok(CommonMessages::ChannelEndpointChanged(_)) => Some(Event::Reconnect),
-                _ => None,
-            });
-        }
-        let Ok(message) = Mining::try_from((msg_type, payload)) else {
+        let Some(message) = Received::decode(msg_type, payload) else {
             return Ok(None);
         };
         Ok(match message {
-            Mining::NewMiningJob(m) if self.ours(m.channel_id) => {
+            Received::Reconnect => Some(Event::Reconnect),
+            Received::NewMiningJob(m) if self.ours(m.channel_id) => {
                 let job = Job {
                     id: m.job_id,
                     version: m.version,
@@ -468,7 +523,7 @@ impl<T: Read + ReadReady + Write> Client<T> {
                 let active = self.work.new_job(job, m.ntime_start.as_ref().copied());
                 active.then_some(Event::Work { clean: false })
             }
-            Mining::NewExtendedMiningJob(m) if self.ours(m.channel_id) => {
+            Received::NewExtendedMiningJob(m) if self.ours(m.channel_id) => {
                 let job = Job {
                     id: m.job_id,
                     version: m.version,
@@ -482,7 +537,7 @@ impl<T: Read + ReadReady + Write> Client<T> {
                 let active = self.work.new_job(job, m.ntime_start.as_ref().copied());
                 active.then_some(Event::Work { clean: false })
             }
-            Mining::SetNewPrevHash(m) if self.ours(m.channel_id) => {
+            Received::SetNewPrevHash(m) if self.ours(m.channel_id) => {
                 let active = self.work.new_prev_hash(PrevHash {
                     job_id: m.job_id,
                     hash: u256(&m.prev_hash),
@@ -491,12 +546,12 @@ impl<T: Read + ReadReady + Write> Client<T> {
                 });
                 active.then_some(Event::Work { clean: true })
             }
-            Mining::SetTarget(m) if self.ours(m.channel_id) => {
+            Received::SetTarget(m) if self.ours(m.channel_id) => {
                 self.target = u256(&m.target);
                 self.work.set_difficulty(self.difficulty());
                 Some(Event::Difficulty(self.difficulty()))
             }
-            Mining::SetExtranoncePrefix(m) if self.ours(m.channel_id) => {
+            Received::SetExtranoncePrefix(m) if self.ours(m.channel_id) => {
                 self.extranonce_prefix =
                     Vec::from_slice(m.extranonce_prefix.as_bytes()).unwrap_or_default();
                 self.work
@@ -504,9 +559,9 @@ impl<T: Read + ReadReady + Write> Client<T> {
                     .is_some()
                     .then_some(Event::Work { clean: true })
             }
-            Mining::SubmitSharesSuccess(m) => Some(Event::Accepted(m.new_submits_accepted_count)),
-            Mining::SubmitSharesError(m) => Some(Event::Rejected(code(&m.error_code))),
-            Mining::CloseChannel(m) if self.ours(m.channel_id) => {
+            Received::SubmitSharesSuccess(m) => Some(Event::Accepted(m.new_submits_accepted_count)),
+            Received::SubmitSharesError(m) => Some(Event::Rejected(code(&m.error_code))),
+            Received::CloseChannel(m) if self.ours(m.channel_id) => {
                 return Err(Error::ChannelClosed(code(&m.reason_code)))
             }
             _ => None,
