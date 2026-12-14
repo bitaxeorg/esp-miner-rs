@@ -101,13 +101,18 @@ pub struct Config<'a> {
     pub device_id: &'a str,
 }
 
-/// Decodes an authority public key given in base58 (as pools publish it).
+/// Decodes an authority public key given in base58 (as pools publish it): base58check of its
+/// version, 1 as two bytes little endian, and the x-only key, which must be on the curve.
 pub fn authority_key(base58: &str) -> Option<[u8; 32]> {
-    base58
-        .trim()
-        .parse::<key_utils::Secp256k1PublicKey>()
-        .ok()
-        .map(|k| k.into_bytes())
+    let (1, payload) = crate::address::base58check_decode(base58.trim())? else {
+        return None;
+    };
+    let [0, key @ ..] = payload.as_slice() else {
+        return None;
+    };
+    let key: [u8; 32] = key.try_into().ok()?;
+    secp256k1::XOnlyPublicKey::from_slice(&key).ok()?;
+    Some(key)
 }
 
 /// Error codes are kept up to this length.

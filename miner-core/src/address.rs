@@ -83,7 +83,7 @@ fn base58check(version: u8, payload: &[u8]) -> Option<String<ADDRESS_LEN>> {
 }
 
 /// The version and payload of a base58check text.
-fn base58check_decode(text: &str) -> Option<(u8, Vec<u8, 40>)> {
+pub(crate) fn base58check_decode(text: &str) -> Option<(u8, Vec<u8, 40>)> {
     let mut bytes: Vec<u8, 40> = Vec::new();
     for c in text.bytes() {
         let mut carry = BASE58.iter().position(|&b| b == c)? as u32;

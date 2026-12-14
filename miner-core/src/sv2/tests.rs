@@ -514,3 +514,62 @@ fn the_certificate_must_be_signed_by_the_authority_key_and_valid_now() {
     assert_eq!(later.err(), Some(Error::Handshake));
     pool.join().unwrap();
 }
+
+#[test]
+fn authority_key_decodes_as_key_utils() {
+    use bitcoin_hashes::sha256d;
+    // base58check of `data`
+    fn encode(data: &[u8]) -> std::string::String {
+        let mut full = data.to_vec();
+        full.extend_from_slice(&sha256d::Hash::hash(data).to_byte_array()[..4]);
+        let alphabet = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        let mut digits: std::vec::Vec<u8> = std::vec::Vec::new();
+        for &byte in &full {
+            let mut carry = u32::from(byte);
+            for d in digits.iter_mut() {
+                carry += u32::from(*d) << 8;
+                *d = (carry % 58) as u8;
+                carry /= 58;
+            }
+            while carry > 0 {
+                digits.push((carry % 58) as u8);
+                carry /= 58;
+            }
+        }
+        let mut out: std::string::String =
+            full.iter().take_while(|&&b| b == 0).map(|_| '1').collect();
+        out.extend(
+            digits
+                .iter()
+                .rev()
+                .map(|&d| char::from(alphabet[usize::from(d)])),
+        );
+        out
+    }
+    let theirs = |text: &str| {
+        text.trim()
+            .parse::<key_utils::Secp256k1PublicKey>()
+            .ok()
+            .map(|k| k.into_bytes())
+    };
+    let good = authority_key(AUTHORITY_PUBLIC_KEY).unwrap();
+    let mut texts = std::vec![
+        AUTHORITY_PUBLIC_KEY.into(),
+        OTHER_PUBLIC_KEY.into(),
+        std::format!(" {AUTHORITY_PUBLIC_KEY}\n"),
+        "not a key".into(),
+        std::string::String::new(),
+    ];
+    // version 2, the key shortened or lengthened, a point off the curve, a wrong checksum
+    texts.push(encode(&[&[2, 0][..], &good].concat()));
+    texts.push(encode(&[&[1, 0][..], &good[..31]].concat()));
+    texts.push(encode(&[&[1, 0][..], &good, &[0][..]].concat()));
+    texts.push(encode(&[&[1, 0][..], &[0xff; 32][..]].concat()));
+    let mut broken = AUTHORITY_PUBLIC_KEY.as_bytes().to_vec();
+    broken[10] = if broken[10] == b'a' { b'b' } else { b'a' };
+    texts.push(std::string::String::from_utf8(broken).unwrap());
+    for text in &texts {
+        assert_eq!(authority_key(text), theirs(text), "{text:?}");
+    }
+    assert!(authority_key(&texts[0]).is_some() && authority_key(&texts[1]).is_some());
+}

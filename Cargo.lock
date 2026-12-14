@@ -575,6 +575,7 @@ dependencies = [
  "qrcodegen-no-heap",
  "rand",
  "rand_core",
+ "secp256k1",
  "serde",
  "serde-json-core",
  "serde_json",

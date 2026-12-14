@@ -20,12 +20,12 @@ embedded-bitcoin-rpc = "0.1"
 embedded-io-async = "0.7"
 framing_sv2 = { version = "9.0", default-features = false }
 heapless = { version = "0.9.3", default-features = false, features = ["serde"] }
-key-utils = { version = "1.2", default-features = false }
 mining_sv2 = { version = "13.0", default-features = false }
 noise_sv2 = { version = "2.1", default-features = false }
 parsers_sv2 = { version = "0.7", default-features = false }
 qrcodegen-no-heap = "1.8.1"
 rand_core = "0.6"
+secp256k1 = { version = "0.28.2", default-features = false }
 serde = { version = "1.0.228", default-features = false, features = ["derive"] }
 serde-json-core = { version = "0.7.0", default-features = false }
 stratum-local = { version = "0.4.0", default-features = false, features = ["miner", "digest"] }
