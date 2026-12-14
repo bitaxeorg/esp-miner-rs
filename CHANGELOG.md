@@ -22,6 +22,10 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   1-hour ones read up to 0.8 % and 1.7 % low).
 - The dashboard chart no longer offers the series of a sensor the board lacks (ASIC Temp 2, VR
   Temp, Fan 2 RPM), which it drew at 0 while the statistics are off.
+- A Stratum V1 pool that says nothing for 30 s before its first job, or for 3 minutes after, or
+  that refuses `mining.configure`, `subscribe` or `authorize`, ends the session at once (it held
+  up to 5 minutes before), so the fallback pool takes over sooner; a session counts as working for
+  the failover from its first job, as ESP-Miner's (#2164).
 
 ## 0.9.0 - 2026-12-14
 

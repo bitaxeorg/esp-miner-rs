@@ -72,6 +72,10 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const IDLE_POLL: Duration = Duration::from_millis(10);
 /// A silent pool connection is dropped after this long.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(300);
+/// A Stratum V1 session ends when its pool says nothing for this long before its first job,
+const SETUP_SILENCE: Duration = Duration::from_secs(30);
+/// or for this long after it.
+const WORK_SILENCE: Duration = Duration::from_secs(180);
 const SOCKET_KEEP_ALIVE: Duration = Duration::from_secs(60);
 
 /// The Stratum V1 client, over TCP or TLS. A pool paying many addresses in its coinbase sends
@@ -137,6 +141,10 @@ pub(crate) enum SessionError {
     NetworkMismatch,
     /// The Stratum Local payout address is not an address.
     PayoutAddress,
+    /// The Stratum V1 pool said nothing for this many seconds.
+    Silent(u64),
+    /// The Stratum V1 pool refused a request of the session's setup: which, and why.
+    SetupRefused(&'static str, String<48>),
 }
 
 impl SessionError {
@@ -185,6 +193,10 @@ impl defmt::Format for SessionError {
                 defmt::write!(fmt, "payout address does not match the server's network")
             }
             Self::PayoutAddress => defmt::write!(fmt, "invalid payout address"),
+            Self::Silent(s) => defmt::write!(fmt, "the pool said nothing for {} s", s),
+            Self::SetupRefused(request, why) => {
+                defmt::write!(fmt, "the pool refused {}: {}", request, why.as_str())
+            }
         }
     }
 }
@@ -221,6 +233,8 @@ impl core::fmt::Display for SessionError {
                 f.write_str("payout address does not match the server's network")
             }
             Self::PayoutAddress => f.write_str("invalid payout address"),
+            Self::Silent(s) => write!(f, "the pool said nothing for {s} s"),
+            Self::SetupRefused(request, why) => write!(f, "the pool refused {request}: {why}"),
         }
     }
 }
@@ -384,6 +398,8 @@ pub async fn pool_task(
                 s.primary_pool_error.clear();
             }
         });
+        // whether the session got going, for the failover: authorized, or a first job on
+        // Stratum V1
         let mut authorized = false;
         let (rx, tx) = (&mut rx_buf[..], &mut tx_buf[..]);
         let session = async {
@@ -540,10 +556,11 @@ fn stored_certificates(slot: usize) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
     miner_core::pem::certificates(&stored_certificate(slot))
 }
 
-/// Runs one session, until the connection fails or the client can't send. A pool message the
-/// client can't parse is dropped, and the session goes on. With `stratumTLS`, over TLS: checked
-/// against the common certificate authorities (1), or the certificates of the pool's
-/// `stratumCert` (2, from settings slot `slot`).
+/// Runs one session, until the connection fails, the client can't send, the pool refuses its
+/// setup or stays silent. A pool message the client can't parse is dropped, and the session goes
+/// on. `had_work` is set at the pool's first job. With `stratumTLS`, over TLS: checked against
+/// the common certificate authorities (1), or the certificates of the pool's `stratumCert` (2,
+/// from settings slot `slot`).
 async fn session(
     stack: Stack<'_>,
     rx_buf: &mut [u8],
@@ -551,7 +568,7 @@ async fn session(
     pool: &PoolConfig,
     slot: usize,
     psram: Option<&mut [u8]>,
-    authorized: &mut bool,
+    had_work: &mut bool,
 ) -> Result<Infallible, SessionError> {
     let user = String::<64>::try_from(pool.user.as_str()).map_err(|_| SessionError::Credentials)?;
     let password =
@@ -571,17 +588,11 @@ async fn session(
     }
     let socket = connect(stack, rx_buf, tx_buf, pool).await?;
     if pool.tls == 0 {
-        return run(
-            new_client(Sniff::new(socket)),
-            pool,
-            &credentials,
-            authorized,
-        )
-        .await;
+        return run(new_client(Sniff::new(socket)), pool, &credentials, had_work).await;
     }
     #[cfg(feature = "tls")]
     {
-        tls_session(socket, pool, &custom, psram, &credentials, authorized).await
+        tls_session(socket, pool, &custom, psram, &credentials, had_work).await
     }
     #[cfg(not(feature = "tls"))]
     {
@@ -598,7 +609,7 @@ async fn tls_session(
     custom: &[alloc::vec::Vec<u8>],
     psram: Option<&mut [u8]>,
     credentials: &(String<64>, String<64>),
-    authorized: &mut bool,
+    had_work: &mut bool,
 ) -> Result<Infallible, SessionError> {
     let roots: alloc::vec::Vec<&[u8]> = if pool.tls == 2 {
         custom.iter().map(|c| c.as_slice()).collect()
@@ -611,18 +622,45 @@ async fn tls_session(
         .await
         .map_err(SessionError::Tls)?;
     wlog!(Info, "pool", "TLS session open");
-    run(
-        new_client(Sniff::new(stream)),
-        pool,
-        credentials,
-        authorized,
-    )
-    .await
+    run(new_client(Sniff::new(stream)), pool, credentials, had_work).await
 }
 
 /// The reason of the last failed answer of the pool.
 static LAST_ERROR: Mutex<CriticalSectionRawMutex, core::cell::RefCell<Option<String<48>>>> =
     Mutex::new(core::cell::RefCell::new(None));
+
+/// When the pool last sent something.
+static LAST_HEARD: Mutex<CriticalSectionRawMutex, Cell<Instant>> =
+    Mutex::new(Cell::new(Instant::from_ticks(0)));
+
+/// The setup request of a Stratum V1 session whose answer is awaited: each answer brings the
+/// next request, so a failed answer during the setup is this one's.
+#[derive(Clone, Copy, PartialEq)]
+enum Setup {
+    Configure,
+    Subscribe,
+    Authorize,
+    Done,
+}
+
+impl Setup {
+    fn after(self, msg: &Message) -> Self {
+        match msg {
+            Message::Configured => Self::Subscribe,
+            Message::Connected => Self::Authorize,
+            Message::Authorized => Self::Done,
+            _ => self,
+        }
+    }
+
+    fn request(self) -> &'static str {
+        match self {
+            Self::Configure => "mining.configure",
+            Self::Subscribe => "mining.subscribe",
+            Self::Authorize | Self::Done => "mining.authorize",
+        }
+    }
+}
 
 /// The pool connection, its lines read on the way for what the Stratum client doesn't report:
 /// the reason of a failed answer, and the pool's message for the user (its banner).
@@ -685,6 +723,9 @@ impl<C: embedded_io_async::ErrorType> embedded_io_async::ErrorType for Sniff<C> 
 impl<C: embedded_io_async::Read> embedded_io_async::Read for Sniff<C> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
         let n = self.inner.read(buf).await?;
+        if n > 0 {
+            LAST_HEARD.lock(|h| h.set(Instant::now()));
+        }
         self.see(&buf[..n]);
         Ok(n)
     }
@@ -706,15 +747,22 @@ impl<C: embedded_io_async::Write> embedded_io_async::Write for Sniff<C> {
     }
 }
 
-/// The Stratum V1 session over an open connection.
+/// The Stratum V1 session over an open connection. It ends when the pool refuses `configure`,
+/// `subscribe` or `authorize`, or says nothing for `SETUP_SILENCE` before its first job
+/// (`had_work` then set) and `WORK_SILENCE` after it.
 async fn run<
     C: embedded_io_async::Read + embedded_io_async::ReadReady + embedded_io_async::Write,
 >(
     mut client: alloc::boxed::Box<StratumClient<C>>,
     pool: &PoolConfig,
     credentials: &(String<64>, String<64>),
-    authorized: &mut bool,
+    had_work: &mut bool,
 ) -> Result<Infallible, SessionError> {
+    let mut setup = Setup::Configure;
+    let mut authorized = false;
+    let mut silence = SETUP_SILENCE;
+    LAST_ERROR.lock(|e| *e.borrow_mut() = None);
+    LAST_HEARD.lock(|h| h.set(Instant::now()));
     client.enable_software_rolling(false, true, false);
     // no version rolling until the pool grants a mask
     VERSION_MASK.lock(|m| m.set(0));
@@ -745,10 +793,15 @@ async fn run<
         match client.poll_message().await {
             Ok(Some(msg)) => {
                 busy = true;
+                setup = setup.after(&msg);
+                if matches!(msg, Message::Work { .. }) {
+                    *had_work = true;
+                    silence = WORK_SILENCE;
+                }
                 handle_message(
                     &mut client,
                     msg,
-                    authorized,
+                    &mut authorized,
                     credentials,
                     &mut submitted,
                     &mut work_difficulty,
@@ -763,7 +816,15 @@ async fn run<
                 warn!("pool message dropped: {}", e);
             }
         }
-        if *authorized {
+        if setup != Setup::Done {
+            if let Some(why) = LAST_ERROR.lock(|e| e.borrow_mut().take()) {
+                return Err(SessionError::SetupRefused(setup.request(), why));
+            }
+        }
+        if LAST_HEARD.lock(Cell::get).elapsed() >= silence {
+            return Err(SessionError::Silent(silence.as_secs()));
+        }
+        if authorized {
             while let Ok(share) = SHARES.try_receive() {
                 busy = true;
                 client
@@ -805,7 +866,7 @@ async fn run<
             }
         }
         if !busy {
-            if *authorized {
+            if authorized {
                 select(Timer::after(IDLE_POLL), SHARES.ready_to_receive()).await;
             } else {
                 // shares wait for the authorization: waiting on them would not yield

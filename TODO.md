@@ -3,8 +3,8 @@
 ## ESP-Miner: what changed on its `master` since the compatibility commit
 
 esp-miner-rs follows ESP-Miner `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4;
-the `ESP-Miner compatibility` line of `CHANGELOG.md`). Checked on 2026-12-09 up to `9202991`
-(2026-12-08, 46 commits, none released yet: the next release is v2.16.0):
+the `ESP-Miner compatibility` line of `CHANGELOG.md`). Checked on 2026-12-14 up to `89638f3`
+(2026-12-11, 50 commits, none released yet: the next release is v2.16.0):
 
 - **Pool order** (#2062): the slots are the priority, slot 0 the primary and slot 1 the fallback;
   `prim_idx`/`sec_idx` are migrated at boot (the pools reordered) and erased, and the API has no
@@ -20,7 +20,14 @@ the `ESP-Miner compatibility` line of `CHANGELOG.md`). Checked on 2026-12-09 up 
   timeouts (#2093), the chips' difficulty simplified (#2036).
 - **Stratum**: large SV2 coinbases (#2107), coinbases with very many payouts streamed (#2088);
   BIP 320 rolled version masking (#2041) and SV2 certificate dates against an NTP clock (#2061),
-  esp-miner-rs already did.
+  esp-miner-rs already did; SV2 broadcasts to group channel 0 accepted (#2168), as esp-miner-rs
+  (`sv2::Client::ours`).
+- **TLS roots** (#2042): ESP-Miner pins curl's Mozilla store of 2026-10-20 (118 roots) after the
+  eMudhra incident (compromised intermediate keys), without `emSign ECC Root CA - G3` and
+  `AAA Certificate Services`. Nothing to do: the 15 roots of `firmware/certs/` are all in that
+  store, neither removed one among them, and the incident's 12 published chains (ESP-Miner's
+  `certificates/test/`) all fail `openssl verify` against them, their issuers (AAA Certificate
+  Services, emSign Root TLS CA - G3) being no root of ours. The CI moved to ESP-IDF 6.1 (#2175).
 - **Other**: mining stopped when the ASIC temperature sensor stops answering (#2058, as
   esp-miner-rs since `bb524c8`), SNTP before Wi-Fi for DHCP option 42 (#2134).
 
