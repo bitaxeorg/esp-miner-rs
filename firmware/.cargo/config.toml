@@ -4,6 +4,8 @@ runner = [
   "probe-rs",
   "run",
   "--idf-partition-table=partitions.csv",
+  # the flash is erased by 64 KiB sectors: write back what they held beside the images (the NVS)
+  "--restore-unwritten",
   "--log-format={{t:dimmed} [{L:bold}]} {s}  {{c} {ff}:{l:1}%dimmed}",
 ]
 
