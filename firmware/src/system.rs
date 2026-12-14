@@ -209,10 +209,15 @@ static PSRAM_IN_USE: AtomicBool = AtomicBool::new(false);
 
 /// The PSRAM the heap takes after its internal RAM: the Bluetooth controller of the setup service
 /// leaves the internal RAM a few KiB, which a page of the web interface or a change of the
-/// settings outgrows.
-const PSRAM_HEAP: usize = 256 * 1024;
+/// settings outgrows; the web connections' buffers take 72 KiB of it.
+const PSRAM_HEAP: usize = 384 * 1024;
 /// The PSRAM the heap took: [`PSRAM_HEAP`], or 0 without PSRAM.
 static PSRAM_HEAP_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the heap has a PSRAM part.
+pub fn psram_heap() -> bool {
+    PSRAM_HEAP_SIZE.load(Ordering::Relaxed) > 0
+}
 
 /// Gives the heap the start of `psram`, tried after the internal RAM; returns the rest.
 pub fn add_psram_heap(psram: Option<&'static mut [u8]>) -> Option<&'static mut [u8]> {

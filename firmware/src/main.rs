@@ -342,7 +342,7 @@ async fn main(spawner: Spawner) -> ! {
         config,
         // web tasks, pool, Bitcoin node (DATUM), primary pool check, DHCP, DNS, mDNS, SNTP, debug
         // report, release download
-        mk_static!(StackResources<13>, StackResources::<13>::new()),
+        mk_static!(StackResources<17>, StackResources::<17>::new()),
         seed,
     );
     let ap_config = embassy_net::Config::ipv4_static(embassy_net::StaticConfigV4 {
@@ -369,7 +369,12 @@ async fn main(spawner: Spawner) -> ! {
 
     // web interface, on the station and on the access point
     let app = mk_static!(picoserve::AppRouter<web::App>, web::App.build_app());
-    for id in 0..web::STATION_TASKS {
+    let station_tasks = if system::psram_heap() {
+        web::STATION_TASKS
+    } else {
+        web::STATION_TASKS_WITHOUT_PSRAM
+    };
+    for id in 0..station_tasks {
         spawner.spawn(web::station_task(id, stack, app).unwrap());
     }
     let setup = mk_static!(

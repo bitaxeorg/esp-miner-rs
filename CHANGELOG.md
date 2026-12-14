@@ -45,6 +45,9 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   Verify computes the image's hash once and keeps it.
 - A pool session over TLS no longer overflows the stack, which froze the board once the pool's
   certificate was checked.
+- The web interface serves 8 connections at once instead of 4 and closes idle ones sooner:
+  AxeOS's swarm, its Edit above all, and several open pages were refused a connection once the
+  four were taken.
 
 ## 0.9.0 - 2026-12-14
 

@@ -10,6 +10,7 @@ mod setup;
 mod ws;
 pub mod www;
 
+use alloc::boxed::Box;
 use core::fmt::Write;
 
 use defmt::{debug, warn};
@@ -20,8 +21,10 @@ use picoserve::{AppBuilder, AppRouter, Router};
 
 pub use api::{restart_soon, restart_task};
 
-/// Connections served at once on the station, and on the setup access point.
-pub const STATION_TASKS: usize = 4;
+/// Connections served at once on the station, with PSRAM to hold them and without, and on the
+/// setup access point. A connection that finds every task busy is refused.
+pub const STATION_TASKS: usize = 8;
+pub const STATION_TASKS_WITHOUT_PSRAM: usize = 4;
 pub const AP_TASKS: usize = 1;
 const PORT: u16 = 80;
 const TCP_BUFFER: usize = 1024;
@@ -73,8 +76,10 @@ impl AppBuilder for SetupApp {
 }
 
 static CONFIG: picoserve::Config = picoserve::Config::new(picoserve::Timeouts {
-    start_read_request: picoserve::time::Duration::from_secs(5),
-    persistent_start_read_request: picoserve::time::Duration::from_secs(5),
+    // a connection holds its task while it waits for a request: an idle one is closed soon, so
+    // that the tasks stay free for the next connections
+    start_read_request: picoserve::time::Duration::from_secs(2),
+    persistent_start_read_request: picoserve::time::Duration::from_secs(1),
     // the whole request, body included: a firmware upload takes about a minute over Wi-Fi (a
     // stalled connection is still dropped after the socket's inactivity timeout)
     read_request: picoserve::time::Duration::from_secs(300),
@@ -128,12 +133,21 @@ async fn serve<A: AppBuilder>(
     }
 }
 
+// The connections' buffers and state in PSRAM when there is some: a task's future in the
+// internal RAM would be the main stack's.
+
 #[embassy_executor::task(pool_size = STATION_TASKS)]
 pub async fn station_task(id: usize, stack: Stack<'static>, app: &'static AppRouter<App>) -> ! {
-    serve::<App>(id, stack, app, false).await
+    Box::into_pin(crate::system::boxed_external(|| {
+        serve::<App>(id, stack, app, false)
+    }))
+    .await
 }
 
 #[embassy_executor::task(pool_size = AP_TASKS)]
 pub async fn ap_task(id: usize, stack: Stack<'static>, app: &'static AppRouter<SetupApp>) -> ! {
-    serve::<SetupApp>(id, stack, app, true).await
+    Box::into_pin(crate::system::boxed_external(|| {
+        serve::<SetupApp>(id, stack, app, true)
+    }))
+    .await
 }
