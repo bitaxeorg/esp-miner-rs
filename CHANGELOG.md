@@ -33,6 +33,10 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - A best nonce whose job ID or extranonce2 is longer than 31 characters is kept with their first
   31, the most ESP-Miner reads; a job ID longer than 32 was stored empty, and either field of
   32 characters made the entry unreadable by ESP-Miner.
+- The statistics history (`/api/system/statistics`, the dashboard's chart) is sent as it is
+  written, a few samples at a time, instead of being built whole in memory first: once the history
+  was full, about 12 minutes after a start, the reply took up to 128 KiB, and a dashboard left open
+  could restart the board on an out-of-memory panic.
 
 ## 0.9.0 - 2026-12-14
 

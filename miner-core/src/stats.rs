@@ -289,26 +289,113 @@ impl<const N: usize> StatsRing<N> {
         columns: &[Column],
         now_ms: u32,
     ) {
-        let selected = |c: &Column| columns.is_empty() || columns.contains(c);
-        json.begin_object().field_num("currentTimestamp", now_ms);
-        json.key("labels").begin_array();
-        for c in Column::ALL.iter().filter(|c| selected(c)) {
-            json.str(c.name());
-        }
-        json.str("timestamp").end_array();
-        json.key("statistics").begin_array();
+        begin_json(json, columns, now_ms);
         for index in 0..self.len {
-            json.begin_array();
-            for c in Column::ALL.iter().filter(|c| selected(c)) {
-                match c.decode(self.samples[index][*c as usize]) {
-                    None => json.null(),
-                    Some(v) if c.integer() => json.num(v as i64),
-                    Some(v) => json.fixed(v.into(), 2),
-                };
-            }
-            json.num(self.timestamps[index]).end_array();
+            self.sample(index).write_json(json, columns);
         }
-        json.end_array().end_object();
+        end_json(json);
+    }
+
+    fn sample(&self, index: usize) -> Sample {
+        Sample {
+            timestamp_ms: self.timestamps[index],
+            raw: self.samples[index],
+        }
+    }
+}
+
+/// Whether the API gives `column`: the selected ones, all when none is.
+fn selected(columns: &[Column], column: Column) -> bool {
+    columns.is_empty() || columns.contains(&column)
+}
+
+/// Writes the start of the statistics API object, up to its samples: the selected columns (all
+/// when none) and the time of the request. The samples follow ([`Sample::write_json`]), then
+/// [`end_json`].
+pub fn begin_json<W: core::fmt::Write>(json: &mut JsonWriter<W>, columns: &[Column], now_ms: u32) {
+    json.begin_object().field_num("currentTimestamp", now_ms);
+    json.key("labels").begin_array();
+    for c in Column::ALL.into_iter().filter(|c| selected(columns, *c)) {
+        json.str(c.name());
+    }
+    json.str("timestamp").end_array();
+    json.key("statistics").begin_array();
+}
+
+/// Writes the end of the statistics API object, after its samples.
+pub fn end_json<W: core::fmt::Write>(json: &mut JsonWriter<W>) {
+    json.end_array().end_object();
+}
+
+/// One sample as kept: when it was taken and its values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sample {
+    pub timestamp_ms: u32,
+    raw: [u16; COLUMNS],
+}
+
+impl Default for Sample {
+    fn default() -> Self {
+        Self {
+            timestamp_ms: 0,
+            raw: [u16::MAX; COLUMNS],
+        }
+    }
+}
+
+impl Sample {
+    /// Writes the sample as a row of the statistics API: the selected columns (all when none),
+    /// then its time. At most 190 bytes.
+    pub fn write_json<W: core::fmt::Write>(&self, json: &mut JsonWriter<W>, columns: &[Column]) {
+        json.begin_array();
+        for c in Column::ALL.into_iter().filter(|c| selected(columns, *c)) {
+            match c.decode(self.raw[c as usize]) {
+                None => json.null(),
+                Some(v) if c.integer() => json.num(v as i64),
+                Some(v) => json.fixed(v.into(), 2),
+            };
+        }
+        json.num(self.timestamp_ms).end_array();
+    }
+}
+
+/// A reading of a [`StatsRing`] a few samples at a time, the ring free to change between them:
+/// each step gives samples taken after those already given and no later than the reading's time,
+/// oldest first.
+pub struct Reader {
+    now_ms: u32,
+    /// The age of the last sample given, at the reading's time.
+    last_age: u32,
+}
+
+impl Reader {
+    /// A reading at `now_ms`, the clock of the samples' timestamps.
+    pub const fn new(now_ms: u32) -> Self {
+        Self {
+            now_ms,
+            last_age: u32::MAX,
+        }
+    }
+
+    /// Copies the next samples into `out`, and returns how many; 0 when none is left.
+    ///
+    /// Ages are taken from the reading's time, so a sample taken after it looks older than any
+    /// other (its age wraps): it ends the samples given.
+    pub fn next<const N: usize>(&mut self, ring: &StatsRing<N>, out: &mut [Sample]) -> usize {
+        let age = |i: usize| self.now_ms.wrapping_sub(ring.timestamps[i]);
+        let Some(start) = (0..ring.len).find(|&i| age(i) < self.last_age) else {
+            return 0;
+        };
+        let mut given = 0;
+        for i in start..ring.len {
+            if given == out.len() || age(i) >= self.last_age {
+                break;
+            }
+            out[given] = ring.sample(i);
+            self.last_age = age(i);
+            given += 1;
+        }
+        given
     }
 }
 
@@ -429,5 +516,127 @@ mod tests {
         );
         assert_eq!(Column::from_name("fan2Rpm"), Some(Column::Fan2Rpm));
         assert_eq!(Column::from_name("bogus"), None);
+    }
+
+    /// The statistics document read through a [`Reader`] `batch` samples at a time, the output
+    /// taken out of the writer after each sample.
+    fn in_pieces<const N: usize>(ring: &StatsRing<N>, batch: usize, now: u32) -> String {
+        let mut whole = String::new();
+        let mut json = JsonWriter::new(String::new());
+        begin_json(&mut json, &[], now);
+        let mut reader = Reader::new(now);
+        let mut samples = [Sample::default(); 8];
+        loop {
+            let n = reader.next(ring, &mut samples[..batch]);
+            if n == 0 {
+                break;
+            }
+            for s in &samples[..n] {
+                s.write_json(&mut json, &[]);
+                whole.push_str(json.output());
+                json.output().clear();
+            }
+        }
+        end_json(&mut json);
+        whole.push_str(&json.finish().unwrap());
+        whole
+    }
+
+    #[test]
+    fn json_in_pieces_is_the_whole_document() {
+        let ring_of = |count: u32| {
+            let mut ring = StatsRing::<10>::new();
+            for i in 1..=count {
+                ring.push(1000 * i, &values(400.0 + i as f32, Some(55.5), -60.0));
+            }
+            ring
+        };
+        let whole = |ring: &StatsRing<10>, now| {
+            let mut json = JsonWriter::new(String::new());
+            ring.write_json(&mut json, &[], now);
+            json.finish().unwrap()
+        };
+        let ring = ring_of(10);
+        for batch in [1, 3, 8] {
+            assert_eq!(in_pieces(&ring, batch, 10_000), whole(&ring, 10_000));
+            // the sample taken after the reading's time is left out
+            assert_eq!(in_pieces(&ring, batch, 9500), whole(&ring_of(9), 9500));
+            assert_eq!(in_pieces(&ring_of(0), batch, 7), whole(&ring_of(0), 7));
+        }
+    }
+
+    #[test]
+    fn reader_follows_a_ring_that_changes() {
+        let span = 60_000;
+        let mut ring = StatsRing::<16>::new();
+        let mut t = 0;
+        for _ in 0..40 {
+            t += 1000;
+            ring.push_thinned(t, &values(500.0, None, -60.0), span);
+        }
+        let now = t;
+        let oldest = ring.series(Column::Hashrate).next().unwrap().0;
+        let mut reader = Reader::new(now);
+        let mut given = std::vec::Vec::new();
+        let mut samples = [Sample::default(); 3];
+        loop {
+            let n = reader.next(&ring, &mut samples);
+            if n == 0 {
+                break;
+            }
+            given.extend(samples[..n].iter().map(|s| s.timestamp_ms));
+            // a sample a second meanwhile, the ring thinning out
+            t += 1000;
+            ring.push_thinned(t, &values(500.0, None, -60.0), span);
+        }
+        // in order, from the oldest, none taken after the reading's time (the newest at that
+        // time may be gone: the ring thins out where samples are densest)
+        assert!(given.windows(2).all(|w| w[0] < w[1]), "{given:?}");
+        assert_eq!(given.first(), Some(&oldest));
+        assert!(given.iter().all(|&g| g <= now), "{given:?}");
+        assert!(given.len() >= 8, "{given:?}");
+    }
+
+    #[test]
+    fn reader_across_the_clock_wrapping() {
+        let mut ring = StatsRing::<8>::new();
+        let times = [u32::MAX - 2500, u32::MAX - 1500, u32::MAX - 500, 499, 1499];
+        for t in times {
+            ring.push(t, &values(1.0, None, -60.0));
+        }
+        let mut reader = Reader::new(1000);
+        let mut samples = [Sample::default(); 8];
+        let n = reader.next(&ring, &mut samples);
+        let got: std::vec::Vec<u32> = samples[..n].iter().map(|s| s.timestamp_ms).collect();
+        assert_eq!(got, times[..4]);
+        assert_eq!(reader.next(&ring, &mut samples), 0);
+    }
+
+    #[test]
+    fn a_row_is_at_most_190_bytes() {
+        let mut widest = [Some(1e9f32); COLUMNS];
+        for c in [
+            Column::AsicTemp,
+            Column::AsicTemp2,
+            Column::VrTemp,
+            Column::WifiRssi,
+        ] {
+            widest[c as usize] = Some(-1e9);
+        }
+        let mut ring = StatsRing::<2>::new();
+        ring.push(u32::MAX - 1, &widest);
+        ring.push(u32::MAX, &widest);
+        let mut json = JsonWriter::new(String::new());
+        begin_json(&mut json, &[], u32::MAX);
+        let mut reader = Reader::new(u32::MAX);
+        let mut samples = [Sample::default(); 2];
+        assert_eq!(reader.next(&ring, &mut samples), 2);
+        samples[0].write_json(&mut json, &[]);
+        json.output().clear();
+        // the second row, with its comma
+        samples[1].write_json(&mut json, &[]);
+        let row = json.output().clone();
+        assert!(row.starts_with(",[65534.00,"), "{row}");
+        assert!(row.len() <= 190, "{} bytes: {row}", row.len());
     }
 }

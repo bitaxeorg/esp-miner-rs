@@ -13,7 +13,10 @@ use miner_core::{
 use picoserve::{
     io::Read,
     request::{Request, RequestParts},
-    response::{IntoResponse, ResponseWriter, StatusCode},
+    response::{
+        chunked::{ChunkWriter, ChunkedResponse, Chunks, ChunksWritten},
+        IntoResponse, ResponseWriter, StatusCode,
+    },
     routing::{Layer, Next, RequestHandlerService},
     ResponseSent,
 };
@@ -548,18 +551,70 @@ impl RequestHandlerService for Statistics {
                 }
             }
         }
-        let enabled = settings::with(|s| s.stats_frequency) != 0;
-        let mut out = String::with_capacity(2048);
-        let mut j = JsonWriter::new(&mut out);
-        let now = Instant::now().as_millis() as u32;
-        let written =
-            enabled && stats::with_ring(|ring| ring.write_json(&mut j, &columns, now)).is_some();
-        if !written {
-            miner_core::stats::StatsRing::<1>::new().write_json(&mut j, &columns, now);
-        }
-        let _ = j.finish();
+        let samples = StatsSamples {
+            columns,
+            enabled: settings::with(|s| s.stats_frequency) != 0,
+            now_ms: Instant::now().as_millis() as u32,
+        };
         let connection = request.body_connection.finalize().await?;
-        Reply::json(out).write_to(connection, response_writer).await
+        let response = ChunkedResponse::new(samples)
+            .into_response()
+            .with_headers(CORS_HEADERS);
+        response_writer.write_response(connection, response).await
+    }
+}
+
+/// The CORS headers of the API, for the replies that are not a [`Reply`].
+const CORS_HEADERS: [(&str, &str); 3] = [
+    ("Access-Control-Allow-Origin", "*"),
+    (
+        "Access-Control-Allow-Methods",
+        "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+    ),
+    ("Access-Control-Allow-Headers", "Content-Type"),
+];
+
+/// The statistics document, sent in chunks of about 1 KiB as it is written: the samples are
+/// copied a few at a time, the ring changing meanwhile ([`miner_core::stats::Reader`]).
+struct StatsSamples {
+    columns: heapless::Vec<Column, 19>,
+    enabled: bool,
+    now_ms: u32,
+}
+
+impl Chunks for StatsSamples {
+    fn content_type(&self) -> &'static str {
+        "application/json"
+    }
+
+    async fn write_chunks<W: picoserve::io::Write>(
+        self,
+        mut chunks: ChunkWriter<W>,
+    ) -> Result<ChunksWritten, W::Error> {
+        // a sample takes at most 190 bytes: the text is sent once past 800
+        let mut j = JsonWriter::new(heapless::String::<1024>::new());
+        miner_core::stats::begin_json(&mut j, &self.columns, self.now_ms);
+        let mut reader = miner_core::stats::Reader::new(self.now_ms);
+        let mut samples = [miner_core::stats::Sample::default(); 16];
+        loop {
+            let n = match self.enabled {
+                true => stats::with_ring(|ring| reader.next(ring, &mut samples)).unwrap_or(0),
+                false => 0,
+            };
+            if n == 0 {
+                break;
+            }
+            for sample in &samples[..n] {
+                sample.write_json(&mut j, &self.columns);
+                if j.output().len() > 800 {
+                    chunks.write_chunk(j.output().as_bytes()).await?;
+                    j.output().clear();
+                }
+            }
+        }
+        miner_core::stats::end_json(&mut j);
+        chunks.write_chunk(j.output().as_bytes()).await?;
+        chunks.finalize().await
     }
 }
 

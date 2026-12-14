@@ -30,6 +30,12 @@ impl<W: Write> JsonWriter<W> {
         self.result.map(|()| self.out)
     }
 
+    /// The output written so far, for a caller that sends it in pieces and empties it between
+    /// them.
+    pub fn output(&mut self) -> &mut W {
+        &mut self.out
+    }
+
     fn write(&mut self, args: fmt::Arguments) {
         if self.result.is_ok() {
             self.result = self.out.write_fmt(args);
