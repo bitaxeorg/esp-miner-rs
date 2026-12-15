@@ -9,8 +9,10 @@ use core::{
 };
 
 use bm13xx_asic::{
-    core_register::{CoreRegister, GoldTicketCnt, HashClockCounterV2, HashClockCtrlV2},
-    register::{CoreRegisterControl, Register, TicketMask},
+    core_register::{
+        ClockSelectCtrl, CoreRegister, GoldTicketCnt, HashClockCounterV2, HashClockCtrlV2,
+    },
+    register::{AutoWorkCfg, CoreRegisterControl, PLL1Parameter, Register, TicketMask},
     Asic,
 };
 use bm13xx_chain::{Baud, Chain, Sensor, SensorRead, HASHES_PER_COUNT, MAX_HASH_DOMAINS};
@@ -34,6 +36,7 @@ use miner_core::{
         self as cd, CoreReading, Diagnosis, End as DiagEnd, Phase as DiagPhase,
         Progress as DiagProgress,
     },
+    core_tune::Plan as TunePlan,
     coredump::{self, CoreScan},
     debug::Report,
     hashrate::{CounterMeter, DomainWatch, HashCounters, HashrateMeter},
@@ -46,7 +49,7 @@ use miner_core::{
 };
 
 use crate::{
-    board, cores, debug,
+    board, cores, coretune, debug,
     pool::{CLEAN_JOBS, JOBS, POOL_DIFFICULTY, SHARES, VERSION_MASK_REQUEST},
     power::{self, NEW_FREQUENCY, POWER_READY, RESTART_CHAIN},
     stats,
@@ -351,6 +354,7 @@ pub async fn asic_task(mut uart: AsicUart, mut reset: Output<'static>) {
             }
             let result = run_chain(&mut uart, &mut reset).await;
             CHIPS_RUNNING.store(false, Ordering::Relaxed);
+            coretune::set_applied(false);
             cores::interrupt(if result.is_err() {
                 "A chain error brought the chips up again"
             } else if power::mining() {
@@ -1031,6 +1035,9 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
     let mut next_status = Instant::now();
     // a core diagnosis, while one runs
     let mut diag: Option<Diag> = None;
+    // the slowed cores on the chips, and whether to look again at the plan for them
+    let mut tuned: Option<TunePlan> = None;
+    let mut retune = coretune::supported();
     // the chips' supply tiers (BM1370: one per hash domain), read one step at a time between the
     // loop's other work: the reading running, its chip and channel
     let tiers_read = reads_tiers();
@@ -1067,9 +1074,31 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                 }
                 _ => {}
             }
-        } else if ramp.is_none() && raised.is_none() && tier_read.is_none() {
+        } else if ramp.is_none() && tier_read.is_none() && (retune || coretune::take_changed()) {
+            retune = false;
+            let wanted = coretune::plan_for(frequency).await;
+            if wanted != tuned {
+                if let Some(plan) = tuned.take() {
+                    untune_cores(&mut chain, shared, &plan).await?;
+                }
+                if let Some(plan) = wanted {
+                    if tune_cores(&mut chain, shared, &model, &plan).await? {
+                        tuned = Some(plan);
+                    } else {
+                        untune_cores(&mut chain, shared, &plan).await?;
+                        coretune::pll_failed().await;
+                    }
+                }
+                coretune::set_applied(tuned.is_some());
+            }
+        }
+        if diag.is_none() && ramp.is_none() && raised.is_none() && tier_read.is_none() {
             if let Some(seconds) = cores::take_request() {
                 diag = start_diagnosis(&mut chain, shared, &model, seconds, frequency).await?;
+                if let (Some(dg), Some(plan)) = (diag.as_mut(), tuned.as_ref()) {
+                    dg.d.slowed_cores =
+                        plan.chips.iter().map(alloc::vec::Vec::len).sum::<usize>() as u32;
+                }
             }
         }
         #[cfg(feature = "lab")]
@@ -1119,6 +1148,11 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                         frequency,
                         target
                     );
+                    // the slowed cores follow PLL1, which the ramp leaves where it is
+                    if let Some(plan) = tuned.take() {
+                        untune_cores(&mut chain, shared, &plan).await?;
+                        coretune::set_applied(false);
+                    }
                     ramp = Some(Ramp {
                         target,
                         next: Instant::now(),
@@ -1190,6 +1224,7 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                     // changed again at the end of the ramp
                     NEW_FREQUENCY.signal(asked);
                 }
+                retune = coretune::supported();
             }
         }
         let (asics, interval) = (chain.asic_cnt, chain.asic_addr_interval);
@@ -1304,7 +1339,10 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
             if let Some((chip, domain, rates, chip_tiers)) = stopped {
                 let now_s = (Instant::now().as_secs() as u32).max(1);
                 let last = DOMAIN_RESTART_S.load(Ordering::Relaxed);
-                if last == 0 || now_s - last >= DOMAIN_RESTART_INTERVAL.as_secs() as u32 {
+                // slowed cores can starve another domain: the chain comes back without them
+                let dropped = tuned.is_some() && coretune::domain_stopped(chip, domain).await;
+                if dropped || last == 0 || now_s - last >= DOMAIN_RESTART_INTERVAL.as_secs() as u32
+                {
                     DOMAIN_RESTART_S.store(now_s, Ordering::Relaxed);
                     if chip_tiers.is_empty() {
                         wlog!(
@@ -1889,6 +1927,109 @@ async fn lab_command(
             return Err(LabError::Usage(
                 "w, r, cw, cr, clk, adc or sleep (see lab.rs)",
             ))
+        }
+    }
+    Ok(())
+}
+
+/// How long PLL1 takes to lock.
+const PLL_LOCK: Duration = Duration::from_millis(50);
+
+/// PLL1's parameter for `mhz` MHz, the chips' reference clock and PLL0's form, or `None` when no
+/// parameter gives it within 1 MHz or the chips have no clock per core.
+#[cfg(any(feature = "asic-bm1368", feature = "asic-bm1370"))]
+fn pll1_parameter(model: &board::Asic, mhz: f32) -> Option<u32> {
+    let mut pll = model.plls[0];
+    pll.set_frequency(model.input_clock_freq, 0, hertz(mhz), false);
+    let reached = pll.frequency(model.input_clock_freq, 0).to_kHz() as f32 / 1000.0;
+    ((reached - mhz).abs() < 1.0).then(|| pll.parameter_to_write())
+}
+
+#[cfg(not(any(feature = "asic-bm1368", feature = "asic-bm1370")))]
+fn pll1_parameter(_model: &board::Asic, _mhz: f32) -> Option<u32> {
+    None
+}
+
+/// Puts the cores of `plan` on PLL1, set to the plan's slower clock, each chip's `CLK_SEL` enable
+/// cleared so that the chip leaves them there. False when a chip's PLL1 does not lock.
+async fn tune_cores(
+    chain: &mut AsicChain<'_, '_, '_>,
+    shared: SharedUart<'_, '_>,
+    model: &board::Asic,
+    plan: &TunePlan,
+) -> Result<bool, ChainError> {
+    let Some(parameter) = pll1_parameter(model, plan.clock_mhz()) else {
+        return Ok(false);
+    };
+    let (asics, interval) = (chain.asic_cnt, chain.asic_addr_interval);
+    for (i, cores) in plan.chips.iter().enumerate().take(asics) {
+        if cores.is_empty() {
+            continue;
+        }
+        let chip = Destination::Chip((i * interval) as u8);
+        shared
+            .send(&Command::write_reg(PLL1Parameter::ADDR, parameter, chip))
+            .await?;
+        Timer::after(PLL_LOCK).await;
+        let locked = chain
+            .read_register(i, PLL1Parameter::ADDR)
+            .await?
+            .is_some_and(|v| v & (1 << 31) != 0);
+        let Some(auto) = chain.read_register(i, AutoWorkCfg::ADDR).await? else {
+            return Ok(false);
+        };
+        if !locked {
+            wlog!(
+                Warn,
+                "cores",
+                "chip {}: PLL1 did not lock at {} MHz",
+                i,
+                plan.clock_mhz()
+            );
+            return Ok(false);
+        }
+        let auto = AutoWorkCfg(auto).set_clk_sel_en(false).val();
+        shared
+            .send(&Command::write_reg(AutoWorkCfg::ADDR, auto, chip))
+            .await?;
+        for slowed in cores {
+            let mut clock = ClockSelectCtrl(0);
+            clock.set_clk_sel(1);
+            chain
+                .write_core_register(i, Some(slowed.core), clock)
+                .await?;
+        }
+    }
+    wlog!(
+        Info,
+        "cores",
+        "{} core(s) on PLL1 at {} MHz",
+        plan.chips.iter().map(alloc::vec::Vec::len).sum::<usize>(),
+        plan.clock_mhz()
+    );
+    Ok(true)
+}
+
+/// Takes every core of the chips of `plan` back to PLL0, each chip's `CLK_SEL` enable set again.
+async fn untune_cores(
+    chain: &mut AsicChain<'_, '_, '_>,
+    shared: SharedUart<'_, '_>,
+    plan: &TunePlan,
+) -> Result<(), ChainError> {
+    let (asics, interval) = (chain.asic_cnt, chain.asic_addr_interval);
+    for (i, cores) in plan.chips.iter().enumerate().take(asics) {
+        if cores.is_empty() {
+            continue;
+        }
+        chain
+            .write_core_register(i, None, ClockSelectCtrl(0))
+            .await?;
+        if let Some(auto) = chain.read_register(i, AutoWorkCfg::ADDR).await? {
+            let auto = AutoWorkCfg(auto).set_clk_sel_en(true).val();
+            let chip = Destination::Chip((i * interval) as u8);
+            shared
+                .send(&Command::write_reg(AutoWorkCfg::ADDR, auto, chip))
+                .await?;
         }
     }
     Ok(())

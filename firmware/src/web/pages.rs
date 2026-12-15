@@ -1492,8 +1492,24 @@ pub async fn cores() -> Reply {
              the median of its chip, and its clock off beyond {CLOCK_PERCENT} % of its chip's median.</div>\
              <div class='buttons'><button class='btn' type='submit' id='cd-start'>Start</button>\
              <button class='btn btn-danger hidden' type='button' id='cd-stop' onclick='coresStop()'>Stop</button></div>\
-             </form></div><div id='cd-result'></div>"
+             </form></div>"
         );
+        if crate::coretune::supported() {
+            use miner_core::core_tune::{MIN_TRIAL_S, STEP_MHZ};
+            let _ = write!(
+                out,
+                "<div class='card hidden' id='cd-tune'><h2>Weak Cores</h2>\
+                 <p class='muted'>A core in error at the chip's clock can find its hashes right a little slower. \
+                 The cores the last diagnosis found in error can run on a second clock {STEP_MHZ} MHz below the \
+                 chip's, with as many healthy cores slowed in each other hash domain: the hash domains are tiers of \
+                 the chip's supply in series, and a domain whose cores draw less takes voltage from the others. A \
+                 diagnosis then tries it, as long as the last one and at least {MIN_TRIAL_S} s: the slower clock is \
+                 kept when the chip's errors fall by a quarter and its nonces do not, undone otherwise, and dropped \
+                 if a hash domain stops. Kept, it is put back after each start of the chips, at the same frequency \
+                 only.</p><div class='cd-tune-body'></div></div>"
+            );
+        }
+        out.push_str("<div id='cd-result'></div>");
     })
 }
 

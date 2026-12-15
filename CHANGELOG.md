@@ -17,6 +17,13 @@ and the clients of the API (AxeOS, the swarm, apps) work with both.
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
 
+- Core Diagnosis, Weak Cores (the BM1368 and BM1370 boards): the cores the last diagnosis found in
+  error can run on a second clock 12.5 MHz below the chip's, with as many healthy cores slowed in
+  each other hash domain so that the domains' supply tiers stay balanced. A diagnosis tries it and
+  keeps it only when the chip's errors fall by a quarter and its nonces do not; a hash domain that
+  stops drops it. Kept, it comes back after each start of the chips at that frequency
+  (`POST /api/system/cores/tune` and `/untune`, `tuning` in `GET /api/system/cores`).
+
 ## 0.10.0 - 2026-12-15
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).

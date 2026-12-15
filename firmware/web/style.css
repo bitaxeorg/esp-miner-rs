@@ -490,6 +490,10 @@ body.dashboard-editing .dashboard [data-widget] { outline: 1px dashed var(--colo
 .cd-swatch.cd-slow { background: hsl(38, 85%, 40%); }
 .cd-swatch.cd-dead { background: #1f1f1f; border-color: #ef4444; }
 .cd-swatch.cd-clock { background: hsl(275, 50%, 45%); }
+.cd-grid .cd-slowed { stroke: #fff; stroke-width: 1; pointer-events: none; }
+.cd-grid .cd-slowed-weak { fill: #fff; }
+.cd-grid .cd-slowed-balance { fill: none; }
+.cd-proposal { margin-top: 0.75rem; }
 .cd-swatch.cd-noAnswer { border-style: dashed; }
 .cd-table-wrap { overflow-x: auto; }
 .cd-grid .axis-text { fill: var(--color-text-secondary); font-size: 12px; }

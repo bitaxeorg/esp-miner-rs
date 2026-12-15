@@ -17,6 +17,7 @@ use embassy_sync::{
 use esp_nvs::{Key, Nvs};
 use miner_core::{
     core_diag::{self as cd, CoreReading, Diagnosis, Phase, Progress, View},
+    core_tune::{self as ct, Tuning},
     json::JsonWriter,
 };
 
@@ -79,7 +80,11 @@ pub fn refusal() -> Option<&'static str> {
 
 /// Asks the ASIC task for a diagnosis, from a start request's JSON.
 pub fn start(body: &str) -> Result<u32, &'static str> {
-    let duration = cd::parse_start(body)?;
+    start_seconds(cd::parse_start(body)?)
+}
+
+/// Asks the ASIC task for a diagnosis of `duration` s.
+pub fn start_seconds(duration: u32) -> Result<u32, &'static str> {
     if let Some(reason) = refusal() {
         return Err(reason);
     }
@@ -148,9 +153,15 @@ pub async fn finish(mut diagnosis: Box<Diagnosis>) {
         diagnosis.nonces(),
         diagnosis.duration_ms / 1000
     );
+    crate::coretune::diagnosis_finished(&diagnosis).await;
     *RESULT.lock().await = Some(diagnosis);
     STATE.lock(|s| s.set((end, None)));
     done();
+}
+
+/// `f` of the last diagnosis, if any.
+pub async fn with_result<R>(f: impl FnOnce(Option<&Diagnosis>) -> R) -> R {
+    f(RESULT.lock().await.as_deref())
 }
 
 /// The asked or running diagnosis could not be made, for `reason`; the last one made stays.
@@ -162,6 +173,7 @@ pub async fn interrupt(reason: &'static str) {
     ASKED.store(0, Ordering::Release);
     STATE.lock(|s| s.set(("interrupted", Some(reason))));
     done();
+    crate::coretune::trial_interrupted().await;
 }
 
 /// Reads the last diagnosis from the NVS.
@@ -228,15 +240,24 @@ fn done() {
     BUSY.store(false, Ordering::Release);
 }
 
-/// The diagnosis as the API shows it (`miner_core::core_diag::write_json`).
+/// The diagnosis as the API shows it (`miner_core::core_diag::write_json`), with the slowed cores
+/// (`miner_core::core_tune::write_json`).
 pub async fn json() -> String {
+    let tuning = crate::coretune::current().await;
+    let tune_supported = crate::coretune::supported();
     let progress = PROGRESS.lock(Cell::get);
     let (ended, reason) = STATE.lock(Cell::get);
     let result = RESULT.lock().await;
     let state = if progress.is_some() { "running" } else { ended };
-    let mut out = String::with_capacity(result.as_ref().map_or(1024, |d| d.json_capacity()));
+    // what the last diagnosis would slow, while no plan holds
+    let proposal = (tune_supported && !tuning.as_ref().is_some_and(Tuning::active)).then(|| {
+        result
+            .as_deref()
+            .map_or(Err("No core diagnosis yet"), ct::plan)
+    });
+    let mut out = String::with_capacity(result.as_ref().map_or(1024, |d| d.json_capacity()) + 2048);
     let mut j = JsonWriter::new(&mut out);
-    cd::write_json(
+    cd::write_json_with(
         &mut j,
         &View {
             supported: supported(),
@@ -244,6 +265,17 @@ pub async fn json() -> String {
             reason,
             progress,
             result: result.as_deref(),
+        },
+        |j| {
+            ct::write_json(
+                j,
+                &ct::View {
+                    supported: tune_supported,
+                    tuning: tuning.as_ref(),
+                    proposal,
+                    applied: crate::coretune::applied(),
+                },
+            )
         },
     );
     let _ = j.finish();

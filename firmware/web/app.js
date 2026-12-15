@@ -1689,7 +1689,10 @@ function coresRender() {
       (cd.reason ? ": " + escapeHtml(cd.reason) : "") + "</div>";
   }
   status.innerHTML = html;
-  const shown = cd.state + "|" + running + "|" + (cd.result ? cd.result.duration + "/" + cd.result.nonces : "");
+  coresTune();
+  const t = cd.tuning;
+  const shown = cd.state + "|" + running + "|" + (cd.result ? cd.result.duration + "/" + cd.result.nonces : "") +
+    "|" + (t ? t.state + "/" + t.applied : "");
   if (shown !== coresDrawn) {
     coresDrawn = shown;
     coresDraw();
@@ -1709,7 +1712,8 @@ function coresDraw() {
   const title = cd.state === r.end ? "Result" : "Last result";
   let out = "<div class='card'><div class='card-title'>" + title + "</div><div class='cd-summary'>" +
     (r.at ? new Date(r.at * 1000).toLocaleString() + ": " : "") +
-    r.duration.toFixed(1) + " s at " + r.frequency + " MHz, " + r.nonces.toLocaleString() + " nonces counted." +
+    r.duration.toFixed(1) + " s at " + r.frequency + " MHz, " + r.nonces.toLocaleString() + " nonces counted" +
+    (r.slowedCores ? ", " + r.slowedCores + " core(s) slowed." : ".") +
     " <a href='/api/system/cores' download='core-diagnosis.json'>Download the data</a></div>";
   if (r.unattributed > 0 || r.droppedBytes > 0) {
     out += "<div class='message warn'>" + r.unattributed + " nonce(s) of no known core and " + r.droppedBytes +
@@ -1780,6 +1784,7 @@ function coresChip(r, chip, i, at) {
   const L = chip.tiers ? 200 : 150, cw = 22, ch = 26, gap = 2;
   const W = L + per * cw, H = chip.domains * (ch + gap);
   const colour = coresColourOf(chip, at, coresShare(r));
+  const slowed = coresSlowed();
   let svg = "<div class='at-map-wrap'><svg class='cd-grid' viewBox='0 0 " + W + " " + H + "' width='" + W + "' height='" + H + "'>";
   for (let d = 0; d < chip.domains; d++) {
     const y = d * (ch + gap);
@@ -1795,7 +1800,9 @@ function coresChip(r, chip, i, at) {
       const k = c - Math.ceil((d * chip.cores) / chip.domains);
       const x = L + k * cw;
       const verdict = at(core, "verdict"), hits = at(core, "hits"), errors = at(core, "errors"), clock = at(core, "clock");
+      const role = slowed.get(i + ":" + c);
       const title = ["ASIC " + i + ", core " + c + " (domain " + d + ")", CORES_VERDICTS[verdict] || verdict,
+        ...(role ? ["Slowed to " + cores.tuning.plan.clock.toFixed(1) + " MHz: " + CORES_ROLES[role]] : []),
         "Hits: " + (hits ?? "no answer"), "Nonces: " + at(core, "nonces") + (at(core, "invalid") ? ", " + at(core, "invalid") + " invalid" : ""),
         "Errors: " + (errors ?? "–") + (hits ? " (" + ((100 * errors) / hits).toFixed(1) + " %)" : ""),
         "Hash clock: " + (clock !== null ? clock.toFixed(1) + " MHz" : "–"),
@@ -1803,7 +1810,9 @@ function coresChip(r, chip, i, at) {
         ...(r.restored ? [] : ["Count: " + (at(core, "start") ?? "–") + " → " + (at(core, "end") ?? "–")])];
       svg += "<g class='cd-cell cd-" + verdict + "'><title>" + escapeHtml(title.join("\n")) + "</title><rect x='" + (x + 1) +
         "' y='" + (y + 1) + "' width='" + (cw - 2) + "' height='" + (ch - 2) + "' rx='2' style='fill:" + colour(core, c) + "'/>" +
-        "<text x='" + (x + cw / 2) + "' y='" + (y + ch / 2 + 3) + "' text-anchor='middle'>" + c + "</text></g>";
+        "<text x='" + (x + cw / 2) + "' y='" + (y + ch / 2 + 3) + "' text-anchor='middle'>" + c + "</text>" +
+        (role ? "<circle class='cd-slowed cd-slowed-" + role + "' cx='" + (x + cw - 5) + "' cy='" + (y + 5) + "' r='2.5'/>" : "") +
+        "</g>";
     });
   }
   return out + svg + "</svg></div></div>";
@@ -1834,6 +1843,85 @@ function coresColourOf(chip, at, share) {
   const verdicts = { ok: "hsl(120,55%,30%)", errors: "hsl(0,65%,42%)", slow: "hsl(38,85%,40%)", dead: "#1f1f1f",
     clock: "hsl(275,50%,45%)", noAnswer: grey };
   return (core) => verdicts[at(core, "verdict")] || grey;
+}
+const CORES_ROLES = { weak: "in error", balance: "balancing its hash domain" };
+const CORES_TUNE_STATES = {
+  trial: "Being tried", kept: "Kept", undone: "Undone by its trial", dropped: "Dropped",
+};
+// the cores the plan slows while it holds, by "chip:core"
+function coresSlowed() {
+  const t = cores && cores.tuning;
+  const map = new Map();
+  if (t && t.plan && (t.state === "trial" || t.state === "kept")) {
+    t.plan.chips.forEach((list, i) => list.forEach(([c, role]) => map.set(i + ":" + c, role)));
+  }
+  return map;
+}
+// the cores of a plan, chip by chip
+function coresPlanText(p) {
+  return p.chips.map((list, i) => {
+    if (!list.length) return "";
+    const of = (role) => list.filter(([, k]) => k === role).map(([c]) => c).join(", ");
+    return "<div>ASIC " + i + ": in error " + of("weak") + (of("balance") ? "; to balance them " + of("balance") : "") + "</div>";
+  }).join("");
+}
+// a diagnosis's error rate and nonces a second
+function coresFigures(f) {
+  return (f.hits ? ((100 * f.errors) / f.hits).toFixed(2) : "–") + " % errors, " +
+    (f.duration ? (f.nonces / f.duration).toFixed(1) : "–") + " nonces/s";
+}
+// the slowed cores: the plan and where it stands, or what the last diagnosis would slow
+function coresTune() {
+  const box = document.getElementById("cd-tune");
+  const t = cores.tuning;
+  if (!box) return;
+  box.classList.toggle("hidden", !t || !t.supported);
+  if (!t || !t.supported) return;
+  const running = !!cores.running;
+  let html = "";
+  if (t.plan && t.state !== "none") {
+    const p = t.plan;
+    html += "<div><b>" + escapeHtml(CORES_TUNE_STATES[t.state] || t.state) + "</b>" +
+      (t.reason ? ": " + escapeHtml(t.reason) : "") + "</div>" +
+      "<div class='muted'>" + p.weak + " core(s) in error and " + p.balance + " to balance them at " +
+      p.clock.toFixed(1) + " MHz, the chips at " + p.frequency.toFixed(1) + " MHz" +
+      (t.state === "trial" || t.state === "kept"
+        ? (t.applied ? ", on the chips now." : ", not on the chips now: they run at another frequency.")
+        : ".") + "</div>" + coresPlanText(p) +
+      "<div class='muted'>Before: " + coresFigures(p.baseline) +
+      (t.trial ? "; with them slowed: " + coresFigures(t.trial) : "") + ".</div>";
+    if (t.state === "trial" || t.state === "kept") {
+      html += "<div class='buttons'><button class='btn btn-danger' type='button' onclick='coresTuneRemove()'>" +
+        "Back to the chips' clock</button></div>";
+    }
+  }
+  if (t.proposal) {
+    const p = t.proposal;
+    html += "<div class='cd-proposal'><div>The last diagnosis would slow " + p.weak + " core(s) in error and " +
+      p.balance + " to balance them, to " + p.clock.toFixed(1) + " MHz, then try it for " +
+      autotuneDuration(p.trialDuration) + ".</div>" + coresPlanText(p) +
+      "<div class='buttons'><button class='btn' type='button' onclick='coresTuneStart()'" + (running ? " disabled" : "") +
+      ">Slow the weak cores</button></div></div>";
+  } else if (t.refusal && !(t.plan && (t.state === "trial" || t.state === "kept"))) {
+    html += "<div class='muted'>" + escapeHtml(t.refusal) + ".</div>";
+  }
+  box.querySelector(".cd-tune-body").innerHTML = html;
+}
+async function coresPost(url, failed) {
+  try {
+    const r = await fetch(url, { method: "POST" });
+    const answer = await r.json().catch(() => ({}));
+    showToast(r.ok ? "success" : "error", answer.message || "HTTP " + r.status);
+  } catch (e) {
+    showToast("error", failed + ": " + e.message);
+  }
+  setTimeout(coresPoll, 500);
+}
+function coresTuneStart() {
+  coresPost("/api/system/cores/tune", "Slowing the weak cores failed");
+}
+function coresTuneRemove() {
+  coresPost("/api/system/cores/untune", "Taking the cores back failed");
 }
 function coresLegend() {
   if (coresColour !== "verdict") {

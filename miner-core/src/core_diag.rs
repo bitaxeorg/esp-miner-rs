@@ -216,6 +216,8 @@ pub struct Diagnosis {
     /// Receive errors in the diagnosis (answers or nonces lost; the cores' answers read again one
     /// at a time).
     pub rx_errors: u32,
+    /// Cores on a slower clock than their chip's during the window (`core_tune`).
+    pub slowed_cores: u32,
     chips: usize,
     cores: usize,
     domains: usize,
@@ -253,6 +255,7 @@ impl Diagnosis {
             unattributed: 0,
             dropped_bytes: 0,
             rx_errors: 0,
+            slowed_cores: 0,
             chips,
             cores,
             domains: domains.clamp(1, cores.max(1)),
@@ -463,6 +466,7 @@ impl Diagnosis {
         out.push(self.chips as u8);
         put16(&mut out, self.cores as u16);
         out.push(self.domains as u8);
+        put16(&mut out, self.slowed_cores.min(u32::from(u16::MAX)) as u16);
         for chip in 0..self.chips {
             let growth = self.counter_growth(chip);
             put32(&mut out, growth.hits.unwrap_or(NONE32));
@@ -494,10 +498,11 @@ impl Diagnosis {
         if r.take(2)? != MAGIC {
             return None;
         }
-        // version 1 kept no supply tiers
-        let stored_chip = match r.u8()? {
-            1 => STORED_CHIP_V1,
-            VERSION => STORED_CHIP,
+        // version 1 kept no supply tiers, versions 1 and 2 no slowed cores
+        let (stored_chip, has_slowed) = match r.u8()? {
+            1 => (STORED_CHIP_V1, false),
+            2 => (STORED_CHIP, false),
+            VERSION => (STORED_CHIP, true),
             _ => return None,
         };
         let end = End::from_u8(r.u8()?)?;
@@ -511,6 +516,7 @@ impl Diagnosis {
         let chips = usize::from(r.u8()?);
         let cores = usize::from(r.u16()?);
         let domains = usize::from(r.u8()?);
+        let slowed_cores = if has_slowed { u32::from(r.u16()?) } else { 0 };
         if chips == 0 || cores == 0 || cores > 1024 || domains == 0 || domains > cores {
             return None;
         }
@@ -557,6 +563,7 @@ impl Diagnosis {
         d.duration_ms = duration_ms;
         d.end = Some(end);
         d.at_unix = at_unix;
+        d.slowed_cores = slowed_cores;
         d.restored = true;
         d.unattributed = unattributed;
         d.dropped_bytes = dropped_bytes;
@@ -568,8 +575,11 @@ impl Diagnosis {
 /// The stored form: its first bytes, its version, and the bytes of its header, of a chip and of
 /// a core.
 const MAGIC: [u8; 2] = *b"CD";
-const VERSION: u8 = 2;
-const STORED_HEADER: usize = 34;
+const VERSION: u8 = 3;
+const STORED_HEADER: usize = 36;
+/// The header of versions 1 and 2, without the slowed cores.
+#[cfg(test)]
+const STORED_HEADER_V2: usize = 34;
 const STORED_CHIP: usize = 8 + 2 * TIERS;
 const STORED_CHIP_V1: usize = 8;
 pub const STORED_CORE: usize = 7;
@@ -679,6 +689,15 @@ pub const FIELDS: [&str; 8] = [
 
 /// Writes `view` as the API's JSON document.
 pub fn write_json<W: Write>(j: &mut JsonWriter<W>, view: &View) {
+    write_json_with(j, view, |_| {});
+}
+
+/// Writes `view` as the API's JSON document, `more` writing its last members.
+pub fn write_json_with<W: Write>(
+    j: &mut JsonWriter<W>,
+    view: &View,
+    more: impl FnOnce(&mut JsonWriter<W>),
+) {
     j.begin_object()
         .field_bool("supported", view.supported)
         .field_str("state", view.state)
@@ -721,6 +740,7 @@ pub fn write_json<W: Write>(j: &mut JsonWriter<W>, view: &View) {
             j.null();
         }
     }
+    more(j);
     j.end_object();
 }
 
@@ -753,6 +773,7 @@ fn write_result<W: Write>(j: &mut JsonWriter<W>, d: &Diagnosis) {
         .field_num("unattributed", d.unattributed)
         .field_num("droppedBytes", d.dropped_bytes)
         .field_num("rxErrors", d.rx_errors)
+        .field_num("slowedCores", d.slowed_cores)
         .field_num("smallCores", d.small_cores.per_core)
         .key("shortCores")
         .begin_array();
@@ -1088,6 +1109,7 @@ mod tests {
         d.at_unix = Some(1_796_934_443);
         d.rx_errors = 3;
         d.dropped_bytes = 15;
+        d.slowed_cores = 8;
         let bytes = d.encode();
         assert_eq!(
             bytes.len(),
@@ -1098,6 +1120,7 @@ mod tests {
         })
         .unwrap();
         assert!(back.restored);
+        assert_eq!(back.slowed_cores, 8);
         assert_eq!(back.end, Some(End::Completed));
         assert_eq!(back.at_unix, Some(1_796_934_443));
         assert_eq!(back.duration_ms, 60_012);
@@ -1197,12 +1220,29 @@ mod tests {
     }
 
     #[test]
+    fn version_2_still_read() {
+        // version 3 less the slowed cores is version 2
+        let mut d = diagnosis();
+        d.slowed_cores = 8;
+        let mut bytes = d.encode();
+        bytes[2] = 2;
+        bytes.drain(STORED_HEADER_V2..STORED_HEADER);
+        let back = Diagnosis::decode(&bytes, |n| {
+            alloc::vec![CoreReading::default(); n].into_boxed_slice()
+        })
+        .unwrap();
+        assert_eq!(back.slowed_cores, 0);
+        assert_eq!(back.core(0, 46).errors(), d.core(0, 46).errors());
+    }
+
+    #[test]
     fn version_1_still_read() {
         // version 2 less each chip's tiers is version 1
         let d = diagnosis();
         let mut bytes = d.encode();
         bytes[2] = 1;
-        let chip = STORED_HEADER + STORED_CHIP_V1;
+        bytes.drain(STORED_HEADER_V2..STORED_HEADER);
+        let chip = STORED_HEADER_V2 + STORED_CHIP_V1;
         bytes.drain(chip..chip + 2 * TIERS);
         let back = Diagnosis::decode(&bytes, |n| {
             alloc::vec![CoreReading::default(); n].into_boxed_slice()

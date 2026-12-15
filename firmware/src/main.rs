@@ -18,6 +18,7 @@ mod button;
 mod clock;
 mod cooling;
 mod cores;
+mod coretune;
 mod cpu;
 mod debug;
 #[cfg(any(feature = "display-oled", feature = "display-st7789"))]
@@ -112,6 +113,7 @@ async fn main(spawner: Spawner) -> ! {
     settings::load().await;
     autotune::load().await;
     cores::load().await;
+    coretune::load().await;
     web::www::init().await;
     let (uptime, hi, lo) = settings::with(|s| (s.total_uptime, s.cum_hashes_hi, s.cum_hashes_lo));
     system::init_totals(uptime, hi, lo);

@@ -963,6 +963,27 @@ pub async fn cores_stop() -> Reply {
     }
 }
 
+/// `POST /api/system/cores/tune`: the weak cores of the last diagnosis on a slower clock, with
+/// cores of the other hash domains to balance them, tried by a new diagnosis.
+pub async fn cores_tune() -> Reply {
+    match crate::coretune::start().await {
+        Ok(_) => Reply::message(
+            StatusCode::OK,
+            "Weak cores slowed: a core diagnosis tries it",
+        ),
+        Err(e) => Reply::message(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+/// `POST /api/system/cores/untune`: every core back on the chips' clock, the plan forgotten.
+pub async fn cores_untune() -> Reply {
+    if crate::coretune::remove().await {
+        Reply::message(StatusCode::OK, "Every core back on the chips' clock")
+    } else {
+        Reply::message(StatusCode::BAD_REQUEST, "No core is slowed")
+    }
+}
+
 /// Starts saying hello on the display for 30 s, or stops when it already does.
 pub fn toggle_identify() -> bool {
     let now = Instant::now().as_millis();

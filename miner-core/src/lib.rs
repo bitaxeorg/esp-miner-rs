@@ -15,6 +15,7 @@ pub mod ble_setup;
 pub mod carousel;
 pub mod coinbase;
 pub mod core_diag;
+pub mod core_tune;
 pub mod coredump;
 pub mod datum;
 pub mod debug;
