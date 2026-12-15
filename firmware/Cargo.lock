@@ -1750,7 +1750,7 @@ checksum = "911aadae41ec99104efa865bd0b6e486b4b735999f9b571963748a46d16495ab"
 
 [[package]]
 name = "esp-miner-rs"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "bitcoin_hashes 0.13.1",
  "bitcoin_hashes 1.2.0",
