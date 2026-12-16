@@ -40,6 +40,8 @@ const RESTART_DELAY_MS: u64 = 1000;
 
 /// Firmware version, as the API reports it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Firmware project name, matching `esp_app_desc_t.project_name`.
+pub const PROJECT_NAME: &str = env!("CARGO_PKG_NAME");
 
 /// Restarts the chip after a moment, so that the response gets out first.
 pub fn restart_soon() {
@@ -318,6 +320,7 @@ pub async fn info_json() -> String {
         j.field_str("hardware_fault", fault);
     }
     j.field_str("version", VERSION)
+        .field_str("projectName", PROJECT_NAME)
         .field_str("axeOSVersion", &super::www::axeos_version())
         .field_str("idfVersion", "none (Rust)")
         .field_str("boardVersion", env!("BOARD_VERSION"))
