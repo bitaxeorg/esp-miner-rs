@@ -31,6 +31,7 @@ mod json_text;
 pub mod mdns;
 pub mod midstate;
 pub mod nerdos;
+pub mod nonce_probe;
 pub mod pem;
 pub mod pool_config;
 pub mod regdump;

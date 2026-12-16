@@ -12,7 +12,9 @@ use bm13xx_asic::{
     core_register::{
         ClockSelectCtrl, CoreRegister, GoldTicketCnt, HashClockCounterV2, HashClockCtrlV2,
     },
-    register::{AutoWorkCfg, CoreRegisterControl, PLL1Parameter, Register, TicketMask},
+    register::{
+        AutoWorkCfg, ChipIdentification, CoreRegisterControl, PLL1Parameter, Register, TicketMask,
+    },
     Asic,
 };
 use bm13xx_chain::{Baud, Chain, Sensor, SensorRead, HASHES_PER_COUNT, MAX_HASH_DOMAINS};
@@ -42,6 +44,7 @@ use miner_core::{
     hashrate::{CounterMeter, DomainWatch, HashCounters, HashrateMeter},
     job::{JobBook, MiningJob},
     midstate::{self, MAX_MIDSTATES},
+    nonce_probe::{self, Probe},
     regdump::{Dump, TxLog, PASSES, RX_MAX},
     scoreboard::Entry,
     share::{check_nonce, CheckedNonce, Share},
@@ -84,6 +87,17 @@ const LATCHED_BYTES: usize = 512;
 const CORE_MEASURE_DELAY: Duration = Duration::from_millis(10);
 /// How long the debug report's chips mine fixed jobs.
 const ACTIVITY_WINDOW: Duration = Duration::from_secs(60);
+/// The nonce probe walks the nonce offset on the chips that have one.
+const PROBE_OFFSETS: bool = cfg!(any(
+    feature = "asic-bm1368",
+    feature = "asic-bm1370",
+    feature = "asic-bm1372"
+));
+/// Silence that ends a drain of the chain's responses, and its longest wait.
+const PROBE_DRAIN_QUIET: Duration = Duration::from_millis(20);
+const PROBE_DRAIN_MAX: Duration = Duration::from_secs(1);
+/// How long a chip moved to another address has to answer there.
+const PROBE_ANSWER_WAIT: Duration = Duration::from_millis(100);
 /// Enough for the 16 or 32 job ids the chain cycles through.
 const JOB_IDS: usize = 32;
 /// The hashrate is measured over 1 minute (6 buckets of 10 s), 10 minutes (60 of 10 s) and 1
@@ -408,8 +422,8 @@ async fn configure(
 
 /// The debug report the Logs page asks for: the chips hard reset and every register address read
 /// twice, then the chain brought up as for mining with the frames it is sent recorded, every
-/// address read twice again, a minute of fixed jobs with every nonce counted by core, and the
-/// cores' registers read. Mining starts over after it.
+/// address read twice again, a minute of fixed jobs with every nonce counted by core, the cores'
+/// registers read, and the nonce bits that name a chip probed. Mining starts over after it.
 async fn run_dump(uart: &mut AsicUart, reset: &mut Output<'static>) {
     CHIPS_RUNNING.store(false, Ordering::Relaxed);
     let Some(mut dump) = debug::new_dump() else {
@@ -431,6 +445,7 @@ async fn run_dump(uart: &mut AsicUart, reset: &mut Output<'static>) {
     let mut activity = None;
     let mut cores = None;
     let mut cores_reset = None;
+    let mut probe = None;
     if ok {
         let chips = dump
             .summary()
@@ -481,6 +496,9 @@ async fn run_dump(uart: &mut AsicUart, reset: &mut Output<'static>) {
                     cores = Some(Box::new(
                         run_core_reads(&mut chain, &shared_uart, frequency).await,
                     ));
+                    probe = Some(Box::new(
+                        run_nonce_probe(&mut chain, shared, frequency).await,
+                    ));
                 }
             }
             Err(e) => {
@@ -502,6 +520,7 @@ async fn run_dump(uart: &mut AsicUart, reset: &mut Output<'static>) {
             activity,
             cores,
             cores_reset,
+            nonce_probe: probe,
         }));
     } else {
         wlog!(Warn, "asic", "register dump failed: {}", dump.error);
@@ -669,6 +688,311 @@ fn count_nonce(
         n.small_core,
         activity::meets_difficulty_1(&checked.hash),
     );
+}
+
+/// The debug report's nonce probe (`miner_core::nonce_probe`): one chip at a time answers at
+/// difficulty 1 on a fixed job, at its own address, then chip 0 at each address of
+/// `nonce_probe::ADDRESSES` and, with `PROBE_OFFSETS`, at address 0 with each nonce offset. The
+/// addresses and offsets it changes last until the chain's next reset.
+async fn run_nonce_probe(
+    chain: &mut AsicChain<'_, '_, '_>,
+    shared: SharedUart<'_, '_>,
+    frequency: f32,
+) -> Probe {
+    debug::making(debug::Phase::ProbingNonces);
+    let measurements = nonce_probe::measurements(chain.asic_cnt, PROBE_OFFSETS);
+    let (Some(mut probe), Some(tap)) = (
+        debug::new_nonce_probe(measurements),
+        system::zeroed_bytes(nonce_probe::RX_BYTES),
+    ) else {
+        let mut empty = Probe::new(Box::new([]));
+        let _ = empty.status.push_str("no memory left for it");
+        return empty;
+    };
+    probe.frequency = frequency;
+    let job = miner_core::self_test::job(0);
+    let mask = if board::HW_VERSION_ROLLING {
+        job.version_mask & VERSION_MASK_REQUEST
+    } else {
+        job.version_mask
+    };
+    probe.job = Some(nonce_probe::Job {
+        version: job.version,
+        version_mask: mask,
+        prev_blockhash: job.prev_blockhash_display(),
+        merkle_root: job.merkle_root_display(),
+        ntime: job.ntime,
+        nbits: job.nbits,
+    });
+    let mut jobs = ProbeJobs {
+        model: chip_model(frequency),
+        chip_mask: if board::HW_VERSION_ROLLING {
+            VERSION_MASK_REQUEST
+        } else {
+            0
+        },
+        midstate_job: 0,
+        book: JobBook::new(),
+        interval: job_interval(chain.theoretical_hashrate_ghs(), job.version_mask),
+        job,
+        tap: Some(tap),
+    };
+    let status = match probe_nonces(chain, shared, &mut jobs, &mut probe).await {
+        Ok(status) => status_text(format_args!("{status}")),
+        Err(e) => status_text(format_args!("Chain error: {e:?}")),
+    };
+    // a measurement a chain error cut leaves the tap on
+    let _ = shared.0.lock().await.stop_tap();
+    probe.status = status.chars().take(64).collect();
+    wlog!(
+        Info,
+        "asic",
+        "debug: {} nonce probe measurements: {}",
+        probe.measurements().len(),
+        probe.status.as_str()
+    );
+    probe
+}
+
+/// The nonce probe's jobs: the fixed job, its `ntime` moved on by one for each job of a
+/// measurement.
+struct ProbeJobs {
+    model: board::Asic,
+    chip_mask: u32,
+    midstate_job: u8,
+    book: JobBook<JOB_IDS>,
+    interval: Duration,
+    job: MiningJob,
+    /// The buffer keeping a measurement's first responses.
+    tap: Option<Box<[u8]>>,
+}
+
+impl ProbeJobs {
+    /// Sends the measurement's job `n`; its chain job id.
+    async fn send(
+        &mut self,
+        chain: &mut AsicChain<'_, '_, '_>,
+        shared: SharedUart<'_, '_>,
+        n: u32,
+    ) -> Result<u8, ChainError> {
+        let mut job = self.job.clone();
+        job.ntime = job.ntime.wrapping_add(n);
+        let id = send_work(
+            chain,
+            shared,
+            &mut self.model,
+            &mut self.chip_mask,
+            &mut self.midstate_job,
+            &job,
+        )
+        .await?;
+        self.book.insert(id, job);
+        Ok(id)
+    }
+}
+
+/// The nonce probe's three walks; how it ended.
+async fn probe_nonces(
+    chain: &mut AsicChain<'_, '_, '_>,
+    shared: SharedUart<'_, '_>,
+    jobs: &mut ProbeJobs,
+    probe: &mut Probe,
+) -> Result<&'static str, ChainError> {
+    use nonce_probe::Phase;
+    let quiet = TicketMask::from_difficulty(1 << 31).val();
+    shared
+        .send(&Command::write_reg(
+            TicketMask::ADDR,
+            quiet,
+            Destination::All,
+        ))
+        .await?;
+    for chip in 0..chain.asic_cnt {
+        if !power::mining() {
+            return Ok("mining stopped");
+        }
+        let address = (chip * chain.asic_addr_interval) as u8;
+        if !probe.begin(Phase::Chip, chip as u8, address, None, None) {
+            return Ok("no room left");
+        }
+        measure_probe(chain, shared, jobs, address, probe).await?;
+    }
+    shared
+        .send(&Command::write_reg(
+            nonce_probe::OFFSET_REGISTER,
+            0,
+            Destination::Chip(0),
+        ))
+        .await?;
+    for address in nonce_probe::ADDRESSES {
+        if !power::mining() {
+            return Ok("mining stopped");
+        }
+        let taken = readdress(chain, shared, address).await?;
+        if !probe.begin(Phase::Address, 0, address, Some(0), Some(taken)) {
+            return Ok("no room left");
+        }
+        if taken {
+            measure_probe(chain, shared, jobs, address, probe).await?;
+        } else {
+            probe.finish(0);
+        }
+    }
+    if !PROBE_OFFSETS {
+        return Ok("done");
+    }
+    let taken = readdress(chain, shared, 0).await?;
+    for step in 0..=nonce_probe::OFFSET_BITS {
+        if !power::mining() {
+            return Ok("mining stopped");
+        }
+        let offset = nonce_probe::offset(step);
+        if !probe.begin(Phase::Offset, 0, 0, Some(offset), Some(taken)) {
+            return Ok("no room left");
+        }
+        if taken {
+            shared
+                .send(&Command::write_reg(
+                    nonce_probe::OFFSET_REGISTER,
+                    offset,
+                    Destination::Chip(0),
+                ))
+                .await?;
+            measure_probe(chain, shared, jobs, 0, probe).await?;
+        } else {
+            probe.finish(0);
+        }
+    }
+    Ok("done")
+}
+
+/// One measurement of the nonce probe, begun in `probe`: the chips quiet, what they sent before
+/// dropped, then new jobs with the chip at `address` alone at difficulty 1, until enough valid
+/// nonces or the window's end; the chips quiet again after.
+async fn measure_probe(
+    chain: &mut AsicChain<'_, '_, '_>,
+    shared: SharedUart<'_, '_>,
+    jobs: &mut ProbeJobs,
+    address: u8,
+    probe: &mut Probe,
+) -> Result<(), ChainError> {
+    drain(chain).await?;
+    jobs.book.clear();
+    let window = Duration::from_millis(nonce_probe::WINDOW_MS);
+    let start = Instant::now();
+    let mut sent = 0;
+    probe.job_sent(jobs.send(chain, shared, sent).await?);
+    sent += 1;
+    let mut next_job = Instant::now() + jobs.interval;
+    shared
+        .send(&Command::write_reg(
+            TicketMask::ADDR,
+            TicketMask::from_difficulty(1).val(),
+            Destination::Chip(address),
+        ))
+        .await?;
+    if let Some(tap) = jobs.tap.take() {
+        shared.0.lock().await.tap(tap);
+    }
+    while start.elapsed() < window && probe.valid() < nonce_probe::ENOUGH && power::mining() {
+        if Instant::now() >= next_job {
+            probe.job_sent(jobs.send(chain, shared, sent).await?);
+            sent += 1;
+            next_job = Instant::now() + jobs.interval;
+        }
+        while let Some(resp) = chain.poll_response().await? {
+            probe_nonce(probe, &jobs.book, &resp);
+        }
+        Timer::after(Duration::from_millis(1)).await;
+    }
+    probe.finish(start.elapsed().as_millis());
+    if let Some((tap, length)) = shared.0.lock().await.stop_tap() {
+        probe.set_rx(&tap[..length]);
+        jobs.tap = Some(tap);
+    }
+    shared
+        .send(&Command::write_reg(
+            TicketMask::ADDR,
+            TicketMask::from_difficulty(1 << 31).val(),
+            Destination::All,
+        ))
+        .await
+}
+
+/// Counts a response of a nonce probe's measurement.
+fn probe_nonce(probe: &mut Probe, book: &JobBook<JOB_IDS>, resp: &ResponseType) {
+    let Some(n) = nonce_response(resp) else {
+        return;
+    };
+    match book.get(n.job_id as u8) {
+        Some(job) => {
+            let checked = check_job_nonce(job, &n);
+            probe.record(n.nonce, activity::meets_difficulty_1(&checked.hash));
+        }
+        None => probe.record_other_job(),
+    }
+}
+
+/// Reads and drops the chain's responses until it has been silent `PROBE_DRAIN_QUIET`.
+async fn drain(chain: &mut AsicChain<'_, '_, '_>) -> Result<(), ChainError> {
+    let start = Instant::now();
+    let mut heard = Instant::now();
+    while start.elapsed() < PROBE_DRAIN_MAX {
+        if chain.poll_response().await?.is_some() {
+            heard = Instant::now();
+        } else if heard.elapsed() >= PROBE_DRAIN_QUIET {
+            break;
+        } else {
+            Timer::after(Duration::from_millis(1)).await;
+        }
+    }
+    Ok(())
+}
+
+/// Gives chip 0 `address` and the other chips addresses never walked, in chain order, as an
+/// enumeration does; whether chip 0 alone answered at `address`.
+async fn readdress(
+    chain: &mut AsicChain<'_, '_, '_>,
+    shared: SharedUart<'_, '_>,
+    address: u8,
+) -> Result<bool, ChainError> {
+    let inactive = Command::chain_inactive();
+    shared.send(&inactive).await?;
+    if !board::Asic::default().core_reset_at_enumeration() {
+        for _ in 0..2 {
+            Timer::after_millis(2).await;
+            shared.send(&inactive).await?;
+        }
+    }
+    Timer::after_millis(30).await;
+    let addresses = core::iter::once(address).chain(nonce_probe::other_addresses());
+    for chip_address in addresses.take(chain.asic_cnt) {
+        shared.send(&Command::set_chip_addr(chip_address)).await?;
+        Timer::after_millis(10).await;
+    }
+    Timer::after_millis(100).await;
+    drain(chain).await?;
+    shared
+        .send(&Command::read_reg(
+            ChipIdentification::ADDR,
+            Destination::Chip(address),
+        ))
+        .await?;
+    let start = Instant::now();
+    let mut answers = 0;
+    let mut at_address = false;
+    while start.elapsed() < PROBE_ANSWER_WAIT {
+        while let Some(resp) = chain.poll_response().await? {
+            if let ResponseType::Reg(r) = resp {
+                if r.reg_addr == ChipIdentification::ADDR {
+                    answers += 1;
+                    at_address = r.chip_addr == address;
+                }
+            }
+        }
+        Timer::after(Duration::from_millis(1)).await;
+    }
+    Ok(answers == 1 && at_address)
 }
 
 /// Reads the chips' core registers (`miner_core::coredump::plan`), the nonces kept away by the

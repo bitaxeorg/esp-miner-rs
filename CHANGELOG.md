@@ -28,6 +28,10 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - The heap takes 1 MiB of the PSRAM instead of 384 KiB, so that a debug report keeps every section
   on every board (on the six-chip boards the cores' activity and registers did not fit); DATUM's
   templates have 640 KiB less.
+- Debug publishes version 4 of the debug report, also on a device that published version 3: it
+  adds which bits of a nonce name the chip that found it, each chip mining fixed jobs alone at its
+  own address, then the first chip at other addresses and nonce offsets. Mining stops for four to
+  six minutes.
 
 ## 0.10.0 - 2026-12-15
 

@@ -23,6 +23,7 @@ use miner_core::{
     activity::Activity,
     coredump::{self, CoreScan},
     debug::{self as report, Report, Server, REPORT_VERSION},
+    nonce_probe::{self, Probe},
     regdump::{Dump, Header, TxLog, REGISTERS, RX_MAX, SCANS},
 };
 
@@ -70,6 +71,8 @@ pub enum Phase {
     Mining,
     /// Their cores' registers are read.
     ReadingCores,
+    /// One chip at a time mines fixed jobs, moved to other addresses and nonce offsets.
+    ProbingNonces,
     Publishing,
     Published,
     Failed(&'static str),
@@ -91,11 +94,16 @@ fn set_phase(phase: Phase) {
 pub fn running() -> bool {
     matches!(
         phase(),
-        Phase::Asked | Phase::Dumping | Phase::Mining | Phase::ReadingCores | Phase::Publishing
+        Phase::Asked
+            | Phase::Dumping
+            | Phase::Mining
+            | Phase::ReadingCores
+            | Phase::ProbingNonces
+            | Phase::Publishing
     )
 }
 
-/// The report's making has reached `phase`: `Mining` or `ReadingCores`.
+/// The report's making has reached `phase`: `Mining`, `ReadingCores` or `ProbingNonces`.
 pub fn making(phase: Phase) {
     set_phase(phase);
 }
@@ -195,6 +203,25 @@ pub fn new_core_scan(chips: usize, cores: u16, read_each: u16) -> Option<CoreSca
 pub fn new_reset_core_scan(chips: usize, cores: u16) -> Option<CoreScan> {
     let length = coredump::reset_buffer_len(chips, cores, RESET_CORE_SCAN_BYTES);
     Some(CoreScan::new(system::zeroed_bytes(length)?))
+}
+
+/// What the publication and the web pages served meanwhile may take of the PSRAM after the nonce
+/// probe.
+const AFTER_PROBE: usize = 2 * SOCKET_BUFFER + TLS_BUFFERS + 32 * 1024;
+#[cfg(feature = "tls")]
+const TLS_BUFFERS: usize = crate::pool::tls::BUFFERS;
+#[cfg(not(feature = "tls"))]
+const TLS_BUFFERS: usize = 0;
+
+/// The nonce probe in PSRAM: room for `measurements` measurements, or for as many as fit with
+/// [`AFTER_PROBE`] left; None without room for one.
+pub fn new_nonce_probe(measurements: usize) -> Option<Probe> {
+    let room = system::free_external_heap().saturating_sub(AFTER_PROBE);
+    let fit = measurements.min(room / nonce_probe::buffer_len(1));
+    (1..=fit)
+        .rev()
+        .find_map(|n| system::zeroed_external_bytes(nonce_probe::buffer_len(n)))
+        .map(Probe::new)
 }
 
 /// The report made, which `publish_task` publishes; or not made, and why.

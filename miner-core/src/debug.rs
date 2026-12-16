@@ -5,16 +5,18 @@
 //! Version 2 adds what the cores do while the chips mine (`activity`) and their registers
 //! (`coredump`): `{"version":2,"registers":…,"activity":…,"cores":…}`, either `null` when the chain
 //! did not come up. Version 3 adds the core registers read right after the hard reset:
-//! `{"version":3,…,"coresReset":…}`, `null` when they could not be read.
+//! `{"version":3,…,"coresReset":…}`, `null` when they could not be read. Version 4 adds which
+//! bits of a nonce name the chip that found it (`nonce_probe`): `{"version":4,…,"nonceProbe":…}`,
+//! `null` when the chain did not come up.
 
 use alloc::{boxed::Box, string::String};
 use core::fmt::Write;
 
-use crate::{activity::Activity, coredump::CoreScan, regdump::Dump};
+use crate::{activity::Activity, coredump::CoreScan, nonce_probe::Probe, regdump::Dump};
 
 /// The version of the report this firmware makes. A device that published an older one may
 /// publish this one.
-pub const REPORT_VERSION: u16 = 3;
+pub const REPORT_VERSION: u16 = 4;
 
 /// Whether a device whose last published report is `published` (0 for none) may publish one.
 pub fn due(published: u16) -> bool {
@@ -22,12 +24,13 @@ pub fn due(published: u16) -> bool {
 }
 
 /// A report: the register dump, the cores' activity, the core registers once the chips have mined
-/// and right after the hard reset.
+/// and right after the hard reset, and the nonce bits that name a chip.
 pub struct Report {
     pub registers: Dump,
     pub activity: Option<Box<Activity>>,
     pub cores: Option<Box<CoreScan>>,
     pub cores_reset: Option<Box<CoreScan>>,
+    pub nonce_probe: Option<Box<Probe>>,
 }
 
 impl Report {
@@ -58,6 +61,7 @@ enum Stage<'a> {
     Activity(Option<crate::activity::Pieces<'a>>),
     Cores(Option<crate::coredump::Pieces<'a>>),
     CoresReset(Option<crate::coredump::Pieces<'a>>),
+    NonceProbe(Option<crate::nonce_probe::Pieces<'a>>),
     Done,
 }
 
@@ -107,6 +111,16 @@ impl Pieces<'_> {
                 }
             }
             Stage::CoresReset(pieces) => {
+                if !pieces.as_mut().is_some_and(|p| p.next_into(out)) {
+                    out.push_str(",\"nonceProbe\":");
+                    let pieces = report.nonce_probe.as_ref().map(|p| p.pieces());
+                    if pieces.is_none() {
+                        out.push_str("null");
+                    }
+                    self.stage = Stage::NonceProbe(pieces);
+                }
+            }
+            Stage::NonceProbe(pieces) => {
                 if !pieces.as_mut().is_some_and(|p| p.next_into(out)) {
                     out.push('}');
                     self.stage = Stage::Done;
@@ -182,15 +196,18 @@ mod tests {
             activity: None,
             cores: None,
             cores_reset: None,
+            nonce_probe: None,
         };
         let mut out = String::new();
         let mut pieces = report.pieces();
         while pieces.next_into(&mut out) {}
         assert_eq!(out.len(), report.length());
-        assert!(out.starts_with("{\"version\":3,\"registers\":{\"format\":1,"));
-        assert!(out.ends_with(",\"activity\":null,\"cores\":null,\"coresReset\":null}"));
+        assert!(out.starts_with("{\"version\":4,\"registers\":{\"format\":1,"));
+        assert!(out.ends_with(
+            ",\"activity\":null,\"cores\":null,\"coresReset\":null,\"nonceProbe\":null}"
+        ));
         let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(parsed["version"], 3);
+        assert_eq!(parsed["version"], 4);
     }
 
     #[test]

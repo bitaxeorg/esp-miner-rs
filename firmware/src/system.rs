@@ -286,13 +286,27 @@ pub fn boxed_slice_external<T: Copy>(length: usize, value: T) -> alloc::boxed::B
 /// `length` zeroed bytes on the heap, in the PSRAM's part of it when there is one; None without
 /// room. Made in place, never on the stack.
 pub fn zeroed_bytes(length: usize) -> Option<alloc::boxed::Box<[u8]>> {
+    zeroed(length, true)
+}
+
+/// `length` zeroed bytes in the heap's PSRAM part alone; None without room there.
+pub fn zeroed_external_bytes(length: usize) -> Option<alloc::boxed::Box<[u8]>> {
+    zeroed(length, false)
+}
+
+/// The free bytes of the heap's PSRAM part.
+pub fn free_external_heap() -> usize {
+    esp_alloc::HEAP.free_caps(external())
+}
+
+fn zeroed(length: usize, internal: bool) -> Option<alloc::boxed::Box<[u8]>> {
     let layout = core::alloc::Layout::array::<u8>(length).ok()?;
     if layout.size() == 0 {
         return None;
     }
     // SAFETY: a layout of a non-zero size
     let mut ptr = unsafe { esp_alloc::HEAP.alloc_caps(external(), layout) };
-    if ptr.is_null() {
+    if ptr.is_null() && internal {
         // SAFETY: as above
         ptr = unsafe { alloc::alloc::alloc(layout) };
     }

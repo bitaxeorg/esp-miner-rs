@@ -880,12 +880,13 @@ pub async fn logs() -> Reply {
              hx-vals='js:{{after: lastLogId()}}' hx-swap='beforeend'></div></div>\
              <div id='debug-modal' class='modal hidden'><div class='card'><h3>Privacy Warning</h3>\
              <p>Debug hard resets the ASIC and reads all its registers, has it mine fixed jobs for a minute, \
-             then reads its cores' registers: mining stops for two to three minutes. \
+             reads its cores' registers, then has each chip mine fixed jobs alone, also at other addresses: \
+             mining stops for four to six minutes. \
              The device then publishes this debug report itself to <strong>{host}</strong>, where anyone can \
              read it. Nothing links the report to this device, here or there.</p>\
              <p>It holds the board, ASIC and firmware versions, the core voltage and frequency settings, the \
-             registers' values, and the nonces of those fixed jobs counted by core with the ASIC's hash \
-             counters: nothing about you, your network or your pool.</p>\
+             registers' values, the nonces of those fixed jobs counted by core with the ASIC's hash \
+             counters, and the bits each chip's nonces set: nothing about you, your network or your pool.</p>\
              <p class='help'>A device publishes each version of the debug report once; this is version {}.</p>\
              <div class='buttons'><button class='btn' hx-post='/debug' hx-target='#debug' hx-swap='innerHTML' \
              onclick=\"document.getElementById('debug-modal').classList.add('hidden')\">Continue</button>\
@@ -910,6 +911,9 @@ fn debug_part(out: &mut String) {
         Phase::ReadingCores => {
             out.push_str("<span class='muted'>Debug: the ASIC's core registers are read...</span>")
         }
+        Phase::ProbingNonces => out.push_str(
+            "<span class='muted'>Debug: each chip mines fixed jobs alone, at other addresses...</span>",
+        ),
         Phase::Publishing => {
             out.push_str("<span class='muted'>Debug: publishing the report...</span>")
         }
@@ -925,7 +929,7 @@ fn debug_part(out: &mut String) {
     }
     if crate::debug::refusal().is_none() {
         out.push_str(
-            "<button class='btn btn-secondary' title='Hard reset the ASIC, read all its registers, have it mine fixed jobs for a minute, read its cores&#39; registers and publish it all' \
+            "<button class='btn btn-secondary' title='Hard reset the ASIC, read all its registers, have it mine fixed jobs for a minute, read its cores&#39; registers, have each chip mine alone and publish it all' \
              onclick=\"document.getElementById('debug-modal').classList.remove('hidden')\">Debug</button>",
         );
     }
