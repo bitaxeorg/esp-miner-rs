@@ -23,6 +23,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   keeps it only when the chip's errors fall by a quarter and its nonces do not; a hash domain that
   stops drops it. Kept, it comes back after each start of the chips at that frequency
   (`POST /api/system/cores/tune` and `/untune`, `tuning` in `GET /api/system/cores`).
+- Debug no longer restarts the device as it publishes a report whose cores' activity found no
+  memory (on the six-chip boards).
 
 ## 0.10.0 - 2026-12-15
 

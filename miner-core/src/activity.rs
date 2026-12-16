@@ -133,8 +133,10 @@ impl Activity {
         let index = (row * CORE_IDS + usize::from(core) % CORE_IDS) * self.small_cores
             + small_core % self.small_cores;
         let at = self.counts_at(valid) + 2 * index;
-        let count = u16::from_be_bytes([self.buffer[at], self.buffer[at + 1]]).saturating_add(1);
-        self.buffer[at..at + 2].copy_from_slice(&count.to_be_bytes());
+        if let Some(bytes) = self.buffer.get_mut(at..at + 2) {
+            let count = u16::from_be_bytes([bytes[0], bytes[1]]).saturating_add(1);
+            bytes.copy_from_slice(&count.to_be_bytes());
+        }
         if valid {
             self.valid += 1;
         } else {
@@ -145,8 +147,13 @@ impl Activity {
     /// Keeps the first bytes the chain sent, `RX_HEAD` at most.
     pub fn set_rx(&mut self, rx: &[u8]) {
         let at = self.rx_at();
-        self.rx = rx.len().min(RX_HEAD).min(self.buffer.len() - at);
-        self.buffer[at..at + self.rx].copy_from_slice(&rx[..self.rx]);
+        self.rx = rx
+            .len()
+            .min(RX_HEAD)
+            .min(self.buffer.len().saturating_sub(at));
+        if self.rx > 0 {
+            self.buffer[at..at + self.rx].copy_from_slice(&rx[..self.rx]);
+        }
     }
 
     /// Keeps the chips' counters read at `time_ms` from the start; the first and the last are
@@ -169,7 +176,12 @@ impl Activity {
     pub fn count(&self, valid: bool, chip: usize, core: usize, small_core: usize) -> u16 {
         let at =
             self.counts_at(valid) + 2 * ((chip * CORE_IDS + core) * self.small_cores + small_core);
-        u16::from_be_bytes([self.buffer[at], self.buffer[at + 1]])
+        u16::from_be_bytes([self.byte(at), self.byte(at + 1)])
+    }
+
+    /// The buffer's byte `at`, 0 beyond it: a buffer too small for even one row counts nothing.
+    fn byte(&self, at: usize) -> u8 {
+        self.buffer.get(at).copied().unwrap_or(0)
     }
 
     /// The member, a piece at a time.
@@ -293,8 +305,8 @@ impl Pieces<'_> {
                     let _ = write!(
                         out,
                         "{:02x}{:02x}",
-                        a.buffer[base + 2 * i],
-                        a.buffer[base + 2 * i + 1]
+                        a.byte(base + 2 * i),
+                        a.byte(base + 2 * i + 1)
                     );
                 }
                 if end.is_multiple_of(row) {

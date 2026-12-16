@@ -124,3 +124,18 @@ fn a_small_buffer_keeps_fewer_chips() {
     let none = Activity::new(vec![0; 10].into_boxed_slice(), 1, 16);
     assert_eq!(none.chips(), 0);
 }
+
+#[test]
+fn a_window_without_memory_writes_zero_counts() {
+    let mut a = Activity::new(Box::new([]), 0, 1);
+    a.record(Some(0), 3, 0, true);
+    a.set_rx(&[0xAA, 0x55]);
+    assert_eq!(a.count(true, 0, 3, 0), 0);
+    let parsed: serde_json::Value = serde_json::from_str(&document(&a)).unwrap();
+    assert_eq!(parsed["chips"], 0);
+    let rows = parsed["validCounts"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0], "0000".repeat(CORE_IDS));
+    assert_eq!(parsed["invalidCounts"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["rx"], "");
+}
