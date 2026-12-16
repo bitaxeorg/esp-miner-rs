@@ -207,11 +207,14 @@ pub fn take_panic() -> Option<Panic> {
 static PSRAM_SIZE: AtomicUsize = AtomicUsize::new(0);
 static PSRAM_IN_USE: AtomicBool = AtomicBool::new(false);
 
-/// The PSRAM the heap takes after its internal RAM: the Bluetooth controller of the setup service
-/// leaves the internal RAM a few KiB, which a page of the web interface or a change of the
-/// settings outgrows; the web connections' buffers take 72 KiB of it.
-const PSRAM_HEAP: usize = 384 * 1024;
-/// The PSRAM the heap took: [`PSRAM_HEAP`], or 0 without PSRAM.
+/// The PSRAM the heap takes after its internal RAM, at most half of the module's: the Bluetooth
+/// controller of the setup service leaves the internal RAM a few KiB, which a page of the web
+/// interface or a change of the settings outgrows; the web connections' buffers take 72 KiB of
+/// it, and a debug report's buffers up to some 750 KiB on six chips.
+const PSRAM_HEAP: usize = 1024 * 1024;
+/// The least PSRAM the heap takes, or none.
+const PSRAM_HEAP_MIN: usize = 384 * 1024;
+/// The PSRAM the heap took, 0 without PSRAM.
 static PSRAM_HEAP_SIZE: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether the heap has a PSRAM part.
@@ -222,10 +225,11 @@ pub fn psram_heap() -> bool {
 /// Gives the heap the start of `psram`, tried after the internal RAM; returns the rest.
 pub fn add_psram_heap(psram: Option<&'static mut [u8]>) -> Option<&'static mut [u8]> {
     let memory = psram?;
-    if memory.len() < 2 * PSRAM_HEAP {
+    let size = PSRAM_HEAP.min((memory.len() / 2) & !0xFFF);
+    if size < PSRAM_HEAP_MIN {
         return Some(memory);
     }
-    let (heap, rest) = memory.split_at_mut(PSRAM_HEAP);
+    let (heap, rest) = memory.split_at_mut(size);
     // SAFETY: borrowed for the program's life and given to the heap alone; the internal regions
     // were added before, so allocations without capabilities try them first
     unsafe {
@@ -235,7 +239,7 @@ pub fn add_psram_heap(psram: Option<&'static mut [u8]>) -> Option<&'static mut [
             esp_alloc::MemoryCapability::External.into(),
         ))
     };
-    PSRAM_HEAP_SIZE.store(PSRAM_HEAP, Ordering::Relaxed);
+    PSRAM_HEAP_SIZE.store(size, Ordering::Relaxed);
     Some(rest)
 }
 
