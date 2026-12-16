@@ -869,9 +869,9 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stratum-local"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64682d80b5310d7754342ca1bdf96847aabc6beed750352d51871919e20a34d1"
+checksum = "291799ee5032ac771db7f30f0fc8804231a8d5e4a1acd051b5ad3db9d34c7f9c"
 dependencies = [
  "defmt",
  "digest 0.11.3",
