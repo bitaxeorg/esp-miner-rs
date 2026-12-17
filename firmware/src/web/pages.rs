@@ -1602,10 +1602,17 @@ pub async fn autotune() -> Reply {
             1,
             b.max_power_w as u32,
         );
+        let hashrate = (
+            "Hashrate % min",
+            "minHashrate",
+            b.limits.min_hashrate_pct,
+            0,
+            100,
+        );
         if b.has_vr_temp {
-            autotune_fields(out, "Limits", &[temp, vr, power]);
+            autotune_fields(out, "Limits", &[temp, vr, power, hashrate]);
         } else {
-            autotune_fields(out, "Limits", &[temp, power]);
+            autotune_fields(out, "Limits", &[temp, power, hashrate]);
         }
         out.push_str(
             "</div><details class='at-advanced'><summary>Advanced</summary><div class='grid grid-3'>",

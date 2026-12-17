@@ -14,6 +14,7 @@ fn limits() -> Limits {
         max_power_w: 40.0,
         max_current_a: Some(22.5),
         min_input_v: Some(4.5),
+        min_hashrate_pct: 70.0,
     }
 }
 
@@ -139,7 +140,7 @@ fn a_start_request_sets_axes_limits_and_durations() {
     let c = parse_start(
         r#"{"voltageMin":1100,"voltageMax":1200,"voltageStep":50,"frequencyMin":490,
             "frequencyMax":600,"frequencyStep":55,"maxTemp":65.5,"maxVrTemp":80,
-            "maxPower":25,"settle":10,"measure":30,"unknown":"kept out"}"#,
+            "maxPower":25,"minHashrate":80,"settle":10,"measure":30,"unknown":"kept out"}"#,
         &b,
     )
     .unwrap();
@@ -148,6 +149,7 @@ fn a_start_request_sets_axes_limits_and_durations() {
     assert_eq!(c.limits.max_temp_c, 65.5);
     assert_eq!(c.limits.max_vr_temp_c, 80.0);
     assert_eq!(c.limits.max_power_w, 25.0);
+    assert_eq!(c.limits.min_hashrate_pct, 80.0);
     // what the request cannot set stays the board's
     assert_eq!(c.limits.max_current_a, Some(22.5));
     assert_eq!(c.limits.min_input_v, Some(4.5));
@@ -173,6 +175,10 @@ fn a_start_request_beyond_the_board_is_refused() {
     assert_eq!(
         refused(r#"{"maxPower":41}"#).as_str(),
         "maxPower must be from 1 to 40"
+    );
+    assert_eq!(
+        refused(r#"{"minHashrate":101}"#).as_str(),
+        "minHashrate must be from 0 to 100"
     );
     assert_eq!(
         refused(r#"{"settle":1}"#).as_str(),
@@ -397,7 +403,7 @@ fn run_meter(
 
 fn started(sample: impl Fn(u64) -> Sample) -> PointMeter {
     let config = small_config();
-    let mut meter = PointMeter::new(&config, 1, &sample(0));
+    let mut meter = PointMeter::new(&config, 1, 1000.0, &sample(0));
     meter.applied();
     meter
 }
@@ -609,7 +615,7 @@ fn the_limits_wait_for_the_meter_to_be_armed() {
         ..steady(t)
     };
     let config = small_config();
-    let mut meter = PointMeter::new(&config, 1, &hot(0));
+    let mut meter = PointMeter::new(&config, 1, 1000.0, &hot(0));
     // applying, unarmed: the chips may still be cooling from the previous point
     assert_eq!(run_meter(&mut meter, 1, 20, hot).0, Verdict::Continue);
     assert!(!meter.cool(&hot(20)));
@@ -658,7 +664,7 @@ fn a_fault_restart_or_missing_chip_fails_a_point_at_once() {
     }
     // two chips found of three
     let config = small_config();
-    let mut meter = PointMeter::new(&config, 3, &steady(0));
+    let mut meter = PointMeter::new(&config, 3, 1000.0, &steady(0));
     let fewer = |t: u64| Sample {
         chips: 2,
         ..steady(t)
@@ -677,7 +683,7 @@ fn a_bring_up_after_a_rebase_does_not_fail_the_point() {
         ..steady(t)
     };
     let config = small_config();
-    let mut meter = PointMeter::new(&config, 1, &counted(0));
+    let mut meter = PointMeter::new(&config, 1, 1000.0, &counted(0));
     for t in 1..=5 {
         meter.rebase(&counted(t));
         assert_eq!(meter.tick(&counted(t)), Verdict::Continue, "{t}");
@@ -690,7 +696,7 @@ fn a_bring_up_after_a_rebase_does_not_fail_the_point() {
         domain_stops: if t >= 20 { 3 } else { 2 },
         ..counted(t)
     };
-    let mut meter = PointMeter::new(&config, 1, &later(0));
+    let mut meter = PointMeter::new(&config, 1, 1000.0, &later(0));
     meter.rebase(&later(6));
     meter.applied();
     let (verdict, at) = run_meter(&mut meter, 6, 100, later);
@@ -707,6 +713,7 @@ fn only_failures_that_may_leave_the_chips_bad_ask_for_a_bring_up() {
         Reason::NoHashrate,
         Reason::RegulatorFault,
         Reason::NotApplied,
+        Reason::LowHashrate,
     ] {
         assert!(reason.needs_bring_up(), "{reason:?}");
     }
@@ -734,7 +741,7 @@ fn a_chip_much_slower_than_the_others_fails_a_point() {
         slowest_chip_ghs: if t >= 20 { 10.0 } else { 1000.0 },
         ..steady(t)
     };
-    let mut meter = PointMeter::new(&config, 6, &slow(0));
+    let mut meter = PointMeter::new(&config, 6, 1000.0, &slow(0));
     meter.applied();
     let (verdict, at) = run_meter(&mut meter, 1, 700, slow);
     // twelve counter readings, every 5 s, from 20 s
@@ -751,6 +758,79 @@ fn a_point_that_hashes_nothing_fails() {
     let mut meter = started(idle);
     let (verdict, _) = run_meter(&mut meter, 1, 100, idle);
     assert!(matches!(verdict, Verdict::Finished(c) if c.reason == Reason::NoHashrate));
+}
+
+#[test]
+fn a_running_point_shows_its_readings_once_measured() {
+    let mut meter = started(steady);
+    // settling: nothing yet
+    assert_eq!(run_meter(&mut meter, 1, 9, steady).0, Verdict::Continue);
+    let live = meter.live();
+    assert_eq!(live.state, CellState::Running);
+    assert!(live.hashrate_ghs.is_nan() && live.power_w.is_nan());
+    // measured for 20 s of 30
+    assert_eq!(run_meter(&mut meter, 10, 30, steady).0, Verdict::Continue);
+    let live = meter.live();
+    assert!((live.hashrate_ghs - 1000.0).abs() < 0.01, "{live:?}");
+    assert_eq!(live.power_w, 18.0);
+    assert!((live.efficiency_j_th() - 18.0).abs() < 1e-3);
+    // in the run's running cell, its efficiency in the JSON
+    let mut run = Run::new(small_config(), 1150, 525.0);
+    run.begin(0, 1);
+    run.live(live);
+    let c = run.cells[1];
+    assert_eq!((c.state, c.power_w), (CellState::Running, 18.0));
+    let out = json(Some(&run), None);
+    assert!(
+        out.contains(r#"["running",null,1000.0,18.00,18.00,"#),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_point_under_its_least_hashrate_fails() {
+    // `steady` hashes 1000 GH/s; the least hashrate 70 % of the expected one
+    let config = small_config();
+    let measure = |expected: f32| {
+        let mut meter = PointMeter::new(&config, 1, expected, &steady(0));
+        meter.applied();
+        run_meter(&mut meter, 1, 100, steady)
+    };
+    let (verdict, at) = measure(1500.0);
+    // judged at the end of the measurement, the hashrate kept
+    assert_eq!(at, 40);
+    let Verdict::Finished(cell) = verdict else {
+        panic!("not finished")
+    };
+    assert_eq!(
+        (cell.state, cell.reason),
+        (CellState::Failed, Reason::LowHashrate)
+    );
+    assert!((cell.hashrate_ghs - 1000.0).abs() < 0.01, "{cell:?}");
+    for expected in [1400.0, f32::NAN] {
+        let (verdict, _) = measure(expected);
+        assert!(
+            matches!(verdict, Verdict::Finished(c) if c.state == CellState::Done),
+            "{expected}: {verdict:?}"
+        );
+    }
+    // no least hashrate
+    for least in [0.0, f32::NAN] {
+        let config = Config {
+            limits: Limits {
+                min_hashrate_pct: least,
+                ..limits()
+            },
+            ..small_config()
+        };
+        let mut meter = PointMeter::new(&config, 1, 1500.0, &steady(0));
+        meter.applied();
+        let (verdict, _) = run_meter(&mut meter, 1, 100, steady);
+        assert!(
+            matches!(verdict, Verdict::Finished(c) if c.state == CellState::Done),
+            "{least}: {verdict:?}"
+        );
+    }
 }
 
 // ---- encodings
@@ -797,7 +877,7 @@ fn a_test_survives_its_storage() {
     let bytes = run.encode();
     assert_eq!(
         bytes.len(),
-        2 + 1 + 1 + 2 + 2 * 6 + 2 * 2 + 2 * 5 + 2 + 4 + 9 * STORED_CELL
+        2 + 1 + 1 + 2 + 2 * 6 + 2 * 2 + 2 * 6 + 2 + 4 + 9 * STORED_CELL
     );
     let back = Run::decode(&bytes).unwrap();
     assert_eq!(back.config, run.config);
@@ -843,25 +923,37 @@ fn a_test_survives_its_storage() {
 }
 
 #[test]
-fn a_test_stored_by_the_first_format_is_read_without_its_fan() {
+fn a_test_stored_by_an_older_format_is_read() {
     let run = finished_run();
     let bytes = run.encode();
     let cells = run.grid().len();
     let header = bytes.len() - cells * STORED_CELL;
-    // the first format: version 1, cells without their last two bytes
-    let mut v1 = bytes[..header].to_vec();
-    v1[2] = 1;
-    for cell in bytes[header..].chunks(STORED_CELL) {
-        v1.extend_from_slice(&cell[..STORED_CELL - 2]);
-    }
-    let back = Run::decode(&v1).unwrap();
+    // the least hashrate, after the other limits: not in versions 1 and 2
+    let least = 2 + 1 + 1 + 2 + 2 * 6 + 2 * 2 + 2 * 5;
+    let older = |version: u8, cell: usize| {
+        let mut out = bytes[..least].to_vec();
+        out.extend_from_slice(&bytes[least + 2..header]);
+        out[2] = version;
+        for c in bytes[header..].chunks(STORED_CELL) {
+            out.extend_from_slice(&c[..cell]);
+        }
+        out
+    };
+    // the first format: cells without their last two bytes, the fan
+    let back = Run::decode(&older(1, STORED_CELL - 2)).unwrap();
     let c = back.cells[0];
     assert_eq!((c.state, c.nonces, c.errors), (CellState::Done, 512, 3));
     assert!((c.hashrate_ghs - 812.34).abs() < 0.01);
     assert!(c.fan_max_pct.is_nan());
+    assert!(back.config.limits.min_hashrate_pct.is_nan());
     assert_eq!(back.cells[3].state, CellState::Running);
     // written again, in the current format
-    assert_eq!(back.encode()[2], 2);
+    assert_eq!(back.encode()[2], VERSION);
+    // the second: the fan kept
+    let back = Run::decode(&older(2, STORED_CELL)).unwrap();
+    assert_eq!(back.cells[0].fan_max_pct, 72.0);
+    assert!(back.config.limits.min_hashrate_pct.is_nan());
+    assert_eq!(back.config.limits.max_power_w, 40.0);
 }
 
 #[test]
@@ -889,7 +981,7 @@ fn json(run: Option<&Run>, progress: Option<&Progress>) -> StdString {
 #[test]
 fn the_json_without_a_test_gives_the_defaults_and_bounds() {
     let out = json(None, None);
-    assert!(out.starts_with(r#"{"state":"idle","running":false,"settings":{"coreVoltage":1150,"frequency":525},"defaults":{"voltageMin":1000,"voltageMax":1250,"voltageStep":50,"frequencyMin":400,"frequencyMax":690,"frequencyStep":50,"maxTemp":70,"maxVrTemp":90,"maxPower":40,"settle":60,"measure":600},"bounds":{"voltageMin":1000,"voltageMax":1250,"frequencyMin":400,"frequencyMax":690,"maxTemp":72,"maxVrTemp":100,"maxPower":40,"vrTemp":true,"#), "{out}");
+    assert!(out.starts_with(r#"{"state":"idle","running":false,"settings":{"coreVoltage":1150,"frequency":525},"defaults":{"voltageMin":1000,"voltageMax":1250,"voltageStep":50,"frequencyMin":400,"frequencyMax":690,"frequencyStep":50,"maxTemp":70,"maxVrTemp":90,"maxPower":40,"minHashrate":70,"settle":60,"measure":600},"bounds":{"voltageMin":1000,"voltageMax":1250,"frequencyMin":400,"frequencyMax":690,"maxTemp":72,"maxVrTemp":100,"maxPower":40,"minHashrate":100,"vrTemp":true,"#), "{out}");
 }
 
 #[test]
@@ -905,7 +997,7 @@ fn the_json_of_a_running_test_has_every_cell() {
     };
     let out = json(Some(&run), Some(&progress));
     assert!(out.starts_with(
-        r#"{"state":"running","running":true,"settings":{"coreVoltage":1150,"frequency":525},"voltages":[1100,1150,1200],"frequencies":[490,525,550],"settle":10,"measure":30,"limits":{"maxTemp":70.0,"maxVrTemp":90.0,"maxPower":40.0,"maxCurrent":22.5,"minInputVoltage":4.50},"before":{"coreVoltage":1150,"frequency":525},"current":{"coreVoltage":1150,"frequency":490,"phase":"measuring","waiting":false,"elapsed":12,"duration":30},"remaining":368,"best":[0,0],"fields":["state","reason","hashrate","power","efficiency","tempAvg","tempMax","vrTempAvg","vrTempMax","coreVoltage","nonces","errors","seconds","fanMax"],"cells":[["done",null,812.3,14.56,17.92,55.2,57.9,null,null,1098,512,3,600,72],["failed","errors",901.0,null,null,null,null,null,null,null,40,21,12,null],["skipped",null,"#
+        r#"{"state":"running","running":true,"settings":{"coreVoltage":1150,"frequency":525},"voltages":[1100,1150,1200],"frequencies":[490,525,550],"settle":10,"measure":30,"limits":{"maxTemp":70.0,"maxVrTemp":90.0,"maxPower":40.0,"maxCurrent":22.5,"minInputVoltage":4.50,"minHashrate":70.0},"before":{"coreVoltage":1150,"frequency":525},"current":{"coreVoltage":1150,"frequency":490,"phase":"measuring","waiting":false,"elapsed":12,"duration":30},"remaining":368,"best":[0,0],"fields":["state","reason","hashrate","power","efficiency","tempAvg","tempMax","vrTempAvg","vrTempMax","coreVoltage","nonces","errors","seconds","fanMax"],"cells":[["done",null,812.3,14.56,17.92,55.2,57.9,null,null,1098,512,3,600,72],["failed","errors",901.0,null,null,null,null,null,null,null,40,21,12,null],["skipped",null,"#
     ), "{out}");
     assert_eq!(out.matches(r#"["pending""#).count(), 5);
     assert!(out.len() < json_capacity(9), "{}", out.len());

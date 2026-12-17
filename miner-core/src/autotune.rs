@@ -100,6 +100,10 @@ impl Range {
     }
 }
 
+/// The least hashrate of a point by default, in % of what its frequency should give: below it,
+/// cores stopped hashing at a core voltage too low for them.
+pub const DEFAULT_MIN_HASHRATE_PCT: f32 = 70.0;
+
 /// The steps a default test chooses from: core voltage (mV) and frequency (MHz).
 pub const VOLTAGE_STEPS: [u16; 5] = [10, 20, 25, 50, 100];
 pub const FREQUENCY_STEPS: [u16; 5] = [5, 10, 25, 50, 100];
@@ -117,6 +121,8 @@ pub struct Limits {
     pub max_current_a: Option<f32>,
     /// Least input voltage (V): below it the supply sags under the load.
     pub min_input_v: Option<f32>,
+    /// Least hashrate of a point measured, in % of what its frequency should give; NaN: none.
+    pub min_hashrate_pct: f32,
 }
 
 /// What a board allows a test, and what a test takes by default.
@@ -199,8 +205,8 @@ fn error(args: core::fmt::Arguments) -> StartError {
 
 /// A test from a start request, a JSON object whose members (all optional, the board's defaults
 /// otherwise) are `voltageMin`, `voltageMax`, `voltageStep` (mV), `frequencyMin`,
-/// `frequencyMax`, `frequencyStep` (MHz), `maxTemp`, `maxVrTemp` (°C), `maxPower` (W), `settle`
-/// and `measure` (s). Values outside what the board allows are refused, not clamped.
+/// `frequencyMax`, `frequencyStep` (MHz), `maxTemp`, `maxVrTemp` (°C), `maxPower` (W),
+/// `minHashrate` (% of the hashrate a frequency should give), `settle` and `measure` (s). Values outside what the board allows are refused, not clamped.
 pub fn parse_start(body: &str, board: &Board) -> Result<Config, StartError> {
     let mut voltage = board.voltage;
     let mut frequency = board.frequency;
@@ -212,7 +218,7 @@ pub fn parse_start(body: &str, board: &Board) -> Result<Config, StartError> {
         for member in members(trimmed) {
             let (key, value) = member.map_err(|_| error(format_args!("Invalid JSON")))?;
             let name = &key[1..key.len() - 1];
-            const KNOWN: [&str; 11] = [
+            const KNOWN: [&str; 12] = [
                 "voltageMin",
                 "voltageMax",
                 "voltageStep",
@@ -222,6 +228,7 @@ pub fn parse_start(body: &str, board: &Board) -> Result<Config, StartError> {
                 "maxTemp",
                 "maxVrTemp",
                 "maxPower",
+                "minHashrate",
                 "settle",
                 "measure",
             ];
@@ -255,6 +262,7 @@ pub fn parse_start(body: &str, board: &Board) -> Result<Config, StartError> {
                 "maxTemp" => limits.max_temp_c = real(30.0, board.max_temp_c)?,
                 "maxVrTemp" => limits.max_vr_temp_c = real(30.0, board.max_vr_temp_c)?,
                 "maxPower" => limits.max_power_w = real(1.0, board.max_power_w)?,
+                "minHashrate" => limits.min_hashrate_pct = real(0.0, 100.0)?,
                 "settle" => settle_s = whole(SETTLE_RANGE_S.0, SETTLE_RANGE_S.1)?,
                 "measure" => measure_s = whole(MEASURE_RANGE_S.0, MEASURE_RANGE_S.1)?,
                 _ => {}
@@ -356,6 +364,8 @@ pub enum Reason {
     NoHashrate = 11,
     /// The core voltage or the frequency was not reached in time.
     NotApplied = 12,
+    /// Measured under [`Limits::min_hashrate_pct`] of the hashrate expected at its frequency.
+    LowHashrate = 13,
 }
 
 impl Reason {
@@ -371,6 +381,7 @@ impl Reason {
                 | Self::NoHashrate
                 | Self::RegulatorFault
                 | Self::NotApplied
+                | Self::LowHashrate
         )
     }
 
@@ -389,6 +400,7 @@ impl Reason {
             Self::Chain => "chain",
             Self::NoHashrate => "noHashrate",
             Self::NotApplied => "notApplied",
+            Self::LowHashrate => "lowHashrate",
         }
     }
 
@@ -406,6 +418,7 @@ impl Reason {
             10 => Self::Chain,
             11 => Self::NoHashrate,
             12 => Self::NotApplied,
+            13 => Self::LowHashrate,
             _ => Self::None,
         }
     }
@@ -560,6 +573,20 @@ impl Run {
             .iter()
             .position(|c| c.state == CellState::Pending)?;
         Some((i / width, i % width))
+    }
+
+    /// Shows `cell`'s readings in the running point's place while it is measured.
+    pub fn live(&mut self, cell: Cell) {
+        if let Some(c) = self
+            .cells
+            .iter_mut()
+            .find(|c| c.state == CellState::Running)
+        {
+            *c = Cell {
+                state: CellState::Running,
+                ..cell
+            };
+        }
     }
 
     /// Marks point (`v`, `f`) as running.
@@ -838,6 +865,7 @@ pub struct PointMeter {
     /// The limits apply (after the cool-down).
     armed: bool,
     chips: u8,
+    expected_ghs: f32,
     domain_stops: u32,
     chain_restarts: u32,
     last_ms: u64,
@@ -865,8 +893,9 @@ pub struct PointMeter {
 }
 
 impl PointMeter {
-    /// A point of `config` starting at `first`, its chain of `chips` chips.
-    pub fn new(config: &Config, chips: u8, first: &Sample) -> Self {
+    /// A point of `config` starting at `first`, its chain of `chips` chips expected to hash
+    /// `expected_ghs` at its frequency (NaN: unknown, no point fails for its hashrate).
+    pub fn new(config: &Config, chips: u8, expected_ghs: f32, first: &Sample) -> Self {
         Self {
             settle_ms: u64::from(config.settle_s) * 1000,
             measure_ms: u64::from(config.measure_s) * 1000,
@@ -874,6 +903,7 @@ impl PointMeter {
             phase: Phase::Applying,
             armed: false,
             chips,
+            expected_ghs,
             domain_stops: first.domain_stops,
             chain_restarts: first.chain_restarts,
             last_ms: first.now_ms,
@@ -949,11 +979,20 @@ impl PointMeter {
     /// The cell of the point as measured so far, in `state`: the readings while measured, or for
     /// a point not measured to the end those since the limits applied, its power the highest.
     pub fn cell(&self, state: CellState, reason: Reason) -> Cell {
-        let r = if state == CellState::Done {
-            &self.measured
+        if state == CellState::Done {
+            self.cell_of(state, reason, &self.measured, true)
         } else {
-            &self.since_armed
-        };
+            self.cell_of(state, reason, &self.since_armed, false)
+        }
+    }
+
+    /// The running point as measured so far, to show while it runs: nothing before it is
+    /// measured, then the readings while measured, its power their average.
+    pub fn live(&self) -> Cell {
+        self.cell_of(CellState::Running, Reason::None, &self.measured, true)
+    }
+
+    fn cell_of(&self, state: CellState, reason: Reason, r: &Readings, mean_power: bool) -> Cell {
         let hashrate = if self.hash_ms > 0 {
             (self.hashes / (self.hash_ms as f64 / 1000.0) / 1e9) as f32
         } else {
@@ -965,7 +1004,7 @@ impl PointMeter {
             reason,
             measured_s: (self.measured_ms / 1000).min(u64::from(u16::MAX)) as u16,
             hashrate_ghs: hashrate,
-            power_w: if state == CellState::Done {
+            power_w: if mean_power {
                 r.power.mean()
             } else {
                 r.power.max
@@ -1109,7 +1148,11 @@ impl PointMeter {
             if self.hashes <= 0.0 {
                 return self.fail(Reason::NoHashrate);
             }
-            return Verdict::Finished(self.cell(CellState::Done, Reason::None));
+            let cell = self.cell(CellState::Done, Reason::None);
+            if cell.hashrate_ghs < self.expected_ghs * self.limits.min_hashrate_pct / 100.0 {
+                return self.fail(Reason::LowHashrate);
+            }
+            return Verdict::Finished(cell);
         }
         Verdict::Continue
     }
@@ -1157,6 +1200,7 @@ fn write_limits<W: Write>(j: &mut JsonWriter<W>, l: &Limits) {
             ("maxPower", l.max_power_w, 1),
             ("maxCurrent", l.max_current_a.unwrap_or(f32::NAN), 1),
             ("minInputVoltage", l.min_input_v.unwrap_or(f32::NAN), 2),
+            ("minHashrate", l.min_hashrate_pct, 1),
         ],
     );
     j.end_object();
@@ -1174,7 +1218,7 @@ fn write_cell<W: Write>(j: &mut JsonWriter<W>, c: &Cell) {
         (c.power_w, 2),
         // a failed point's power is its highest, not an average
         (
-            if c.state == CellState::Done {
+            if matches!(c.state, CellState::Done | CellState::Running) {
                 c.efficiency_j_th()
             } else {
                 f32::NAN
@@ -1288,6 +1332,7 @@ pub fn write_json<W: Write>(
             ("maxTemp", board.limits.max_temp_c, 0),
             ("maxVrTemp", board.limits.max_vr_temp_c, 0),
             ("maxPower", board.limits.max_power_w, 0),
+            ("minHashrate", board.limits.min_hashrate_pct, 0),
         ],
     );
     j.field_num("settle", DEFAULT_SETTLE_S)
@@ -1309,6 +1354,7 @@ pub fn write_json<W: Write>(
             ("maxTemp", board.max_temp_c, 0),
             ("maxVrTemp", board.max_vr_temp_c, 0),
             ("maxPower", board.max_power_w, 0),
+            ("minHashrate", 100.0, 0),
         ],
     );
     j.field_bool("vrTemp", board.has_vr_temp);
@@ -1326,10 +1372,11 @@ pub fn write_json<W: Write>(
 
 // ---- storage
 
-/// The first bytes of a stored test, and its format's version: 2 adds the fan to each cell; a
-/// test stored by version 1 is still read, its fan unknown.
+/// The first bytes of a stored test, and its format's version: 2 adds the fan to each cell, 3
+/// the least hashrate to the limits; a test stored by version 1 is still read, its fan unknown,
+/// and one by version 1 or 2 without a least hashrate.
 const MAGIC: [u8; 2] = *b"AT";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 /// A stored measurement that is unknown.
 const NONE_U16: u16 = u16::MAX;
 
@@ -1392,6 +1439,7 @@ impl Run {
         put16(&mut out, scaled(l.max_power_w, 10.0));
         put16(&mut out, scaled_opt(l.max_current_a, 10.0));
         put16(&mut out, scaled_opt(l.min_input_v, 100.0));
+        put16(&mut out, scaled(l.min_hashrate_pct, 10.0));
         put16(&mut out, self.before_mv);
         put32(&mut out, self.before_mhz.to_bits());
         for cell in cells {
@@ -1454,6 +1502,11 @@ impl Run {
             max_power_w: unscaled(r.u16()?, 10.0),
             max_current_a: unscaled_opt(r.u16()?, 10.0),
             min_input_v: unscaled_opt(r.u16()?, 100.0),
+            min_hashrate_pct: if version >= 3 {
+                unscaled(r.u16()?, 10.0)
+            } else {
+                f32::NAN
+            },
         };
         let before_mv = r.u16()?;
         let before_mhz = f32::from_bits(r.u32()?);

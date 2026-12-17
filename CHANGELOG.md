@@ -39,6 +39,14 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   of them hash at 425 MHz: about 215 GH/s instead of 120 on a Max 102.
 - The BM1370 boards ramp above 550 MHz as below it, 400 ms a step instead of 2.7 s (`bm1370`
   0.6.0), so they reach a higher frequency sooner.
+- Auto-tune: a new limit, the least hashrate of a point in % of what its frequency should give
+  (70 % by default, `minHashrate`): a point measured under it fails, which ends its core voltage's
+  row (`lowHashrate`), cores having stopped at a core voltage too low for them.
+- Auto-tune: the point being measured shows in its cell the efficiency, hashrate and power
+  measured so far.
+- Auto-tune: at its end the chips are brought up again at the settings' core voltage before their
+  frequency rises, so that cores a point left stopped hash again (a Max came back at 20 GH/s of
+  its 206).
 
 ## 0.10.0 - 2026-12-15
 

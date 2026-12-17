@@ -86,6 +86,7 @@ pub fn board() -> Board {
         max_power_w: f32::from(board::MAX_POWER_W),
         max_current_a,
         min_input_v: Some(f32::from(board::nominal_voltage_v()) * MIN_INPUT_FRACTION),
+        min_hashrate_pct: at::DEFAULT_MIN_HASHRATE_PCT,
     };
     Board::new(
         board::VOLTAGE_OPTIONS,
@@ -370,7 +371,9 @@ async fn point(
     settings: (u16, f32),
     bring_up: bool,
 ) -> Result<at::Cell, End> {
-    let mut meter = PointMeter::new(config, chips, &sample());
+    let expected_ghs =
+        f32::from(frequency) * f32::from(board::SMALL_CORE_COUNT) * f32::from(chips) / 1000.0;
+    let mut meter = PointMeter::new(config, chips, expected_ghs, &sample());
     // the chain's restarts when the bring-up was asked for; `None` once it is done, or not asked
     let mut bringing_up: Option<u32> = None;
     let mut brought_up = !bring_up;
@@ -468,6 +471,11 @@ async fn point(
         }
         if let Verdict::Finished(cell) = meter.tick(&s) {
             return Ok(cell);
+        }
+        if meter.phase() == Phase::Measuring {
+            if let Some(run) = RUN.lock().await.as_mut() {
+                run.live(meter.live());
+            }
         }
         let (phase, elapsed, duration) = match stage {
             Stage::Measure => {
@@ -568,25 +576,44 @@ async fn test(settings: (u16, f32)) -> End {
 }
 
 /// Brings the settings' core voltage and frequency back, by the same safe steps as a point when
-/// the chips mine, then drops the override.
+/// the chips mine, the chain brought up again at the settings' core voltage before the frequency
+/// rises (cores a point left stopped hash again only after a bring-up), then drops the override.
 async fn restore(end: End) {
     let target = settings::with(|s| (s.core_voltage, s.frequency));
     if power::mining() && !matches!(end, End::Overheat | End::HardwareFault | End::Paused) {
         let point = (target.0, target.1 as u16);
-        for step in steps(target) {
-            power::set_override(Some(step));
-            let mut waited_s = 0;
-            while !reached(step) && waited_s < FREQUENCY_TIMEOUT_S {
-                if !power::mining() || status::with(|s| s.overheat) {
-                    break;
-                }
-                publish(point, Phase::Restoring, false, waited_s, 0);
-                Timer::after(TICK).await;
-                waited_s += 1;
-            }
-        }
+        let [low, voltage, raised] = steps(target);
+        restore_step(point, low, None).await;
+        restore_step(point, voltage, None).await;
+        wlog!(
+            Info,
+            "autotune",
+            "bringing the chain up again at {} mV",
+            target.0
+        );
+        let restarts = status::with(|s| s.chain_restarts);
+        power::RESTART_CHAIN.signal(());
+        restore_step(point, voltage, Some(restarts)).await;
+        restore_step(point, raised, None).await;
     }
     power::set_override(None);
+}
+
+/// Moves the chips to `step` of the restore of `point` and waits, while they mine without
+/// overheating and for [`FREQUENCY_TIMEOUT_S`] at most, until they run at it, with `restarts` once
+/// the chain counted a restart since.
+async fn restore_step(point: (u16, u16), step: (u16, f32), restarts: Option<u32>) {
+    power::set_override(Some(step));
+    let mut waited_s = 0;
+    while waited_s < FREQUENCY_TIMEOUT_S {
+        let restarted = restarts.is_none_or(|r| status::with(|s| s.chain_restarts) != r);
+        if (restarted && reached(step)) || !power::mining() || status::with(|s| s.overheat) {
+            break;
+        }
+        publish(point, Phase::Restoring, false, waited_s, 0);
+        Timer::after(TICK).await;
+        waited_s += 1;
+    }
 }
 
 /// Runs the tests the web interface starts.

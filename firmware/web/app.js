@@ -1307,6 +1307,7 @@ const AUTOTUNE_REASONS = {
   power: "Power limit", current: "Current limit", inputVoltage: "Input voltage low",
   regulatorFault: "Regulator fault", hashDomain: "Hash domain stopped", chip: "Chip stopped",
   chain: "Chain error", noHashrate: "No hashrate", notApplied: "Not reached",
+  lowHashrate: "Hashrate too low",
 };
 const AUTOTUNE_ENDS = {
   completed: "Test completed", stopped: "Test stopped", interrupted: "Test interrupted by a restart",
@@ -1405,6 +1406,7 @@ function autotuneFill(at) {
   set("maxTemp", at.limits.maxTemp);
   set("maxVrTemp", at.limits.maxVrTemp);
   set("maxPower", at.limits.maxPower);
+  set("minHashrate", at.limits.minHashrate);
   set("settle", at.settle);
   set("measure", at.measure);
 }
@@ -1544,8 +1546,11 @@ function autotuneCell(c, v, f, x, y, w, h, color) {
     if (c.tempMax !== null) lines.push([c.tempMax.toFixed(1) + " °C max", ""]);
     if (c.fanMax !== null) lines.push(["fan " + c.fanMax + " % max", ""]);
   } else if (c.state === "running") {
+    // as measured so far
     const p = at.current;
-    lines.push(["testing", "at-big"]);
+    lines.push([c.efficiency !== null ? c.efficiency.toFixed(2) + " J/TH" : "testing", "at-big"]);
+    if (c.hashrate !== null) lines.push([hashSuffix(c.hashrate), ""]);
+    if (c.power !== null) lines.push([c.power.toFixed(1) + " W", ""]);
     if (p && p.duration) lines.push([(AUTOTUNE_PHASES[p.phase] || p.phase) + " " + autotuneDuration(p.duration - p.elapsed), ""]);
     else if (p) lines.push([AUTOTUNE_PHASES[p.phase] || p.phase, ""]);
   } else if (c.state === "interrupted") {
@@ -1557,10 +1562,11 @@ function autotuneCell(c, v, f, x, y, w, h, color) {
   const inUse = at.settings.coreVoltage === at.voltages[v] && Math.round(at.settings.frequency) === at.frequencies[f];
   const best = at.best && at.best[0] === v && at.best[1] === f;
   const title = [autotunePoint(at, v, f)];
-  if (c.state === "done" || c.state === "failed") {
+  if (c.state === "done" || c.state === "failed" || c.state === "running") {
     if (c.state === "failed") title.push("Failed: " + (AUTOTUNE_REASONS[c.reason] || c.reason));
+    if (c.state === "running") title.push("Testing, as measured so far");
     if (c.hashrate !== null) title.push("Hashrate: " + hashSuffix(c.hashrate));
-    if (c.power !== null) title.push((c.state === "done" ? "Power: " : "Power (highest): ") + c.power.toFixed(2) + " W");
+    if (c.power !== null) title.push((c.state === "failed" ? "Power (highest): " : "Power: ") + c.power.toFixed(2) + " W");
     if (c.efficiency !== null) title.push("Efficiency: " + c.efficiency.toFixed(2) + " J/TH");
     if (c.tempAvg !== null) title.push("ASIC: " + c.tempAvg.toFixed(1) + " °C, " + c.tempMax.toFixed(1) + " °C max");
     if (c.vrTempAvg !== null) title.push("VR: " + c.vrTempAvg.toFixed(1) + " °C, " + c.vrTempMax.toFixed(1) + " °C max");
