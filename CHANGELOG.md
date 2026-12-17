@@ -35,6 +35,10 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - The Max (BM1397) gets a new job every 35 ms instead of 60: each of its 168 cores has swept its
   part of a job's nonces in 39.5 ms at 425 MHz, and found the same nonces again until the next
   job, a third of its work, which pools reject as duplicate shares.
+- The Max (BM1397) starts its cores with a shorter clock delay (`bm1397` 0.6.1), with which more
+  of them hash at 425 MHz: about 215 GH/s instead of 120 on a Max 102.
+- The BM1370 boards ramp above 550 MHz as below it, 400 ms a step instead of 2.7 s (`bm1370`
+  0.6.0), so they reach a higher frequency sooner.
 
 ## 0.10.0 - 2026-12-15
 
