@@ -75,6 +75,45 @@ pub fn applied_voltage_mv() -> u16 {
     APPLIED_MV.lock(Cell::get)
 }
 
+/// The core voltage (mV) the regulator is to give for a target of `target_mv`: at least
+/// [`board::BRING_UP_MV`] while the chips are not running, so that they are brought up there.
+fn wanted_mv(target_mv: u16) -> u16 {
+    match board::BRING_UP_MV {
+        Some(least) if !asic::chips_running() => target_mv.max(least),
+        _ => target_mv,
+    }
+}
+
+/// Longest wait for the regulator to reach the core voltage the chips are brought up at.
+const BRING_UP_WAIT: Duration = Duration::from_secs(5);
+
+/// Waits, while mining, until the regulator gives the core voltage the chips are to be brought
+/// up at, on a board that brings them up at [`board::BRING_UP_MV`] at least. The power task moves
+/// it there within a period of the chips leaving their run.
+pub async fn bring_up_voltage() {
+    let Some(least) = board::BRING_UP_MV else {
+        return;
+    };
+    let deadline = Instant::now() + BRING_UP_WAIT;
+    while mining() {
+        let wanted = target().0.max(least);
+        if applied_voltage_mv() == wanted {
+            Timer::after(VCORE_SETTLE).await;
+            return;
+        }
+        if Instant::now() >= deadline {
+            wlog!(
+                Warn,
+                "power",
+                "core voltage not at {} mV to bring the chips up",
+                wanted
+            );
+            return;
+        }
+        Timer::after(Duration::from_millis(50)).await;
+    }
+}
+
 /// Temperatures and fan are handled this often, the regulator read every
 /// [`READINGS_EVERY`] periods.
 const PERIOD: Duration = Duration::from_secs(1);
@@ -139,7 +178,8 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
     cooling.init().await;
     let mut pid = FanPid::new();
     let overheat_mode = settings::with(|s| s.overheat_mode);
-    let (mut voltage_mv, mut frequency) = target();
+    let (target_mv, mut frequency) = target();
+    let mut voltage_mv = wanted_mv(target_mv);
     let mut state = if overheat_mode {
         wlog!(Warn, "power", "overheat mode set: cooling down first");
         State::Cooling(Instant::now())
@@ -177,7 +217,7 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
                     wlog!(Info, "power", "mining paused");
                 }
                 (Command::Resume, State::Paused) => {
-                    voltage_mv = target().0;
+                    voltage_mv = wanted_mv(target().0);
                     if power_on(&mut vcore, voltage_mv).await {
                         state = State::Mining;
                         wlog!(Info, "power", "mining resumed");
@@ -258,13 +298,22 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
                     status::update(|s| s.hardware_fault = Some(message));
                     unreadable = 0;
                     state = State::Paused;
-                } else if s_voltage != voltage_mv {
-                    // a new core voltage: the regulator moves there, or else the chips are
-                    // powered again at it
-                    voltage_mv = s_voltage;
+                } else if wanted_mv(s_voltage) != voltage_mv {
+                    // a new core voltage, or the chips brought up or running again: the
+                    // regulator moves there, or else the chips are powered again at it
+                    voltage_mv = wanted_mv(s_voltage);
                     if vcore.set_voltage(f32::from(voltage_mv) / 1000.0).await {
                         APPLIED_MV.lock(|v| v.set(voltage_mv));
-                        wlog!(Info, "power", "core voltage now {} mV", voltage_mv);
+                        if voltage_mv == s_voltage {
+                            wlog!(Info, "power", "core voltage now {} mV", voltage_mv);
+                        } else {
+                            wlog!(
+                                Info,
+                                "power",
+                                "core voltage {} mV to bring the chips up",
+                                voltage_mv
+                            );
+                        }
                     } else {
                         power_off(&mut vcore).await;
                         if !power_on(&mut vcore, voltage_mv).await {
@@ -287,7 +336,7 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
                     && vr_temp.is_none_or(|t| t <= VR_COOLED_C);
                 if !s_overheat_mode {
                     // cleared from the web interface: restart at the settings as they are
-                    voltage_mv = s_voltage;
+                    voltage_mv = wanted_mv(s_voltage);
                     frequency = s_frequency;
                     if power_on(&mut vcore, voltage_mv).await {
                         state = State::Mining;
@@ -311,6 +360,7 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
                         voltage_mv,
                         frequency
                     );
+                    voltage_mv = wanted_mv(voltage_mv);
                     if power_on(&mut vcore, voltage_mv).await {
                         state = State::Mining;
                     }

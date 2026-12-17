@@ -1297,6 +1297,7 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
     reset.set_low();
     uart.set_baudrate(DEFAULT_BAUDRATE);
     Timer::after(RESET_DURATION).await;
+    power::bring_up_voltage().await;
     let uart = Mutex::<NoopRawMutex, _>::new(uart);
     let shared = SharedUart(&uart);
     let mut chain = Chain::enumerate(board::Asic::default(), shared, NoBusy, reset, Delay).await?;
@@ -1467,6 +1468,16 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
         }
         // a new frequency waits for the end of a diagnosis, which it ends
         if let Some(target) = diag.is_none().then(|| NEW_FREQUENCY.try_take()).flatten() {
+            if !board::LIVE_FREQUENCY && target != frequency {
+                wlog!(
+                    Info,
+                    "asic",
+                    "frequency {} MHz to {} MHz: bringing the chain up again",
+                    frequency,
+                    target
+                );
+                return Ok(());
+            }
             match ramp.as_mut() {
                 Some(ramp) => ramp.target = target,
                 None if target != frequency => {

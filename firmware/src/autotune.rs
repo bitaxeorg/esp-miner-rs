@@ -352,7 +352,8 @@ enum Stage {
     /// The core voltage moved.
     Voltage,
     /// The chain brought up again at the point's core voltage, after a point that failed in a
-    /// way that may leave the chips in a bad state.
+    /// way that may leave the chips in a bad state; at every point, and at its frequency too,
+    /// on chips that do not ramp live ([`board::LIVE_FREQUENCY`]).
     BringUp,
     /// The frequency raised, if the point's is higher.
     Raise,
@@ -362,7 +363,8 @@ enum Stage {
 
 /// Runs point (`voltage` mV, `frequency` MHz) of `config` on a chain of `chips` chips: its cell,
 /// or why the test must end. With `bring_up`, the chain is brought up again once the core voltage
-/// is reached, before the frequency rises.
+/// is reached, before the frequency rises; on chips that do not ramp live, always, at the point's
+/// frequency.
 async fn point(
     config: &Config,
     voltage: u16,
@@ -376,8 +378,14 @@ async fn point(
     let mut meter = PointMeter::new(config, chips, expected_ghs, &sample());
     // the chain's restarts when the bring-up was asked for; `None` once it is done, or not asked
     let mut bringing_up: Option<u32> = None;
-    let mut brought_up = !bring_up;
+    let mut brought_up = !bring_up && board::LIVE_FREQUENCY;
     let steps = steps((voltage, f32::from(frequency)));
+    // where the chain is brought up
+    let bring_up_at = if board::LIVE_FREQUENCY {
+        steps[1]
+    } else {
+        steps[2]
+    };
     let mut stage = Stage::Lower;
     let mut waited_s = 0u32;
     power::set_override(Some(steps[0]));
@@ -405,10 +413,12 @@ async fn point(
                             wlog!(
                                 Info,
                                 "autotune",
-                                "bringing the chain up again at {} mV",
-                                voltage
+                                "bringing the chain up again at {} mV, {} MHz",
+                                bring_up_at.0,
+                                bring_up_at.1
                             );
                             bringing_up = Some(s.chain_restarts);
+                            power::set_override(Some(bring_up_at));
                             power::RESTART_CHAIN.signal(());
                             Stage::BringUp
                         }
@@ -447,15 +457,21 @@ async fn point(
                 }
             }
             Stage::BringUp => {
-                // done once the chain counted its restart and runs again at the voltage step
-                if bringing_up.is_some_and(|before| s.chain_restarts != before) && reached(steps[1])
+                // done once the chain counted its restart and runs again where it was brought up
+                if bringing_up.is_some_and(|before| s.chain_restarts != before)
+                    && reached(bring_up_at)
                 {
                     meter.rebase(&s);
                     brought_up = true;
                     bringing_up = None;
                     waited_s = 0;
                     power::set_override(Some(steps[2]));
-                    stage = Stage::Raise;
+                    stage = if board::LIVE_FREQUENCY {
+                        Stage::Raise
+                    } else {
+                        meter.applied();
+                        Stage::Measure
+                    };
                 } else {
                     waited_s += 1;
                     if waited_s > FREQUENCY_TIMEOUT_S {
@@ -583,18 +599,28 @@ async fn restore(end: End) {
     if power::mining() && !matches!(end, End::Overheat | End::HardwareFault | End::Paused) {
         let point = (target.0, target.1 as u16);
         let [low, voltage, raised] = steps(target);
-        restore_step(point, low, None).await;
-        restore_step(point, voltage, None).await;
+        // a chain that does not ramp live is brought up at the settings' frequency
+        let brought_up_at = if board::LIVE_FREQUENCY {
+            restore_step(point, low, None).await;
+            restore_step(point, voltage, None).await;
+            voltage
+        } else {
+            raised
+        };
         wlog!(
             Info,
             "autotune",
-            "bringing the chain up again at {} mV",
-            target.0
+            "bringing the chain up again at {} mV, {} MHz",
+            brought_up_at.0,
+            brought_up_at.1
         );
         let restarts = status::with(|s| s.chain_restarts);
+        power::set_override(Some(brought_up_at));
         power::RESTART_CHAIN.signal(());
-        restore_step(point, voltage, Some(restarts)).await;
-        restore_step(point, raised, None).await;
+        restore_step(point, brought_up_at, Some(restarts)).await;
+        if board::LIVE_FREQUENCY {
+            restore_step(point, raised, None).await;
+        }
     }
     power::set_override(None);
 }

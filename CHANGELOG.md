@@ -44,6 +44,11 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   row (`lowHashrate`), cores having stopped at a core voltage too low for them.
 - Auto-tune: the point being measured shows in its cell the efficiency, hashrate and power
   measured so far.
+- Max: the chip is brought up at 1450 mV at least, then its core voltage comes down to the
+  settings': it hashes with the cores its bring-up's voltage woke, all of them at 1450 mV, about
+  three quarters at 1400 mV (a Max at 1400 mV went from 206 to 255 GH/s of its 269).
+- Max: a new frequency brings the chip up again at it, and the auto-tune brings it up at every
+  point, instead of a live ramp, after which its cores hashed less.
 - Auto-tune: at its end the chips are brought up again at the settings' core voltage before their
   frequency rises, so that cores a point left stopped hash again (a Max came back at 20 GH/s of
   its 206).
