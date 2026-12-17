@@ -2543,7 +2543,17 @@ fn handle_response(
     let Some(job) = book.get(n.job_id as u8) else {
         match counting.as_mut() {
             Some(c) => c.record(nonce, None),
-            None => warn!("nonce {:#010x} for unknown job id {}", nonce, n.job_id),
+            None => {
+                warn!("nonce {:#010x} for unknown job id {}", nonce, n.job_id);
+                #[cfg(feature = "lab")]
+                wlog!(
+                    Warn,
+                    "asic",
+                    "nonce {:08x} for unknown job id {}",
+                    nonce,
+                    n.job_id
+                );
+            }
         }
         return None;
     };
@@ -2564,6 +2574,16 @@ fn handle_response(
             "invalid nonce {:#010x} (difficulty {}): wrong job data or hardware error",
             nonce, checked.difficulty
         );
+        #[cfg(feature = "lab")]
+        wlog!(
+            Warn,
+            "asic",
+            "invalid nonce {:08x} id {} ms {} d {}",
+            nonce,
+            n.job_id,
+            n.midstate.map_or(-1, |m| m as i32),
+            checked.difficulty
+        );
         return Some(Err(()));
     }
     if crate::selftest::active() {
@@ -2580,6 +2600,20 @@ fn handle_response(
     info!(
         "nonce {:#010x}: difficulty {} (pool {})",
         nonce, checked.difficulty, pool_difficulty
+    );
+    #[cfg(feature = "lab")]
+    wlog!(
+        Info,
+        "asic",
+        "nonce {:08x} id {} ms {} job {} en2 {} vb {:08x} d {:.0} need {:.0}",
+        nonce,
+        n.job_id,
+        n.midstate.map_or(-1, |m| m as i32),
+        job.pool_job_id,
+        crate::pool::lab_hex(&job.extranonce2),
+        checked.version_bits.unwrap_or(0),
+        checked.difficulty,
+        pool_difficulty
     );
     if checked.difficulty >= pool_difficulty {
         let share = Share {

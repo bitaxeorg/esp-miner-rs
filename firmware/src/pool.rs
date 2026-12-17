@@ -680,6 +680,16 @@ impl Setup {
     }
 }
 
+/// `bytes` in hexadecimal, for the lab's log lines.
+#[cfg(feature = "lab")]
+pub fn lab_hex(bytes: &[u8]) -> String<64> {
+    let mut out = String::new();
+    for b in bytes {
+        let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
+    }
+    out
+}
+
 /// The pool connection, its lines read on the way for what the Stratum client doesn't report:
 /// the reason of a failed answer, and the pool's message for the user (its banner).
 struct Sniff<C> {
@@ -703,6 +713,8 @@ impl<C> Sniff<C> {
             if b == b'\n' {
                 if !self.overflow {
                     if let Ok(text) = core::str::from_utf8(&self.line) {
+                        #[cfg(feature = "lab")]
+                        wlog!(Info, "rx", "{}", text);
                         notice(text);
                     }
                 }
@@ -845,6 +857,17 @@ async fn run<
         if authorized {
             while let Ok(share) = SHARES.try_receive() {
                 busy = true;
+                #[cfg(feature = "lab")]
+                wlog!(
+                    Info,
+                    "pool",
+                    "submit job {} en2 {} ntime {:08x} nonce {:08x} vb {:08x}",
+                    share.job_id,
+                    lab_hex(&share.extranonce2),
+                    share.ntime,
+                    share.nonce,
+                    share.version_bits.unwrap_or(0)
+                );
                 client
                     .send_submit(stratum_v1::Share {
                         job_id: share.job_id.as_str().into(),
@@ -980,6 +1003,17 @@ async fn handle_message<
                 .map_or(0.0, |work| network_difficulty(work.nbits));
             if let Some(work) = client.work() {
                 crate::clock::follow_ntime(work.ntime);
+                #[cfg(feature = "lab")]
+                wlog!(
+                    Info,
+                    "pool",
+                    "work job {} clean {} ntime {:08x} version {:08x} difficulty {}",
+                    work.job_id,
+                    clean_jobs,
+                    work.ntime,
+                    work.version,
+                    *work_difficulty
+                );
             }
             let coinbase = client.work().and_then(|work| {
                 coinbase_info(
