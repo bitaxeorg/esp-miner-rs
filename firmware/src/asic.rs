@@ -48,7 +48,7 @@ use miner_core::{
     regdump::{Dump, TxLog, PASSES, RX_MAX},
     scoreboard::Entry,
     share::{check_nonce, CheckedNonce, Share},
-    timing::{asic_difficulty, job_interval_ms},
+    timing::{asic_difficulty, job_interval_ms, midstate_job_versions},
 };
 
 use crate::{
@@ -301,21 +301,26 @@ fn chip_model(frequency: f32) -> board::Asic {
     model
 }
 
-/// The versions the chips hash a job of `mask` with: those of the mask's bits they roll, or its
-/// midstates.
-fn rolled_versions(mask: u32) -> f32 {
+/// The versions the chips hash a job of `mask` with: those of the mask's bits they roll, or, for
+/// a job of midstates, the part of them the chain's cores sweep once (`midstate_job_versions`).
+fn rolled_versions(mask: u32, chain: &AsicChain<'_, '_, '_>) -> f32 {
     if board::HW_VERSION_ROLLING {
         (1u64 << (mask & VERSION_MASK_REQUEST).count_ones()) as f32
     } else {
-        midstate::count(mask, MAX_MIDSTATES) as f32
+        midstate_job_versions(
+            midstate::count(mask, MAX_MIDSTATES) as u32,
+            board::Asic::default().core_count() as u32,
+            chain.asic_cnt as u32,
+            chain.asic_addr_interval as u32,
+        )
     }
 }
 
-/// How long the chips take to hash a job of `mask` at `expected_ghs`.
-fn job_interval(expected_ghs: f32, mask: u32) -> Duration {
+/// How long the chips of `chain` take to hash a job of `mask` at `expected_ghs`.
+fn job_interval(expected_ghs: f32, mask: u32, chain: &AsicChain<'_, '_, '_>) -> Duration {
     Duration::from_millis(u64::from(job_interval_ms(
         expected_ghs,
-        rolled_versions(mask),
+        rolled_versions(mask, chain),
     )))
 }
 
@@ -618,7 +623,7 @@ async fn measure_activity(
                 &job,
             )
             .await?;
-            next_job = Instant::now() + job_interval(expected, job.version_mask);
+            next_job = Instant::now() + job_interval(expected, job.version_mask, chain);
             book.insert(id, job);
             activity.jobs += 1;
         }
@@ -733,7 +738,7 @@ async fn run_nonce_probe(
         },
         midstate_job: 0,
         book: JobBook::new(),
-        interval: job_interval(chain.theoretical_hashrate_ghs(), job.version_mask),
+        interval: job_interval(chain.theoretical_hashrate_ghs(), job.version_mask, chain),
         job,
         tap: Some(tap),
     };
@@ -1314,7 +1319,7 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
         "mining at {} MHz, {} GH/s expected, a new job every {} ms",
         frequency,
         expected,
-        job_interval(expected, VERSION_MASK_REQUEST).as_millis()
+        job_interval(expected, VERSION_MASK_REQUEST, &chain).as_millis()
     );
     let asics = chain.asic_cnt as u8;
     status::update(|s| {
@@ -1537,7 +1542,7 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                     "mining at {} MHz, {} GH/s expected, a new job every {} ms",
                     frequency,
                     expected,
-                    job_interval(expected, chip_mask).as_millis()
+                    job_interval(expected, chip_mask, &chain).as_millis()
                 );
                 status::update(|s| {
                     s.expected_hashrate_ghs = expected;
@@ -1748,15 +1753,23 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                 )
                 .await?;
                 // a job that rolls fewer versions lasts less
-                next_job = Instant::now() + job_interval(expected, job.version_mask);
+                next_job = Instant::now() + job_interval(expected, job.version_mask, &chain);
                 LAST_JOB_MS.store(Instant::now().as_millis() as u32, Ordering::Relaxed);
                 book.insert(id, job);
             }
         }
-        Timer::after(if diag.is_some() {
-            DIAG_POLL_PERIOD
+        let now = Instant::now();
+        let poll = now
+            + if diag.is_some() {
+                DIAG_POLL_PERIOD
+            } else {
+                POLL_PERIOD
+            };
+        // the next job is sent on time, not up to a polling period late
+        Timer::at(if next_job > now {
+            poll.min(next_job)
         } else {
-            POLL_PERIOD
+            poll
         })
         .await;
     }

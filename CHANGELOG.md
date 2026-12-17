@@ -32,6 +32,9 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   adds which bits of a nonce name the chip that found it, each chip mining fixed jobs alone at its
   own address, then the first chip at other addresses and nonce offsets. Mining stops for four to
   six minutes.
+- The Max (BM1397) gets a new job every 35 ms instead of 60: each of its 168 cores has swept its
+  part of a job's nonces in 39.5 ms at 425 MHz, and found the same nonces again until the next
+  job, a third of its work, which pools reject as duplicate shares.
 
 ## 0.10.0 - 2026-12-15
 

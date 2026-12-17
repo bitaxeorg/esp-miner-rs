@@ -7,8 +7,9 @@ pub const MAX_JOB_INTERVAL_MS: u32 = 2_000;
 
 /// How often to send a new job so the chips never run out of work.
 ///
-/// A job lasts as long as the chain takes to roll the full 32-bit nonce space times the number of
-/// versions it rolls (hardware version rolling or midstates). The result is clamped to
+/// A job lasts as long as the chain takes to roll the full 32-bit nonce space times
+/// `rolled_versions`: the versions it rolls with hardware version rolling, or
+/// [`midstate_job_versions`] for a job of midstates. The result is clamped to
 /// [`MIN_JOB_INTERVAL_MS`]..=[`MAX_JOB_INTERVAL_MS`].
 pub fn job_interval_ms(hashrate_ghs: f32, rolled_versions: f32) -> u32 {
     let hashes = 4_294_967_296.0 * rolled_versions;
@@ -18,6 +19,22 @@ pub fn job_interval_ms(hashrate_ghs: f32, rolled_versions: f32) -> u32 {
     } else {
         (ms as u32).max(MIN_JOB_INTERVAL_MS)
     }
+}
+
+/// The part of a job's sweep a midstate job is given before the next one replaces it: the next
+/// job reaches the chips a frame and a polling period later, before the cores start over.
+pub const MIDSTATE_JOB_MARGIN: f32 = 0.9;
+
+/// The versions to give [`job_interval_ms`] for a job of `midstates` midstates on a chain of
+/// `asic_cnt` chips of `cores` cores, `addr_interval` apart: each core sweeps
+/// `2^32 / 2^⌈log2(cores)⌉` nonces of its chip's share of the nonce range, `addr_interval / 256`,
+/// then starts over and finds the same nonces again. So the chain sweeps
+/// `cores / 2^⌈log2(cores)⌉ × addr_interval × asic_cnt / 256` of the range for each midstate, of
+/// which a job is given [`MIDSTATE_JOB_MARGIN`].
+pub fn midstate_job_versions(midstates: u32, cores: u32, asic_cnt: u32, addr_interval: u32) -> f32 {
+    let cores_up = cores.max(1).next_power_of_two();
+    let sweep = cores as f32 / cores_up as f32 * (addr_interval * asic_cnt) as f32 / 256.0;
+    midstates as f32 * sweep * MIDSTATE_JOB_MARGIN
 }
 
 /// The chips' difficulty for a chain of `expected_ghs`: the power of two that has it report a
@@ -57,8 +74,16 @@ mod tests {
 
     #[test]
     fn bm1397_with_4_midstates() {
-        // 425 MHz * 672 small cores
-        assert_eq!(job_interval_ms(285.6, 4.0), 60);
+        // 425 MHz * 672 small cores: each of the 168 cores sweeps 2^24 nonces in 39.5 ms
+        let versions = midstate_job_versions(4, 168, 1, 256);
+        assert!((versions - 4.0 * 168.0 / 256.0 * 0.9).abs() < 1e-6);
+        assert_eq!(job_interval_ms(285.6, versions), 35);
+        // eight chips 32 apart: each core sweeps 2^21 nonces in 4.9 ms
+        let versions = midstate_job_versions(4, 168, 8, 32);
+        assert!((versions - 4.0 * 168.0 / 256.0 * 0.9).abs() < 1e-6);
+        assert_eq!(job_interval_ms(8.0 * 285.6, versions), MIN_JOB_INTERVAL_MS);
+        // one midstate
+        assert!((midstate_job_versions(1, 168, 1, 256) - 168.0 / 256.0 * 0.9).abs() < 1e-6);
     }
 
     #[test]
