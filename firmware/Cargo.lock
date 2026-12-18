@@ -3750,9 +3750,9 @@ dependencies = [
 
 [[package]]
 name = "stratum-v1"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b73207101bc02d47e34c99b41e33e19fb665e12ef03ad02316dbe4c8c8d88dfe"
+checksum = "299d5d1261362791820053fb0d0bfb6001d6bd3266d7191193b231af0349127a"
 dependencies = [
  "bitcoin_hashes 1.2.0",
  "defmt 1.2.0",

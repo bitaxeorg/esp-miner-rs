@@ -835,7 +835,7 @@ async fn run<
                     credentials,
                     &mut submitted,
                     &mut work_difficulty,
-                    pool.payout_user(),
+                    pool,
                 )
                 .await?;
             }
@@ -926,7 +926,7 @@ async fn handle_message<
     credentials: &(String<64>, String<64>),
     submitted: &mut Deque<Instant, 16>,
     work_difficulty: &mut f64,
-    payout_user: Option<&str>,
+    pool: &PoolConfig,
 ) -> Result<(), SessionError> {
     match msg {
         Message::Configured => client.send_connect(Some(CLIENT_NAME.into())).await?,
@@ -938,6 +938,12 @@ async fn handle_message<
         Message::Authorized => {
             *authorized = true;
             wlog!(Info, "pool", "authorized");
+            // offered in `mining.configure` too, which most pools ignore
+            if pool.suggested_difficulty > 0 {
+                client
+                    .send_suggest_difficulty(pool.suggested_difficulty)
+                    .await?;
+            }
             status::update(|s| {
                 s.pool_connected = true;
                 s.submitted = 0;
@@ -985,6 +991,23 @@ async fn handle_message<
                 }
             });
         }
+        Message::DifficultySuggestion { difficulty, result } => {
+            if let Ok(true) = result {
+                wlog!(Info, "pool", "suggested difficulty {} accepted", difficulty);
+            } else {
+                // the reason read on the way is the suggestion's, not a share's
+                let reason = LAST_ERROR.lock(|e| e.borrow_mut().take());
+                wlog!(
+                    Info,
+                    "pool",
+                    "suggested difficulty {} not accepted: {}",
+                    difficulty,
+                    reason
+                        .as_deref()
+                        .unwrap_or(miner_core::stratum_line::UNKNOWN)
+                );
+            }
+        }
         Message::VersionMask(mask) => VERSION_MASK.lock(|m| m.set(mask)),
         Message::Difficulty(diff) => {
             wlog!(Info, "pool", "difficulty {}", diff);
@@ -1021,7 +1044,7 @@ async fn handle_message<
                     &work.coinb2,
                     client.extranonce1().len(),
                     client.extranonce2_size(),
-                    payout_user,
+                    pool.payout_user(),
                 )
             });
             status::update(|s| {

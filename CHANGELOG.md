@@ -67,6 +67,9 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   as at boot.
 - A hash domain that stops after a pause or an overheat is brought back at once, where it waited
   10 minutes after the last time one was.
+- A Stratum V1 pool's suggested difficulty is also sent as `mining.suggest_difficulty` once
+  authorized, as ESP-Miner does: public-pool and other pools read only that, and kept their own
+  starting difficulty (100,000 on public-pool).
 
 ## 0.10.0 - 2026-12-15
 
