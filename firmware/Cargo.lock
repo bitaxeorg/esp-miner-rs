@@ -2640,8 +2640,9 @@ dependencies = [
 
 [[package]]
 name = "lhash"
-version = "1.1.0"
-source = "git+https://github.com/GPTechinno/lhash?branch=sha1-compact#cf802c85bd41ba4b3b94081ff6db03976dbbf34e"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab873da07ef84ecfcd1b180c080ed2481bcc4c1c8a6c006e4829ec080e38b1fc"
 
 [[package]]
 name = "libc"
