@@ -17,6 +17,9 @@ and the clients of the API (AxeOS, the swarm, apps) work with both.
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
 
+- Stratum Local: update `stratum-local` to 0.5.1 and reuse its job validation and coinbase streaming
+  helpers.
+
 ## 0.11.0 - 2026-12-18
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
