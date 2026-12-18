@@ -17,6 +17,10 @@ and the clients of the API (AxeOS, the swarm, apps) work with both.
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
 
+## 0.11.0 - 2026-12-18
+
+ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
+
 - Core Diagnosis, Weak Cores (the BM1368 and BM1370 boards): the cores the last diagnosis found in
   error can run on a second clock 12.5 MHz below the chip's, with as many healthy cores slowed in
   each other hash domain so that the domains' supply tiers stay balanced. A diagnosis tries it and
@@ -79,6 +83,9 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   cores have no hit count to read, so their errors and hash clocks are not measured (`coreCounts`
   false in `GET /api/system/cores`). The page gives a core's hits a second at the frequency set,
   where it said two whatever the chip.
+- `/api/system/info` gives `projectName`, `esp-miner-rs`.
+- Stratum Local (`stratum-local` 0.5): a job whose outputs pay less than the block's value, the
+  rest left as fees, is taken, where it was refused.
 
 ## 0.10.0 - 2026-12-15
 
