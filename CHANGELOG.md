@@ -52,6 +52,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - Max: while the auto-tune runs its points, the chip reports its nonces at difficulty 8 instead
   of 64, so that the hashrate it measures from them is less noisy (about 2 % in 5 minutes
   instead of 6 %).
+- Max: the auto-tune may test from 300 MHz and up to 1550 mV, beyond the settings' options; its
+  default test stays within them.
 - Auto-tune: at its end the chips are brought up again at the settings' core voltage before their
   frequency rises, so that cores a point left stopped hash again (a Max came back at 20 GH/s of
   its 206).

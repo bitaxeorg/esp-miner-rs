@@ -126,6 +126,13 @@ pub const BRING_UP_MV: Option<u16> = Some(1450);
 #[cfg(not(feature = "asic-bm1397"))]
 pub const BRING_UP_MV: Option<u16> = None;
 
+/// The core voltages (mV) and frequencies (MHz) an auto-tune may test beyond the settings'
+/// options, `((least, most), (least, most))`: a BM1397 from 300 MHz and up to 1550 mV.
+#[cfg(feature = "asic-bm1397")]
+pub const AUTOTUNE_BOUNDS: Option<((u16, u16), (u16, u16))> = Some(((1100, 1550), (300, 600)));
+#[cfg(not(feature = "asic-bm1397"))]
+pub const AUTOTUNE_BOUNDS: Option<((u16, u16), (u16, u16))> = None;
+
 /// Whether the chips ramp to a new frequency while they mine. A BM1397 whose frequency is raised
 /// live loses cores: its chain is brought up again at the new frequency instead.
 pub const LIVE_FREQUENCY: bool = cfg!(not(feature = "asic-bm1397"));

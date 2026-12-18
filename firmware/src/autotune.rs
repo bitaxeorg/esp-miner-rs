@@ -74,7 +74,7 @@ static PROGRESS: BlockingMutex<CriticalSectionRawMutex, Cell<Option<Progress>>> 
     BlockingMutex::new(Cell::new(None));
 
 /// What this board allows a test, and its default test: the core voltages and frequencies the
-/// settings offer, the chip temperature below the overheat cut, the regulator temperature below
+/// settings offer (wider bounds where [`board::AUTOTUNE_BOUNDS`] gives them), the chip temperature below the overheat cut, the regulator temperature below
 /// its cut where it is measured, the board's power, and on a TPS546 its current below its
 /// overcurrent warning; the input voltage within a tenth of its nominal value.
 pub fn board() -> Board {
@@ -90,14 +90,20 @@ pub fn board() -> Board {
         min_input_v: Some(f32::from(board::nominal_voltage_v()) * MIN_INPUT_FRACTION),
         min_hashrate_pct: at::DEFAULT_MIN_HASHRATE_PCT,
     };
-    Board::new(
+    let mut b = Board::new(
         board::VOLTAGE_OPTIONS,
         board::FREQUENCY_OPTIONS,
         limits,
         thermal::OVERHEAT_C - TEMP_LIMIT_MARGIN_C,
         power::VR_OVERHEAT_C - VR_LIMIT_MARGIN_C,
         cfg!(feature = "vcore-tps546"),
-    )
+    );
+    // a test may go beyond the options where the board allows it; its default stays within them
+    if let Some(((vlo, vhi), (flo, fhi))) = board::AUTOTUNE_BOUNDS {
+        b.voltage_mv = (b.voltage_mv.0.min(vlo), b.voltage_mv.1.max(vhi));
+        b.frequency_mhz = (b.frequency_mhz.0.min(flo), b.frequency_mhz.1.max(fhi));
+    }
+    b
 }
 
 fn refused(message: &str) -> StartError {
