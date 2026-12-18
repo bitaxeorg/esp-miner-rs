@@ -133,11 +133,11 @@ const VR_COOLED_C: f32 = 95.0;
 /// they stay off.
 const COOLED_C: f32 = 45.0;
 const COOLING_MIN: Duration = Duration::from_secs(30);
-/// Steps down after an overheat, and the floors.
+/// Steps down after an overheat, and the voltage's floor; the frequency's is the lowest the
+/// settings offer. Neither raises a setting already below its floor.
 const OVERHEAT_VOLTAGE_STEP_MV: u16 = 100;
 const OVERHEAT_FREQUENCY_STEP_MHZ: f32 = 100.0;
 const MIN_VOLTAGE_MV: u16 = 1000;
-const MIN_FREQUENCY_MHZ: f32 = 400.0;
 /// Fan duty while paused.
 const PAUSED_FAN_PERCENT: f32 = 30.0;
 /// Periods without a chip temperature, the chips mining, after which the core power is cut.
@@ -356,8 +356,16 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
                 } else if cooled {
                     voltage_mv = s_voltage
                         .saturating_sub(OVERHEAT_VOLTAGE_STEP_MV)
-                        .max(MIN_VOLTAGE_MV);
-                    frequency = (s_frequency - OVERHEAT_FREQUENCY_STEP_MHZ).max(MIN_FREQUENCY_MHZ);
+                        .max(MIN_VOLTAGE_MV)
+                        .min(s_voltage);
+                    let min_frequency = board::FREQUENCY_OPTIONS
+                        .iter()
+                        .copied()
+                        .min()
+                        .map_or(0.0, f32::from);
+                    frequency = (s_frequency - OVERHEAT_FREQUENCY_STEP_MHZ)
+                        .max(min_frequency)
+                        .min(s_frequency);
                     let (v, f) = (voltage_mv, frequency);
                     let _ = settings::update(|s| {
                         s.core_voltage = v;

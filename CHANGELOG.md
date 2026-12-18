@@ -70,6 +70,10 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - A Stratum V1 pool's suggested difficulty is also sent as `mining.suggest_difficulty` once
   authorized, as ESP-Miner does: public-pool and other pools read only that, and kept their own
   starting difficulty (100,000 on public-pool).
+- The Max offers 300 to 375 MHz in its settings, so a frequency there no longer brings the
+  dashboard's low frequency warning (AxeOS's too), and its default auto-tune covers them.
+- After an overheat the frequency comes down no lower than the lowest one the settings offer,
+  where it stopped at 400 MHz, and neither it nor the core voltage is ever raised by it.
 
 ## 0.10.0 - 2026-12-15
 

@@ -433,7 +433,9 @@ pub const HASH_DOMAINS: u8 = 8;
 
 /// Frequencies (MHz) and core voltages (mV) offered in the settings.
 #[cfg(feature = "asic-bm1397")]
-pub const FREQUENCY_OPTIONS: &[u16] = &[400, 425, 450, 475, 485, 500, 525, 550, 575, 600];
+pub const FREQUENCY_OPTIONS: &[u16] = &[
+    300, 325, 350, 375, 400, 425, 450, 475, 485, 500, 525, 550, 575, 600,
+];
 #[cfg(feature = "asic-bm1366")]
 pub const FREQUENCY_OPTIONS: &[u16] = &[400, 425, 450, 475, 485, 500, 525, 550, 575];
 #[cfg(feature = "asic-bm1368")]
