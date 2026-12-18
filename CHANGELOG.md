@@ -74,6 +74,11 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   dashboard's low frequency warning (AxeOS's too), and its default auto-tune covers them.
 - After an overheat the frequency comes down no lower than the lowest one the settings offer,
   where it stopped at 400 MHz, and neither it nor the core voltage is ever raised by it.
+- The Max (BM1397) gets the Core Diagnosis (`bm1397` 0.6.2): each core's good nonces at
+  difficulty 1 are counted, which finds its dead and slow cores, drawn in four rows of 42; its
+  cores have no hit count to read, so their errors and hash clocks are not measured (`coreCounts`
+  false in `GET /api/system/cores`). The page gives a core's hits a second at the frequency set,
+  where it said two whatever the chip.
 
 ## 0.10.0 - 2026-12-15
 

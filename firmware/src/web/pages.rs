@@ -1454,21 +1454,35 @@ pub async fn settings_page() -> Reply {
 pub async fn cores() -> Reply {
     use miner_core::core_diag::{CLOCK_PERCENT, DEFAULT_DURATION_S, ERROR_MIN, ERROR_PERCENT};
     layout(Page::Settings, "AxeOS Core Diagnosis", |out| {
+        let counts = crate::cores::counts_cores();
         out.push_str(
             "<div class='card' id='cores'><h2>Core Diagnosis</h2>\
-             <p class='muted'>Checks each core of the ASIC while it mines on the pool. Every core counts the \
-             hashes it finds at difficulty 1 (its hits); its chip checks each one again and returns the good ones \
-             as nonces. For the time chosen the chips return every nonce of difficulty 1, counted by the core \
-             that found it: a core's hits that never came back are its errors. Each core's hash clock is \
-             measured at the end. Mining goes on meanwhile, with the same shares and statistics.</p>",
+             <p class='muted'>Checks each core of the ASIC while it mines on the pool. ",
         );
+        out.push_str(if counts {
+            "Every core counts the hashes it finds at difficulty 1 (its hits); its chip checks each one \
+             again and returns the good ones as nonces. For the time chosen the chips return every nonce of \
+             difficulty 1, counted by the core that found it: a core's hits that never came back are its \
+             errors. Each core's hash clock is measured at the end."
+        } else {
+            "For the time chosen the chips return every nonce of difficulty 1, and each good one is counted \
+             by the core that found it (its hits), which finds the dead and slow cores. This ASIC has no hit \
+             count of its cores to read: the hits a core finds and never returns, its errors, and its hash \
+             clock are not measured."
+        });
+        out.push_str(" Mining goes on meanwhile, with the same shares and statistics.</p>");
         if !crate::cores::supported() {
             out.push_str(
                 "<div class='message info'>The ASIC of this board cannot be diagnosed core by core: \
-                 only the BM1366, BM1368 and BM1370 let their cores be read.</div></div>",
+                 it does not tell which core found a nonce.</div></div>",
             );
             return;
         }
+        // hits a second of a core with every small core, at the frequency set
+        let hits_per_s = crate::settings::with(|s| s.frequency) as f64
+            * 1e6
+            * crate::cores::small_cores().per_core as f64
+            / 4_294_967_296.0;
         let _ = write!(
             out,
             "<div id='cd-status' class='at-status'></div>\
@@ -1491,12 +1505,24 @@ pub async fn cores() -> Reply {
         }
         let _ = write!(
             out,
-            "</select></div><div class='help'>Longer is more precise: a core finds about two hits a second. \
-             A core is in error from {ERROR_MIN} errors that are {ERROR_PERCENT} % of its hits, slow when far below \
-             the median of its chip, and its clock off beyond {CLOCK_PERCENT} % of its chip's median.</div>\
+            "</select></div><div class='help'>Longer is more precise: a core finds about {hits_per_s:.1} hits a second. "
+        );
+        if counts {
+            let _ = write!(
+                out,
+                "A core is in error from {ERROR_MIN} errors that are {ERROR_PERCENT} % of its hits, slow when far \
+                 below the median of its chip, and its clock off beyond {CLOCK_PERCENT} % of its chip's median."
+            );
+        } else {
+            out.push_str(
+                "A core is dead without a hit, slow when far below the median of its chip.",
+            );
+        }
+        out.push_str(
+            "</div>\
              <div class='buttons'><button class='btn' type='submit' id='cd-start'>Start</button>\
              <button class='btn btn-danger hidden' type='button' id='cd-stop' onclick='coresStop()'>Stop</button></div>\
-             </form></div>"
+             </form></div>",
         );
         if crate::coretune::supported() {
             use miner_core::core_tune::{MIN_TRIAL_S, STEP_MHZ};

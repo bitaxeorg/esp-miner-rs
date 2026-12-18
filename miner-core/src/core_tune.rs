@@ -76,9 +76,8 @@ impl Figures {
         };
         for chip in 0..d.chips() {
             for core in 0..d.cores() {
-                let r = d.core(chip, core);
-                f.hits = f.hits.saturating_add(r.hits().unwrap_or(0));
-                f.errors = f.errors.saturating_add(r.errors().unwrap_or(0));
+                f.hits = f.hits.saturating_add(d.hits(chip, core).unwrap_or(0));
+                f.errors = f.errors.saturating_add(d.errors(chip, core).unwrap_or(0));
             }
         }
         f
@@ -145,6 +144,9 @@ pub fn plan(d: &Diagnosis) -> Result<Plan, &'static str> {
     if d.slowed_cores > 0 {
         return Err("The last diagnosis ran with cores slowed: run a new one");
     }
+    if !d.core_counts {
+        return Err("The last diagnosis could not count each core's errors");
+    }
     let domains = d.domains().max(1);
     let per_domain = d.cores() / domains;
     let cap = (per_domain / MAX_SHARE_DIVISOR).max(1);
@@ -155,7 +157,7 @@ pub fn plan(d: &Diagnosis) -> Result<Plan, &'static str> {
         let verdicts: Vec<Verdict> = (0..d.cores())
             .map(|core| d.verdict(chip, core, &stats))
             .collect();
-        let errors = |core: usize| d.core(chip, core).errors().unwrap_or(0);
+        let errors = |core: usize| d.errors(chip, core).unwrap_or(0);
         // each domain's cores in error, the worst first, at most `cap`
         let mut weak: Vec<Vec<usize>> = alloc::vec![Vec::new(); domains];
         for (core, verdict) in verdicts.iter().enumerate() {
@@ -184,7 +186,7 @@ pub fn plan(d: &Diagnosis) -> Result<Plan, &'static str> {
                     })
                     .collect();
                 healthy.sort_by_key(|&core| {
-                    let hits = d.core(chip, core).hits().unwrap_or(0);
+                    let hits = d.hits(chip, core).unwrap_or(0);
                     (errors(core), core::cmp::Reverse(hits), core)
                 });
                 let need = k - weak.len();

@@ -1879,8 +1879,8 @@ async fn read_chip_counters(
     })
 }
 
-/// Starts a core diagnosis of `seconds`: each core's hit count read, then the chips at difficulty
-/// 1. `None` when the cores cannot be read.
+/// Starts a core diagnosis of `seconds`: each core's hit count read where the chips have one,
+/// then the chips at difficulty 1. `None` when the cores cannot be read.
 async fn start_diagnosis(
     chain: &mut AsicChain<'_, '_, '_>,
     shared: SharedUart<'_, '_>,
@@ -1903,34 +1903,45 @@ async fn start_diagnosis(
         Diagnosis::new(readings, chips, core_count, domains, seconds, frequency)
     });
     d.set_small_cores(cores::small_cores());
-    if !chain.enable_core_reads(true).await? {
-        cores::interrupt("A chip did not answer").await;
-        return Ok(None);
-    }
-    let mut counts = alloc::vec![None; core_count];
-    let mut answered = 0;
-    for i in 0..d.chips() {
-        d.rx_errors += read_core_values(chain, i, GoldTicketCnt(0), &mut counts).await?;
-        answered += counts.iter().flatten().count();
-        d.set_counts(i, false, &counts);
-        let counters = read_chip_counters(chain, i).await?;
-        d.set_counters(i, false, counters);
-    }
-    chain.enable_core_reads(false).await?;
-    if answered == 0 {
-        cores::interrupt("No core answered").await;
-        return Ok(None);
+    d.core_counts = cores::counts_cores();
+    if d.core_counts {
+        if !chain.enable_core_reads(true).await? {
+            cores::interrupt("A chip did not answer").await;
+            return Ok(None);
+        }
+        let mut counts = alloc::vec![None; core_count];
+        let mut answered = 0;
+        for i in 0..d.chips() {
+            d.rx_errors += read_core_values(chain, i, GoldTicketCnt(0), &mut counts).await?;
+            answered += counts.iter().flatten().count();
+            d.set_counts(i, false, &counts);
+            let counters = read_chip_counters(chain, i).await?;
+            d.set_counters(i, false, counters);
+        }
+        chain.enable_core_reads(false).await?;
+        if answered == 0 {
+            cores::interrupt("No core answered").await;
+            return Ok(None);
+        }
+        wlog!(
+            Info,
+            "cores",
+            "core diagnosis: {} cores of {} chip(s) read, chips at difficulty 1 for {} s",
+            answered,
+            d.chips(),
+            seconds
+        );
+    } else {
+        wlog!(
+            Info,
+            "cores",
+            "core diagnosis: the nonces of {} chip(s) counted by core, chips at difficulty 1 for {} s",
+            d.chips(),
+            seconds
+        );
     }
     set_chip_difficulty(shared, 1).await?;
     let started = Instant::now();
-    wlog!(
-        Info,
-        "cores",
-        "core diagnosis: {} cores of {} chip(s) read, chips at difficulty 1 for {} s",
-        answered,
-        d.chips(),
-        seconds
-    );
     let diag = Diag {
         d,
         started,
@@ -1943,8 +1954,8 @@ async fn start_diagnosis(
     Ok(Some(diag))
 }
 
-/// Reads the cores at the end of a diagnosis: every core's hit count and its chip's counters
-/// first, then the cores' hash clocks.
+/// Reads the cores at the end of a diagnosis, where the chips have hit counts: every core's hit
+/// count and its chip's counters first, then the cores' hash clocks.
 async fn end_diagnosis(
     chain: &mut AsicChain<'_, '_, '_>,
     shared: SharedUart<'_, '_>,
@@ -1953,7 +1964,7 @@ async fn end_diagnosis(
 ) -> Result<(), ChainError> {
     let d = &mut diag.d;
     let core_count = d.cores();
-    if chain.enable_core_reads(true).await? {
+    if d.core_counts && chain.enable_core_reads(true).await? {
         let mut counts = alloc::vec![None; core_count];
         for i in 0..d.chips() {
             d.rx_errors += read_core_values(chain, i, GoldTicketCnt(0), &mut counts).await?;

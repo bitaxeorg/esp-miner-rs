@@ -38,10 +38,15 @@ static STATE: BlockingMutex<CriticalSectionRawMutex, Cell<(&'static str, Option<
     BlockingMutex::new(Cell::new(("idle", None)));
 static RESULT: Mutex<CriticalSectionRawMutex, Option<Box<Diagnosis>>> = Mutex::new(None);
 
-/// Whether the board's chips let their cores be read and tell which core found a nonce.
+/// Whether the board's chips tell which core found a nonce.
 pub fn supported() -> bool {
-    let chip = board::Asic::default();
-    chip.core_read_gate().is_some() && chip.nonce_core(0).is_some()
+    board::Asic::default().nonce_core(0).is_some()
+}
+
+/// Whether the board's chips let each core's hit count be read; without it a diagnosis counts
+/// each core's valid nonces, and not its errors.
+pub fn counts_cores() -> bool {
+    board::Asic::default().core_read_gate().is_some()
 }
 
 /// The small cores of the board's chips' cores.
@@ -58,7 +63,7 @@ pub fn refusal() -> Option<&'static str> {
     let (fault, paused, chips) =
         status::with(|s| (s.hardware_fault.is_some(), s.mining_paused, s.asic_count));
     if !supported() {
-        Some("The chips of this board have no core reads")
+        Some("The chips of this board do not tell which core found a nonce")
     } else if running() {
         Some("A core diagnosis is already running")
     } else if selftest::active() {

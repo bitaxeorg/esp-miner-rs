@@ -218,6 +218,9 @@ pub struct Diagnosis {
     pub rx_errors: u32,
     /// Cores on a slower clock than their chip's during the window (`core_tune`).
     pub slowed_cores: u32,
+    /// Whether each core's own hit count was read: without it a core's hits are its valid
+    /// nonces, and its errors are not known.
+    pub core_counts: bool,
     chips: usize,
     cores: usize,
     domains: usize,
@@ -256,6 +259,7 @@ impl Diagnosis {
             dropped_bytes: 0,
             rx_errors: 0,
             slowed_cores: 0,
+            core_counts: true,
             chips,
             cores,
             domains: domains.clamp(1, cores.max(1)),
@@ -303,6 +307,27 @@ impl Diagnosis {
 
     pub fn core(&self, chip: usize, core: usize) -> &CoreReading {
         &self.chip_readings(chip)[core]
+    }
+
+    /// The hits of `chip`'s core `core` in the window: the growth of its own count, or, without
+    /// the cores' counts, the nonces it returned less those that failed difficulty 1.
+    pub fn hits(&self, chip: usize, core: usize) -> Option<u32> {
+        let r = self.core(chip, core);
+        if self.core_counts {
+            r.hits()
+        } else {
+            Some(r.returned.saturating_sub(r.invalid))
+        }
+    }
+
+    /// The hits of `chip`'s core `core` that it did not return; not known without the cores'
+    /// counts.
+    pub fn errors(&self, chip: usize, core: usize) -> Option<u32> {
+        if self.core_counts {
+            self.core(chip, core).errors()
+        } else {
+            None
+        }
     }
 
     /// The hit counts of `chip`'s cores read at the start (or the end) of the window, by core.
@@ -392,16 +417,18 @@ impl Diagnosis {
     }
 
     pub fn stats(&self, chip: usize) -> ChipStats {
-        let readings = self.chip_readings(chip);
-        let mut hits: Vec<u32> = readings
-            .iter()
-            .enumerate()
-            .filter_map(|(core, r)| {
+        let mut hits: Vec<u32> = (0..self.cores)
+            .filter_map(|core| {
                 let small = self.small_cores.of(core);
-                self.small_cores.scaled_to_full(r.hits()?, small)
+                self.small_cores
+                    .scaled_to_full(self.hits(chip, core)?, small)
             })
             .collect();
-        let mut clocks: Vec<f32> = readings.iter().filter_map(|r| r.clock_mhz).collect();
+        let mut clocks: Vec<f32> = self
+            .chip_readings(chip)
+            .iter()
+            .filter_map(|r| r.clock_mhz)
+            .collect();
         hits.sort_unstable();
         clocks.sort_unstable_by(f32::total_cmp);
         ChipStats {
@@ -413,7 +440,7 @@ impl Diagnosis {
     /// What `chip`'s core `core` readings say, against its chip's `stats`.
     pub fn verdict(&self, chip: usize, core: usize, stats: &ChipStats) -> Verdict {
         let r = self.core(chip, core);
-        let (Some(hits), Some(errors)) = (r.hits(), r.errors()) else {
+        let Some(hits) = self.hits(chip, core) else {
             return Verdict::NoAnswer;
         };
         let median = stats.median_hits.unwrap_or(0);
@@ -421,8 +448,10 @@ impl Diagnosis {
         if judged && hits == 0 {
             return Verdict::Dead;
         }
-        if errors >= ERROR_MIN && errors * 100 >= ERROR_PERCENT * hits {
-            return Verdict::Errors;
+        if let Some(errors) = self.errors(chip, core) {
+            if errors >= ERROR_MIN && errors * 100 >= ERROR_PERCENT * hits {
+                return Verdict::Errors;
+            }
         }
         let expected = self.small_cores.expected(core, median);
         if judged && hits + SLOW_SIGMAS * expected.isqrt() < expected {
@@ -467,6 +496,7 @@ impl Diagnosis {
         put16(&mut out, self.cores as u16);
         out.push(self.domains as u8);
         put16(&mut out, self.slowed_cores.min(u32::from(u16::MAX)) as u16);
+        out.push(if self.core_counts { 0 } else { NO_CORE_COUNTS });
         for chip in 0..self.chips {
             let growth = self.counter_growth(chip);
             put32(&mut out, growth.hits.unwrap_or(NONE32));
@@ -475,10 +505,10 @@ impl Diagnosis {
                 put16(&mut out, tenths(tier));
             }
         }
-        for r in &self.readings[..self.chips * self.cores] {
+        for (i, r) in self.readings[..self.chips * self.cores].iter().enumerate() {
             put16(
                 &mut out,
-                r.hits()
+                self.hits(i / self.cores, i % self.cores)
                     .map_or(NONE16, |h| h.min(u32::from(NONE16 - 1)) as u16),
             );
             put16(&mut out, r.returned.min(u32::from(u16::MAX)) as u16);
@@ -498,11 +528,13 @@ impl Diagnosis {
         if r.take(2)? != MAGIC {
             return None;
         }
-        // version 1 kept no supply tiers, versions 1 and 2 no slowed cores
-        let (stored_chip, has_slowed) = match r.u8()? {
-            1 => (STORED_CHIP_V1, false),
-            2 => (STORED_CHIP, false),
-            VERSION => (STORED_CHIP, true),
+        // version 1 kept no supply tiers, versions 1 and 2 no slowed cores, versions 1 to 3 no
+        // flags
+        let (stored_chip, has_slowed, has_flags) = match r.u8()? {
+            1 => (STORED_CHIP_V1, false, false),
+            2 => (STORED_CHIP, false, false),
+            3 => (STORED_CHIP, true, false),
+            VERSION => (STORED_CHIP, true, true),
             _ => return None,
         };
         let end = End::from_u8(r.u8()?)?;
@@ -517,6 +549,7 @@ impl Diagnosis {
         let cores = usize::from(r.u16()?);
         let domains = usize::from(r.u8()?);
         let slowed_cores = if has_slowed { u32::from(r.u16()?) } else { 0 };
+        let flags = if has_flags { r.u8()? } else { 0 };
         if chips == 0 || cores == 0 || cores > 1024 || domains == 0 || domains > cores {
             return None;
         }
@@ -564,6 +597,7 @@ impl Diagnosis {
         d.end = Some(end);
         d.at_unix = at_unix;
         d.slowed_cores = slowed_cores;
+        d.core_counts = flags & NO_CORE_COUNTS == 0;
         d.restored = true;
         d.unattributed = unattributed;
         d.dropped_bytes = dropped_bytes;
@@ -575,8 +609,10 @@ impl Diagnosis {
 /// The stored form: its first bytes, its version, and the bytes of its header, of a chip and of
 /// a core.
 const MAGIC: [u8; 2] = *b"CD";
-const VERSION: u8 = 3;
-const STORED_HEADER: usize = 36;
+const VERSION: u8 = 4;
+const STORED_HEADER: usize = 37;
+/// The header's flag of a diagnosis made without the cores' counts.
+const NO_CORE_COUNTS: u8 = 1;
 /// The header of versions 1 and 2, without the slowed cores.
 #[cfg(test)]
 const STORED_HEADER_V2: usize = 34;
@@ -769,6 +805,7 @@ fn write_result<W: Write>(j: &mut JsonWriter<W>, d: &Diagnosis) {
         None => j.null(),
     };
     j.field_bool("restored", d.restored)
+        .field_bool("coreCounts", d.core_counts)
         .field_num("nonces", d.nonces())
         .field_num("unattributed", d.unattributed)
         .field_num("droppedBytes", d.dropped_bytes)
@@ -833,9 +870,9 @@ fn write_result<W: Write>(j: &mut JsonWriter<W>, d: &Diagnosis) {
         for (core, verdict) in verdicts.iter().enumerate() {
             let r = d.core(chip, core);
             j.begin_array();
-            opt_num(j, r.hits());
+            opt_num(j, d.hits(chip, core));
             j.num(r.returned);
-            opt_num(j, r.errors());
+            opt_num(j, d.errors(chip, core));
             j.num(r.invalid);
             match r.clock_mhz {
                 Some(c) => j.fixed(f64::from(c), 1),
@@ -1220,8 +1257,111 @@ mod tests {
     }
 
     #[test]
+    fn version_3_still_read() {
+        // version 4 less the flags is version 3
+        let mut d = diagnosis();
+        d.slowed_cores = 8;
+        let mut bytes = d.encode();
+        bytes[2] = 3;
+        bytes.remove(STORED_HEADER - 1);
+        let back = Diagnosis::decode(&bytes, |n| {
+            alloc::vec![CoreReading::default(); n].into_boxed_slice()
+        })
+        .unwrap();
+        assert_eq!(back.slowed_cores, 8);
+        assert!(back.core_counts);
+        assert_eq!(back.errors(0, 46), d.errors(0, 46));
+    }
+
+    /// The diagnosis of a chip whose cores' counts are not read: 168 cores of 4 small cores,
+    /// cores 84 to 125 silent, core 3 slow, core 7 with every nonce invalid.
+    fn nonces_only() -> Diagnosis {
+        const N: usize = 168;
+        let readings = alloc::vec![CoreReading::default(); N].into_boxed_slice();
+        let mut d = Diagnosis::new(readings, 1, N, 1, 600, 400.0);
+        d.core_counts = false;
+        d.set_small_cores(SmallCores {
+            per_core: 4,
+            short: &[],
+        });
+        for core in 0..N {
+            let (valid, invalid) = match core {
+                84..=125 => (0, 0),
+                3 => (60, 0),
+                7 => (0, 150),
+                _ => (150, 1),
+            };
+            for _ in 0..valid {
+                d.record(Some(0), Some(core), Some(true));
+            }
+            for _ in 0..invalid {
+                d.record(Some(0), Some(core), Some(false));
+            }
+        }
+        d.duration_ms = 600_000;
+        d.end = Some(End::Completed);
+        d
+    }
+
+    #[test]
+    fn without_the_cores_counts_the_hits_are_the_valid_nonces() {
+        let d = nonces_only();
+        assert_eq!(d.hits(0, 0), Some(150));
+        assert_eq!(d.errors(0, 0), None);
+        assert_eq!(d.hits(0, 7), Some(0));
+        let stats = d.stats(0);
+        assert_eq!(stats.median_hits, Some(150));
+        let v = |core| d.verdict(0, core, &stats);
+        assert_eq!(v(0), Verdict::Ok);
+        assert_eq!(v(3), Verdict::Slow);
+        assert_eq!(v(7), Verdict::Dead);
+        assert!((84..=125).all(|core| v(core) == Verdict::Dead));
+        assert_eq!(v(126), Verdict::Ok);
+        // no plan of slowed cores from it
+        assert_eq!(
+            crate::core_tune::plan(&d).err(),
+            Some("The last diagnosis could not count each core's errors")
+        );
+        let mut out = String::with_capacity(d.json_capacity());
+        let mut j = JsonWriter::new(&mut out);
+        write_json(
+            &mut j,
+            &View {
+                supported: true,
+                state: "completed",
+                reason: None,
+                progress: None,
+                result: Some(&d),
+            },
+        );
+        j.finish().unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let chip = &v["result"]["chips"][0];
+        assert_eq!(v["result"]["coreCounts"], false);
+        assert_eq!(chip["core"][0][0], 150);
+        assert_eq!(chip["core"][0][1], 151);
+        assert_eq!(chip["core"][0][2], serde_json::Value::Null);
+        assert_eq!(chip["verdicts"]["dead"], 43);
+        assert_eq!(chip["verdicts"]["slow"], 1);
+        assert_eq!(chip["verdicts"]["errors"], 0);
+        // stored and read back
+        let back = Diagnosis::decode(&d.encode(), |n| {
+            alloc::vec![CoreReading::default(); n].into_boxed_slice()
+        })
+        .unwrap();
+        assert!(!back.core_counts);
+        let b = back.stats(0);
+        assert_eq!(b, stats);
+        for core in 0..168 {
+            assert_eq!(back.hits(0, core), d.hits(0, core), "core {core}");
+            assert_eq!(back.errors(0, core), None);
+            assert_eq!(back.verdict(0, core, &b), d.verdict(0, core, &stats));
+        }
+    }
+
+    #[test]
     fn version_2_still_read() {
-        // version 3 less the slowed cores is version 2
+        // version 4 less the slowed cores and the flags is version 2
         let mut d = diagnosis();
         d.slowed_cores = 8;
         let mut bytes = d.encode();

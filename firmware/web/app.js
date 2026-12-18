@@ -1721,15 +1721,25 @@ function coresDraw() {
     r.duration.toFixed(1) + " s at " + r.frequency + " MHz, " + r.nonces.toLocaleString() + " nonces counted" +
     (r.slowedCores ? ", " + r.slowedCores + " core(s) slowed." : ".") +
     " <a href='/api/system/cores' download='core-diagnosis.json'>Download the data</a></div>";
+  const counted = r.coreCounts !== false;
   if (r.unattributed > 0 || r.droppedBytes > 0) {
     out += "<div class='message warn'>" + r.unattributed + " nonce(s) of no known core and " + r.droppedBytes +
-      " byte(s) lost on the serial line: some cores' errors may read higher.</div>";
+      " byte(s) lost on the serial line: some cores' " + (counted ? "errors may read higher" : "hits may read lower") +
+      ".</div>";
   }
+  if (!counted) {
+    out += "<div class='muted cd-note'>A core's hits are the good nonces it returned: this ASIC has no hit count " +
+      "to read, so the errors of each core are not known.</div>";
+  }
+  const clocks = r.chips.some((chip) => chip.medianClock !== null);
+  const colours = [["verdict", "Verdict"], ["hits", "Hits"], ...(counted ? [["errors", "Error rate"]] : []),
+    ...(clocks ? [["clock", "Hash clock"]] : [])];
+  if (!colours.some(([k]) => k === coresColour)) coresColour = "verdict";
   if (r.rxErrors > 0) {
     out += "<div class='muted cd-note'>" + r.rxErrors + " receive error(s) on the serial line: the cores whose answer was lost were read again one by one.</div>";
   }
   out += "<div class='field cd-colour'><label>Colour by</label><select onchange='coresColour=this.value;coresDraw()'>";
-  for (const [k, label] of [["verdict", "Verdict"], ["hits", "Hits"], ["errors", "Error rate"], ["clock", "Hash clock"]]) {
+  for (const [k, label] of colours) {
     out += "<option value='" + k + "'" + (k === coresColour ? " selected" : "") + ">" + label + "</option>";
   }
   out += "</select></div>";
@@ -1738,7 +1748,7 @@ function coresDraw() {
     out += coresChip(r, chip, i, at);
     chip.core.forEach((core, c) => { if (at(core, "verdict") !== "ok") flagged.push([i, c, core, chip]); });
   });
-  out += coresLegend() + "</div>";
+  out += coresLegend(counted, clocks) + "</div>";
   const head = "<tr><th>ASIC</th><th>Core</th><th>Domain</th><th>Verdict</th><th>Hits</th><th>Nonces</th>" +
     "<th>Errors</th><th>Error rate</th><th>Hash clock</th></tr>";
   const row = (i, c, core, chip) => {
@@ -1747,7 +1757,7 @@ function coresDraw() {
       Math.floor((c * chip.domains) / chip.cores) + "</td><td>" +
       escapeHtml(CORES_VERDICTS[at(core, "verdict")] || at(core, "verdict")) + "</td><td>" + (hits ?? "–") +
       "</td><td>" + at(core, "nonces") + (at(core, "invalid") ? " (" + at(core, "invalid") + " invalid)" : "") +
-      "</td><td>" + (errors ?? "–") + "</td><td>" + (hits ? ((100 * errors) / hits).toFixed(1) + " %" : "–") +
+      "</td><td>" + (errors ?? "–") + "</td><td>" + (hits && errors !== null ? ((100 * errors) / hits).toFixed(1) + " %" : "–") +
       "</td><td>" + (clock !== null ? clock.toFixed(1) + " MHz" : "–") + "</td></tr>";
   };
   out += "<div class='card'><div class='card-title'>Cores to look at</div>";
@@ -1775,45 +1785,54 @@ function coresChip(r, chip, i, at) {
   }
   const sum = (field) => chip.core.reduce((s, core) => s + (at(core, field) || 0), 0);
   const hits = sum("hits"), errors = sum("errors");
+  const counted = r.coreCounts !== false;
   let out = "<div class='cd-chip'><div><b>ASIC " + i + "</b>: " + chip.cores + " cores, " + parts.join(", ") + "</div>" +
     "<div class='muted'>Median " + (chip.medianHits ?? "–") + " hits a core" +
     (chip.medianClock !== null ? ", hash clock " + chip.medianClock.toFixed(1) + " MHz" : "") +
-    "; the cores' hits " + hits.toLocaleString() + ", errors " + errors.toLocaleString() +
-    (hits ? " (" + ((100 * errors) / hits).toFixed(2) + " %)" : "") +
+    "; the cores' hits " + hits.toLocaleString() +
+    (counted ? ", errors " + errors.toLocaleString() + (hits ? " (" + ((100 * errors) / hits).toFixed(2) + " %)" : "") : "") +
     (chip.counters.hits !== null ? "; the chip's own counters: " + chip.counters.hits.toLocaleString() + " hits, " +
       (chip.counters.errors ?? "–").toLocaleString() + " errors" : "") +
     (chip.tiers ? "; supply tiers " + chip.tiers.map((t) => (t === null ? "–" : t.toFixed(1))).join(", ") + " mV" +
       (chip.tiers.every((t) => t !== null) ? " (" + chip.tiers.reduce((a, t) => a + t, 0).toFixed(0) + " together)" : "") : "") +
     "</div>";
-  // a row per hash domain, its cores in order
+  // a row per hash domain, its cores in order, a domain of many cores on rows of at most 48,
+  // narrower then
   const per = Math.ceil(chip.cores / chip.domains);
-  const L = chip.tiers ? 200 : 150, cw = 22, ch = 26, gap = 2;
-  const W = L + per * cw, H = chip.domains * (ch + gap);
+  const rowLen = Math.ceil(per / Math.ceil(per / 48)), rows = Math.ceil(per / rowLen);
+  const L = chip.tiers ? 200 : chip.domains === 1 && rows > 1 ? 100 : 150, cw = rows > 1 ? 20 : 22, ch = 26, gap = 2;
+  const W = L + rowLen * cw, H = chip.domains * rows * (ch + gap);
   const colour = coresColourOf(chip, at, coresShare(r));
   const slowed = coresSlowed();
   let svg = "<div class='at-map-wrap'><svg class='cd-grid' viewBox='0 0 " + W + " " + H + "' width='" + W + "' height='" + H + "'>";
   for (let d = 0; d < chip.domains; d++) {
-    const y = d * (ch + gap);
+    const y0 = d * rows * (ch + gap);
     const ofDomain = chip.core.filter((_, c) => Math.floor((c * chip.domains) / chip.cores) === d);
     const dh = ofDomain.reduce((s, core) => s + (at(core, "hits") || 0), 0);
     const de = ofDomain.reduce((s, core) => s + (at(core, "errors") || 0), 0);
     // the domain's supply tier, where the chip reads one per domain
     const tier = chip.tiers && chip.tiers.length === chip.domains ? chip.tiers[d] : null;
-    svg += "<text class='axis-text' x='0' y='" + (y + ch / 2 + 4) + "'>D" + d + " · " + (dh ? ((100 * de) / dh).toFixed(1) : "0") +
-      " % err" + (tier !== null ? " · " + tier.toFixed(1) + " mV" : "") + "</text>";
+    for (let k = 0; k < rows; k++) {
+      // a chip of one domain on several rows: each row its cores
+      const label = chip.domains === 1 && rows > 1
+        ? "Cores " + k * rowLen + "–" + (Math.min(per, (k + 1) * rowLen) - 1)
+        : k > 0 ? "" : "D" + d + (r.coreCounts !== false ? " · " + (dh ? ((100 * de) / dh).toFixed(1) : "0") + " % err" : "") +
+          (tier !== null ? " · " + tier.toFixed(1) + " mV" : "");
+      svg += "<text class='axis-text' x='0' y='" + (y0 + k * (ch + gap) + ch / 2 + 4) + "'>" + label + "</text>";
+    }
     chip.core.forEach((core, c) => {
       if (Math.floor((c * chip.domains) / chip.cores) !== d) return;
       const k = c - Math.ceil((d * chip.cores) / chip.domains);
-      const x = L + k * cw;
+      const x = L + (k % rowLen) * cw, y = y0 + Math.floor(k / rowLen) * (ch + gap);
       const verdict = at(core, "verdict"), hits = at(core, "hits"), errors = at(core, "errors"), clock = at(core, "clock");
       const role = slowed.get(i + ":" + c);
       const title = ["ASIC " + i + ", core " + c + " (domain " + d + ")", CORES_VERDICTS[verdict] || verdict,
         ...(role ? ["Slowed to " + cores.tuning.plan.clock.toFixed(1) + " MHz: " + CORES_ROLES[role]] : []),
         "Hits: " + (hits ?? "no answer"), "Nonces: " + at(core, "nonces") + (at(core, "invalid") ? ", " + at(core, "invalid") + " invalid" : ""),
-        "Errors: " + (errors ?? "–") + (hits ? " (" + ((100 * errors) / hits).toFixed(1) + " %)" : ""),
-        "Hash clock: " + (clock !== null ? clock.toFixed(1) + " MHz" : "–"),
+        ...(counted ? ["Errors: " + (errors ?? "–") + (hits && errors !== null ? " (" + ((100 * errors) / hits).toFixed(1) + " %)" : ""),
+          "Hash clock: " + (clock !== null ? clock.toFixed(1) + " MHz" : "–")] : []),
         ...(coresSmall(r, c) !== null ? ["Small cores: " + coresSmall(r, c) + " of " + r.smallCores + " (its hits judged by that share)"] : []),
-        ...(r.restored ? [] : ["Count: " + (at(core, "start") ?? "–") + " → " + (at(core, "end") ?? "–")])];
+        ...(r.restored || !counted ? [] : ["Count: " + (at(core, "start") ?? "–") + " → " + (at(core, "end") ?? "–")])];
       svg += "<g class='cd-cell cd-" + verdict + "'><title>" + escapeHtml(title.join("\n")) + "</title><rect x='" + (x + 1) +
         "' y='" + (y + 1) + "' width='" + (cw - 2) + "' height='" + (ch - 2) + "' rx='2' style='fill:" + colour(core, c) + "'/>" +
         "<text x='" + (x + cw / 2) + "' y='" + (y + ch / 2 + 3) + "' text-anchor='middle'>" + c + "</text>" +
@@ -1929,14 +1948,16 @@ function coresTuneStart() {
 function coresTuneRemove() {
   coresPost("/api/system/cores/untune", "Taking the cores back failed");
 }
-function coresLegend() {
+// the colours' legend, without the verdicts a diagnosis without core counts or clocks cannot give
+function coresLegend(counted, clocks) {
   if (coresColour !== "verdict") {
     const scale = { hits: ["half the median or fewer", "the median or more"], errors: ["20 % or more", "none"],
       clock: ["5 % off or more", "the median"] }[coresColour];
     return "<div class='at-legend'><span class='at-scale'><span>" + scale[0] + "</span><i></i><span>" + scale[1] +
       "</span></span><span><i class='at-swatch'></i>no reading</span></div>";
   }
-  return "<div class='at-legend'>" + Object.entries(CORES_VERDICTS).map(([k, label]) =>
+  return "<div class='at-legend'>" + Object.entries(CORES_VERDICTS)
+    .filter(([k]) => (counted || k !== "errors") && (clocks || k !== "clock")).map(([k, label]) =>
     "<span><i class='at-swatch cd-swatch cd-" + k + "'></i>" + label + "</span>").join("") + "</div>";
 }
 async function coresStart(event) {
