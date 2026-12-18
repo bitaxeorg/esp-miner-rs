@@ -65,6 +65,8 @@ enum Control {
 static CONTROL: Signal<CriticalSectionRawMutex, Control> = Signal::new();
 /// A test runs, or is about to.
 static BUSY: AtomicBool = AtomicBool::new(false);
+/// A test's points are being run, before its restore.
+static TESTING: AtomicBool = AtomicBool::new(false);
 /// The last test, in PSRAM when the module has it.
 static RUN: Mutex<CriticalSectionRawMutex, Option<Box<Run>>> = Mutex::new(None);
 /// Where the running point stands.
@@ -169,6 +171,12 @@ pub fn stop() -> bool {
 /// Whether a test runs.
 pub fn running() -> bool {
     BUSY.load(Ordering::Acquire)
+}
+
+/// Whether a test's points are being run: chips whose hashrate is measured from their nonces
+/// are brought up to report them more often meanwhile.
+pub fn testing() -> bool {
+    TESTING.load(Ordering::Acquire)
 }
 
 /// The auto-tune as the API shows it (`miner_core::autotune::write_json`).
@@ -667,7 +675,9 @@ pub async fn autotune_task() {
         *RUN.lock().await = Some(run);
         save().await;
         // the test's state machine in PSRAM, so that the task's own future stays small
+        TESTING.store(true, Ordering::Release);
         let end = Box::into_pin(system::boxed_external(|| test(settings))).await;
+        TESTING.store(false, Ordering::Release);
         if let Some(run) = RUN.lock().await.as_mut() {
             run.stop(end);
         }

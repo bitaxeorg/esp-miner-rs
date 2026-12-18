@@ -332,10 +332,18 @@ fn difficulty_for(frequency: f32, asic_count: usize) -> u32 {
     if crate::selftest::active() {
         // nonces often enough to measure the hashrate in the test's 30 seconds
         miner_core::self_test::difficulty(difficulty)
+    } else if !board::HASH_COUNTERS && crate::autotune::testing() {
+        // a hashrate measured from the nonces: 8 times as many of them, a point's measure
+        // √8 times less noisy (difficulty 8 instead of 64 on a Max)
+        (difficulty / AUTOTUNE_NONCE_FACTOR).max(1)
     } else {
         difficulty
     }
 }
+
+/// How many times as many nonces the chips report while an auto-tune runs its points, on chips
+/// without hash counters.
+const AUTOTUNE_NONCE_FACTOR: u32 = 8;
 
 /// The chips' BI (busy) input isn't driven on the Bitaxe.
 struct NoBusy;
