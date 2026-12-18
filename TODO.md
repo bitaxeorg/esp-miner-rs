@@ -121,6 +121,16 @@ labels and formats, not its exact look.
   verdict and fails the total hashrate (the emulated chips find no nonce at real rates, as with
   ESP-Miner), so the passing path has not run yet. Not run on hardware, nor from its PSRAM box
   (since 0.4.0).
+- **Debug on the BM1397 deafens the chip** (the bm13xx-rs session, from the Max 102's Debug
+  report 22, 2026-12-18): `read_cores()` (and the reads at reset) writes `MISC_CONTROL |
+  coredump::CORE_READ_RETURNS` (bits 27:24 and 19:16), which on the BM1397 are `BT8D_8_5`,
+  `DSCLK_SEL`, `TOPCLK_SEL` and `BCLK_SEL` (the baud clock from PLL3, off): the chip leaves the
+  host's baud rate, none of the 589 core reads is answered, nor the write putting `MISC_CONTROL`
+  back, and it stays deaf until the next NRST, so the report's `cores`, `coresReset` and
+  `nonceProbe` are void on the Max (its register scans and `activity` are good). Fix: skip the
+  gate and the BM1366-form reads where `core_read_gate()` is `None`; the BM1397 reads a core
+  register in the T17's form instead, one core at a time, `0x3C` = `core << 16 | reg << 8 | 0xFF`
+  with bit 31 clear, answered in `0x40`.
 
 ### Accessories
 
