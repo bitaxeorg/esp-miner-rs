@@ -166,7 +166,13 @@ fn values(name: &str) -> heapless::Vec<(&'static str, String<64>), 4> {
     match name {
         "hashrate" => put("hashrate", text(format_args!("{:.2}", s.hashrate_ghs))),
         "temperature" => {
-            put("chipTemp", text(format_args!("{:.6}", s.asic_temp_c)));
+            // -1 without a reading
+            let chip = if s.asic_temp_c.is_nan() {
+                -1.0
+            } else {
+                s.asic_temp_c
+            };
+            put("chipTemp", text(format_args!("{chip:.6}")));
             put(
                 "vrTemp",
                 text(format_args!("{:.6}", s.vr_temp_c.unwrap_or(0.0))),

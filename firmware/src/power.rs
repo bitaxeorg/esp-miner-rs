@@ -19,7 +19,13 @@ use embassy_time::{Duration, Instant, Timer};
 use esp_hal::{i2c::master::I2c, Async};
 use miner_core::thermal::{self, FanPid};
 
-use crate::{asic, board, cooling::Cooling, selftest, settings, status, vcore::Vcore, wlog};
+use crate::{
+    asic, board,
+    cooling::{self, Cooling, Temps},
+    selftest, settings, status,
+    vcore::Vcore,
+    wlog,
+};
 
 /// A device on the shared I²C bus.
 pub type BusDevice = I2cDevice<'static, NoopRawMutex, I2c<'static, Async>>;
@@ -229,7 +235,13 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
         let dt = last.elapsed();
         last = Instant::now();
 
-        let temps = cooling.asic_temp().await;
+        // the chips' diodes read a temperature only while the chips run
+        let chips_read = asic::chips_running() || !cooling::reads_chip_diodes();
+        let temps = if chips_read {
+            cooling.asic_temp().await
+        } else {
+            Temps::NONE
+        };
         let temp = temps.hottest;
         // every period during the self-test, which checks the readings
         if periods.is_multiple_of(READINGS_EVERY) || selftest::active() {
@@ -368,12 +380,18 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
             }
         }
 
+        if !matches!(state, State::Mining) {
+            // mining starts again with the fan as at boot
+            pid = FanPid::new();
+        }
         let fan = match state {
             State::Mining if selftest::fan_percent().is_some() => {
                 selftest::fan_percent().unwrap_or(100.0)
             }
             State::Cooling(_) => 100.0,
             State::Paused => PAUSED_FAN_PERCENT,
+            // the chips being brought up: no temperature yet
+            State::Mining if auto_fan && !chips_read => pid.hold(),
             State::Mining if auto_fan => pid.update(
                 temp,
                 f32::from(temp_target),

@@ -57,6 +57,16 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - Auto-tune: at its end the chips are brought up again at the settings' core voltage before their
   frequency rises, so that cores a point left stopped hash again (a Max came back at 20 GH/s of
   its 206).
+- The boards that read the chip temperature from the chip's own diode (Ultra 207, Supra 402 and
+  403, the Gammas, GammaDuo, GammaTurbo, NajaDuo, GammaHex, NerdAxe Gamma and Gaia) show no
+  temperature while the chips are paused, cool down after an overheat or are brought up, where
+  they showed a meaningless reading up to 127.9 °C with a high temperature warning; the fan keeps
+  its duty meanwhile instead of following it, and the accessory port sends -1 as ESP-Miner does.
+- An EMC2101 chip diode reading of 127 °C or more counts as no reading.
+- After a pause or an overheat, the fan starts again at 70 % until the chips report a temperature,
+  as at boot.
+- A hash domain that stops after a pause or an overheat is brought back at once, where it waited
+  10 minutes after the last time one was.
 
 ## 0.10.0 - 2026-12-15
 

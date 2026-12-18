@@ -23,6 +23,27 @@ pub struct Temps {
     pub hottest: f32,
 }
 
+impl Temps {
+    /// No temperature.
+    pub const NONE: Temps = Temps {
+        chips: [f32::NAN; 2],
+        hottest: f32::NAN,
+    };
+}
+
+/// Whether the ASIC temperature comes from the chips' own diodes, which a BM1366 or later
+/// connects once its bring-up sets its analog mux and not while it is off or reset: the reading
+/// means nothing until the chips run.
+pub fn reads_chip_diodes() -> bool {
+    #[cfg(feature = "fan-emc2101")]
+    let diodes = !crate::board::asic_temp_internal() && !cfg!(feature = "asic-bm1397");
+    #[cfg(feature = "fan-emc2103")]
+    let diodes = true;
+    #[cfg(feature = "fan-emc2302")]
+    let diodes = false;
+    diodes
+}
+
 #[cfg(feature = "fan-emc2302")]
 mod emc2302_fan {
     use defmt::{debug, error, Debug2Format};

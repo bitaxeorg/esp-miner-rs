@@ -38,6 +38,8 @@ pub struct FanPid {
     integral: f32,
     smoothed: Option<f32>,
     last_input: Option<f32>,
+    /// The duty of the last update.
+    output: Option<f32>,
 }
 
 impl Default for FanPid {
@@ -52,13 +54,26 @@ impl FanPid {
             integral: FAN_STARTUP_PERCENT,
             smoothed: None,
             last_input: None,
+            output: None,
         }
+    }
+
+    /// The duty of the last [`FanPid::update`], [`FAN_STARTUP_PERCENT`] before the first: for the
+    /// periods with no temperature to follow, such as chips being brought up.
+    pub fn hold(&self) -> f32 {
+        self.output.unwrap_or(FAN_STARTUP_PERCENT)
     }
 
     /// Fan duty (%) for the hottest chip temperature `temp_c`, `dt_s` seconds after the previous
     /// call. Before the first valid temperature, [`FAN_STARTUP_PERCENT`]; for an invalid one
     /// after that, 100 %.
     pub fn update(&mut self, temp_c: f32, target_c: f32, min_percent: f32, dt_s: f32) -> f32 {
+        let output = self.duty(temp_c, target_c, min_percent, dt_s);
+        self.output = Some(output);
+        output
+    }
+
+    fn duty(&mut self, temp_c: f32, target_c: f32, min_percent: f32, dt_s: f32) -> f32 {
         let min = min_percent.clamp(0.0, 100.0);
         if temp_c.is_nan() {
             return if self.smoothed.is_none() {
@@ -89,13 +104,13 @@ pub fn emc2101_fan_step(percent: u8) -> u8 {
 /// The EMC2101 external readings that report a diode fault rather than a temperature, in its
 /// 11-bit format of 1/8 °C: open (`0x3F8`, 127.0 °C) and shorted (`0x3FF`, 127.875 °C).
 const EMC2101_DIODE_OPEN: i32 = 0x3F8;
-const EMC2101_DIODE_SHORT: i32 = 0x3FF;
 
-/// Whether an EMC2101 external reading (°C, before any offset) is a diode fault code. A chip that
-/// routes its temperature diode only once configured reads so until then.
+/// Whether an EMC2101 external reading (°C, before any offset) is no temperature: a diode fault
+/// code, or a reading between them, the top of the range, which a diode the chip has not
+/// connected also gives. A chip that routes its temperature diode only once configured reads so
+/// until then, and while it is off or reset.
 pub fn emc2101_diode_fault(temp_c: f32) -> bool {
-    let eighths = (temp_c * 8.0) as i32;
-    eighths == EMC2101_DIODE_OPEN || eighths == EMC2101_DIODE_SHORT
+    (temp_c * 8.0) as i32 >= EMC2101_DIODE_OPEN
 }
 
 #[cfg(test)]
@@ -106,8 +121,10 @@ mod tests {
     fn emc2101_diode_faults() {
         assert!(emc2101_diode_fault(127.0));
         assert!(emc2101_diode_fault(127.875));
+        // a Gamma's chip, paused
+        assert!(emc2101_diode_fault(127.75));
+        assert!(emc2101_diode_fault(127.5));
         assert!(!emc2101_diode_fault(126.875));
-        assert!(!emc2101_diode_fault(127.5));
         assert!(!emc2101_diode_fault(55.25));
         assert!(!emc2101_diode_fault(-1.0));
     }
@@ -140,6 +157,18 @@ mod tests {
         }
         assert_eq!(out, 100.0);
         assert_eq!(pid.update(f32::NAN, 60.0, 25.0, 1.0), 100.0);
+    }
+
+    #[test]
+    fn pid_holds_its_last_duty() {
+        let mut pid = FanPid::new();
+        assert_eq!(pid.hold(), FAN_STARTUP_PERCENT);
+        let mut out = 0.0;
+        for _ in 0..200 {
+            out = pid.update(40.0, 60.0, 25.0, 1.0);
+        }
+        assert_eq!(pid.hold(), out);
+        assert_eq!(pid.hold(), 25.0);
     }
 
     #[test]

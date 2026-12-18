@@ -117,7 +117,7 @@ const RAISE_GRACE: Duration = Duration::from_secs(1);
 const DOMAIN_RESTART_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// When the chain was last restarted for a stopped hash domain, in seconds since the start (0:
-/// never).
+/// never, or not since mining last stopped).
 static DOMAIN_RESTART_S: AtomicU32 = AtomicU32::new(0);
 /// Times the ASIC UART's receive FIFO overflowed.
 static RX_OVERFLOWS: AtomicU32 = AtomicU32::new(0);
@@ -403,6 +403,8 @@ pub async fn asic_task(mut uart: AsicUart, mut reset: Output<'static>) {
         debug::drop_request();
         cores::interrupt("Mining stopped").await;
         reset.set_low();
+        // a resume may bring a stopped hash domain back at once
+        DOMAIN_RESTART_S.store(0, Ordering::Relaxed);
         status::update(|s| {
             s.hashrate_ghs = 0.0;
             s.hashrate_1m = 0.0;
