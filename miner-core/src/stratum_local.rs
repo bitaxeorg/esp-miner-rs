@@ -263,10 +263,18 @@ impl Work {
             self.payout_script.as_deref(),
             &self.graffiti,
         )?;
-        let clean = self
-            .jobs
-            .last()
-            .is_none_or(|j| j.prev_hash != job.prev_hash);
+        let clean = match self.jobs.last() {
+            None => true,
+            Some(last) if last.prev_hash != job.prev_hash => true,
+            Some(last) => {
+                // Ignore duplicate or older same-tip job IDs (wrapping u32).
+                let delta = job.job_id.wrapping_sub(last.job_id);
+                if delta == 0 || delta >= (u32::MAX / 2) {
+                    return Ok(false);
+                }
+                false
+            }
+        };
         if clean {
             self.jobs.clear();
         }
