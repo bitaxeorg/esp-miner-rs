@@ -282,3 +282,27 @@ fn sha256_digest_matches_sha2() {
         assert_eq!(ours.as_slice(), theirs.as_slice(), "{len} bytes");
     }
 }
+
+#[test]
+fn older_or_duplicate_same_tip_job_id_is_ignored() {
+    let mut work = work(); // job 7 on prev 0x33
+    assert!(!work.new_job(job(10, 0x33, 0)).unwrap());
+    assert_eq!(work.newest().unwrap().job_id, 10);
+
+    // Duplicate and older same-tip IDs do not replace job 10.
+    assert!(!work.new_job(job(10, 0x33, 0)).unwrap());
+    assert!(!work.new_job(job(9, 0x33, 0)).unwrap());
+    assert_eq!(work.newest().unwrap().job_id, 10);
+
+    // Wrapping past u32::MAX on the same tip still advances.
+    let mut wrap = Work::new(&SESSION, Some(&PAYOUT), b"");
+    assert!(wrap.new_job(job(u32::MAX - 1, 0x33, 0)).unwrap());
+    assert!(!wrap.new_job(job(u32::MAX, 0x33, 0)).unwrap());
+    assert_eq!(wrap.newest().unwrap().job_id, u32::MAX);
+    assert!(!wrap.new_job(job(1, 0x33, 0)).unwrap());
+    assert_eq!(wrap.newest().unwrap().job_id, 1);
+
+    // A new tip is always accepted regardless of job_id.
+    assert!(wrap.new_job(job(1, 0x44, 0)).unwrap());
+    assert_eq!(wrap.newest().unwrap().prev_hash, [0x44; 32]);
+}
