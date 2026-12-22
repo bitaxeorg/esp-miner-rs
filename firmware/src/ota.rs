@@ -9,7 +9,7 @@ use esp_bootloader_esp_idf::{
     ota::OtaImageState,
     ota_updater::OtaUpdater,
     partitions::{
-        read_partition_table, AppPartitionSubType, PartitionEntry, PartitionType,
+        read_partition_table, AppPartitionSubType, PartitionEntry, PartitionTable, PartitionType,
         PARTITION_TABLE_MAX_LEN,
     },
 };
@@ -127,7 +127,7 @@ pub async fn partitions() -> Vec<Partition, 4> {
         let Ok(table) = read_partition_table(storage.raw(), &mut buffer) else {
             return list;
         };
-        let booted = table.booted_partition().ok().flatten().map(|p| p.offset());
+        let booted = booted(&table).map(|p| p.offset());
         let entries: Vec<PartitionEntry, 8> = table
             .iter()
             .filter(|e| matches!(e.partition_type(), PartitionType::App(_)))
@@ -164,11 +164,8 @@ async fn fingerprint() -> Option<String<64>> {
         let mut guard = flash::lock().await;
         let storage = guard.as_mut()?;
         let mut buffer = [0; PARTITION_TABLE_MAX_LEN];
-        let entry = read_partition_table(storage.raw(), &mut buffer)
-            .ok()?
-            .booted_partition()
-            .ok()
-            .flatten()?;
+        let table = read_partition_table(storage.raw(), &mut buffer).ok()?;
+        let entry = booted(&table)?;
         let size = image_size(storage, entry.offset(), entry.len())?;
         let mut header = [0u8; 24];
         storage.read(entry.offset(), &mut header).ok()?;
@@ -196,11 +193,8 @@ async fn compute_checksum() -> Option<Checksum> {
     let mut guard = flash::lock().await;
     let storage = guard.as_mut()?;
     let mut buffer = [0; PARTITION_TABLE_MAX_LEN];
-    let entry = read_partition_table(storage.raw(), &mut buffer)
-        .ok()?
-        .booted_partition()
-        .ok()
-        .flatten()?;
+    let table = read_partition_table(storage.raw(), &mut buffer).ok()?;
+    let entry = booted(&table)?;
     let info = describe(storage, &entry, Some(entry.offset()));
     let size = image_size(storage, entry.offset(), entry.len())?;
     let mut engine = sha256::HashEngine::default();
@@ -227,6 +221,20 @@ async fn compute_checksum() -> Option<Checksum> {
         version: info.version.unwrap_or_default(),
         size,
         sha256: hex,
+    })
+}
+
+/// The partition the running image was booted from. The bootloader maps the image's first page at
+/// the last entry of the flash data window, and the image's read-only data starts the window, so
+/// its first entry maps that page too; the last entry may map PSRAM instead.
+fn booted(table: &PartitionTable<'_>) -> Option<PartitionEntry> {
+    if let Ok(Some(entry)) = table.booted_partition() {
+        return Some(entry);
+    }
+    let first = esp_hal::flash::flash_mmu_drom_entries().start;
+    let offset = esp_hal::flash::flash_mmu_entry_offset(first)?;
+    table.iter().find(|entry| {
+        matches!(entry.partition_type(), PartitionType::App(_)) && entry.offset() == offset
     })
 }
 
