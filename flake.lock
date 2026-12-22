@@ -3,11 +3,11 @@
     "esp-rs-nix": {
       "flake": false,
       "locked": {
-        "lastModified": 1793585796,
-        "narHash": "sha256-nB3AKxYG6CJPww63j+xmLde6O6u/UJONTUMqA0is6zU=",
+        "lastModified": 1795121811,
+        "narHash": "sha256-+YC5J7rqdr13wmrxM6BflA7dL2M1AjEr94E0bXcuw+Q=",
         "owner": "leighleighleigh",
         "repo": "esp-rs-nix",
-        "rev": "7ad7c9a0283ea83b0c0a7a39b0c4dfe26c50f491",
+        "rev": "b6aa61acd2c508d0bd3a16c1893f713f57cc04eb",
         "type": "github"
       },
       "original": {

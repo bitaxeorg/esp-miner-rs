@@ -1519,12 +1519,12 @@ impl Run {
         };
         let mut run = Run::new(config, before_mv, before_mhz);
         run.end = end;
-        for i in 0..nv * nf {
+        for cell in &mut run.cells[..nv * nf] {
             let state = CellState::from_u8(r.u8()?)?;
             let reason = Reason::from_u8(r.u8()?);
             let measured_s = r.u16()?;
             let hashrate = r.u32()?;
-            run.cells[i] = Cell {
+            *cell = Cell {
                 state,
                 reason,
                 measured_s,

@@ -82,7 +82,7 @@ pub fn job(counter: u64) -> MiningJob {
     let merkle_root = merkle_root(&COINB1, &EXTRANONCE1, &extranonce2, &COINB2, &MERKLE_BRANCH);
     // a Stratum V1 previous hash: its 32-bit words in reverse order give the display order
     let mut prev_display = [0u8; 32];
-    for (i, word) in PREV_HASH.chunks_exact(4).enumerate() {
+    for (i, word) in PREV_HASH.as_chunks::<4>().0.iter().enumerate() {
         prev_display[32 - 4 * (i + 1)..32 - 4 * i].copy_from_slice(word);
     }
     MiningJob::from_stratum_v1(

@@ -51,8 +51,8 @@ pub fn files<F: Flash>(flash: &mut F, len: u32) -> Result<Vec<File>, Error> {
     let mut lookup = [0u8; 2 * (PAGES_PER_BLOCK as usize - 1)];
     for block in 0..len / BLOCK {
         flash.read(block * BLOCK, &mut lookup)?;
-        for (j, entry) in lookup.chunks_exact(2).enumerate() {
-            let id = u16::from_le_bytes([entry[0], entry[1]]);
+        for (j, entry) in lookup.as_chunks::<2>().0.iter().enumerate() {
+            let id = u16::from_le_bytes(*entry);
             if id == 0xffff || id == 0 || id & INDEX_BIT == 0 {
                 continue;
             }

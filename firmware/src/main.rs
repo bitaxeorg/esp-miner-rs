@@ -107,7 +107,7 @@ async fn main(spawner: Spawner) -> ! {
     let psram = system::add_psram_heap(psram);
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
-    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+    esp_rtos::start(timg0.timer0);
 
     flash::init(peripherals.FLASH).await;
     settings::load().await;
@@ -212,10 +212,17 @@ async fn main(spawner: Spawner) -> ! {
             {
                 Some(monitor) => {
                     let mut adc_config = AdcConfig::new();
-                    let vcore_pin = adc_config.enable_pin_with_cal::<_, AdcCalCurve<_>>(
-                        peripherals.GPIO2,
-                        Attenuation::_11dB,
-                    );
+                    let adc = adc_config
+                        .enable_pin_with_cal::<_, AdcCalCurve<_>>(
+                            peripherals.GPIO2,
+                            Attenuation::_11dB,
+                        )
+                        .and_then(|pin| {
+                            Adc::new(peripherals.ADC1, adc_config)
+                                .map(|adc| (adc.into_async(), pin))
+                        })
+                        .inspect_err(|e| defmt::error!("core voltage ADC unavailable: {}", e))
+                        .ok();
                     Some(vcore::Vcore::new(
                         ds4432::AsyncDS4432::with_rfs(
                             I2cDevice::new(i2c_bus),
@@ -230,8 +237,7 @@ async fn main(spawner: Spawner) -> ! {
                             peripherals.GPIO12,
                             esp_hal::gpio::InputConfig::default(),
                         ),
-                        Adc::new(peripherals.ADC1, adc_config).into_async(),
-                        vcore_pin,
+                        adc,
                     ))
                 }
                 // GPIO10 keeps driving its high level once `enable` goes: the regulator stays off

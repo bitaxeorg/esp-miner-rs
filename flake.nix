@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     # Xtensa `esp` Rust toolchain and the xtensa/riscv32 GCC, rustc version selected below. The
-    # esp-hal 1.x crates need rustc 1.95 or newer.
+    # esp-hal 1.3 crates need rustc 1.100 or newer.
     esp-rs-nix = {
       url = "github:leighleighleigh/esp-rs-nix";
       flake = false;
@@ -27,7 +27,7 @@
         pkgs:
         let
           esp-rs = pkgs.callPackage "${esp-rs-nix}/package.nix" {
-            rustc-version = "1.96.0.0";
+            rustc-version = "1.100.0.0";
           };
         in
         {

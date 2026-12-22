@@ -22,20 +22,20 @@ bm1397 = { version = "0.6.2", features = ["defmt"], optional = true }
 bm13xx-asic = { version = "0.6.0", features = ["defmt"] }
 bm13xx-chain = { version = "0.6.0", features = ["defmt"] }
 bm13xx-protocol = { version = "0.6.0", features = ["defmt"] }
-bounded-integer = "0.6"
-datum-client = { version = "0.1", features = ["defmt"] }
+bounded-integer = "0.6.2"
+datum-client = { version = "0.1.1", features = ["defmt"] }
 defmt = "1.2.0"
 defmt-rtt = "1.3.1"
-ds4432 = { version = "0.3.1", default-features = false, optional = true, features = [
+ds4432 = { version = "0.3.2", default-features = false, optional = true, features = [
     "async",
     "core-error",
     "defmt",
 ] }
-edge-captive = { version = "0.8.0", default-features = false, features = ["io"] }
-edge-dhcp = { version = "0.8.0", default-features = false, features = ["defmt", "io"] }
+edge-captive = { version = "0.8.1", default-features = false, features = ["io"] }
+edge-dhcp = { version = "0.8.1", default-features = false, features = ["defmt", "io"] }
 edge-mdns = { version = "0.9.0", default-features = false, features = ["defmt", "io"] }
 edge-nal = "0.7.0"
-edge-nal-embassy = { version = "0.9.0", default-features = false, features = [
+edge-nal-embassy = { version = "0.9.1", default-features = false, features = [
     "defmt",
     "medium-ethernet",
     "multicast",
@@ -57,11 +57,11 @@ embassy-net = { version = "0.9.1", features = [
     "udp",
 ] }
 embassy-sync = "0.8.0"
-embassy-time = { version = "0.5.1", features = ["defmt"] }
+embassy-time = { version = "0.5.2", features = ["defmt"] }
 embedded-hal = "1.0.0"
 embedded-hal-async = { version = "1.0.0", features = ["defmt-03"] }
 embedded-io = "0.7.1"
-embedded-storage = "0.3.1"
+embedded-storage = "0.3.2"
 embedded-bitcoin-rpc = { version = "0.1", features = ["defmt"] }
 critical-section = "1.2"
 embedded-io-async = "0.7.0"
@@ -74,20 +74,20 @@ p384 = { version = "0.13", default-features = false, features = ["ecdsa", "sha38
 rsa = { version = "0.9.9", default-features = false, features = ["sha2"], optional = true }
 # SHA-256 and SHA-512 (TLS, ed25519) on the accelerator (src/sha.rs)
 sha2 = { version = "0.10", default-features = false, features = ["sha256-extern", "sha512-extern"] }
-emc2101 = { version = "4.2.0", default-features = false, optional = true, features = [
+emc2101 = { version = "4.3.0", default-features = false, optional = true, features = [
     "async",
     "defmt",
 ] }
-emc2103 = { version = "0.1.0", default-features = false, optional = true, features = [
+emc2103 = { version = "0.1.1", default-features = false, optional = true, features = [
     "async",
     "defmt",
 ] }
 emc230x = { version = "0.8.0", optional = true }
-esp-alloc = { version = "0.11.0", features = ["defmt", "esp32s3", "alloc-hooks"] }
-esp-backtrace = { version = "0.20.0", features = ["defmt", "esp32s3"] }
-esp-bootloader-esp-idf = { version = "0.6.0", features = ["defmt", "embedded-storage", "esp32s3"] }
-esp-hal = { version = "1.2.2", features = ["defmt", "esp32s3", "unstable"] }
-esp-radio = { version = "1.0.0-beta.1", features = [
+esp-alloc = { version = "0.12.0", features = ["defmt", "esp32s3", "alloc-hooks"] }
+esp-backtrace = { version = "0.21.0", features = ["defmt", "esp32s3"] }
+esp-bootloader-esp-idf = { version = "0.7.0", features = ["defmt", "embedded-storage", "esp32s3", "unstable-hal"] }
+esp-hal = { version = "1.3.0", features = ["defmt", "esp32s3", "unstable"] }
+esp-radio = { version = "1.0.0-rc.0", features = [
     "defmt",
     "esp-alloc",
     "esp32s3",
@@ -95,30 +95,29 @@ esp-radio = { version = "1.0.0-beta.1", features = [
     "wifi",
 ] }
 esp-nvs = { version = "0.6.3", features = ["defmt"] }
-esp-rtos = { version = "0.4.0", features = [
+esp-rtos = { version = "0.5.0", features = [
     "defmt",
     "embassy",
     "esp-alloc",
     "esp-radio",
     "esp32s3",
 ] }
-esp-storage = { version = "0.10.0", features = ["defmt", "embedded-storage", "esp32s3"] }
-esp-wifi-sys-esp32s3 = "0.3.0"
+esp-wifi-sys-esp32s3 = "0.4.0"
 fugit = "0.6.0"
-heapless = { version = "0.9.3", default-features = false, features = ["defmt", "serde"] }
-ina260 = { version = "0.4.0", features = ["defmt"], optional = true }
+heapless = { version = "0.9.4", default-features = false, features = ["defmt", "serde"] }
+ina260 = { version = "0.5.0", features = ["defmt"], optional = true }
 miner-core = { path = "../miner-core", features = ["defmt"] }
 picoserve = { version = "0.21.0", features = ["defmt", "embassy", "ws"] }
 # picoserve's SHA-1 (the WebSocket handshake) built for size
 lhash = { version = "1.2", features = ["opt-code-size"] }
-pmbus-adapter = { version = "0.1.0", optional = true }
+pmbus-adapter = { version = "0.1.1", optional = true }
 ssd1306 = { version = "0.10.0", optional = true, features = ["async"] }
 rand_core = "0.6"
 # small precomputed tables (the Stratum V2 handshake), instead of 1 MB of flash
 secp256k1 = { version = "0.28.2", default-features = false, features = ["lowmemory"] }
 # libsecp256k1's SHA-256 on the accelerator (src/sha.rs)
 secp256k1-sys = { version = "0.9.2", default-features = false, features = ["sha256-extern"] }
-serde = { version = "1.0.228", default-features = false, features = ["derive"] }
+serde = { version = "1.0.230", default-features = false, features = ["derive"] }
 serde-json-core = { version = "0.7.0", default-features = false }
 smbus-adapter = { version = "0.1.1", optional = true }
 smoltcp = { version = "0.13.0", default-features = false, features = [
@@ -133,14 +132,14 @@ smoltcp = { version = "0.13.0", default-features = false, features = [
 ] }
 static_cell = { version = "2.1.1", features = ["nightly"] }
 stratum-v1 = { version = "0.7.0", features = ["defmt", "alloc", "suggest-difficulty-request"] }
-stratum-local = { version = "0.5.1", default-features = false, features = ["miner", "digest", "embedded-io-async", "defmt"] }
+stratum-local = { version = "0.5.2", default-features = false, features = ["miner", "digest", "embedded-io-async", "defmt"] }
 tmp1075 = { version = "0.2.0", default-features = false, optional = true, features = [
     "async",
 ] }
-tps546 = { version = "0.1.0", optional = true }
+tps546 = { version = "0.2.0", optional = true }
 
 [build-dependencies]
-miniz_oxide = "0.8.9"
+miniz_oxide = "0.9.1"
 
 [features]
 # A board by its number, as printed on it: exactly one (see src/board.rs). Each enables the

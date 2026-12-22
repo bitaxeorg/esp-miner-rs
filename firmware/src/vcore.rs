@@ -43,6 +43,8 @@ mod dac {
 
     /// The ADC input wired to the core supply, calibrated.
     pub type VcorePin = AdcPin<GPIO2<'static>, ADC1<'static>, AdcCalCurve<ADC1<'static>>>;
+    /// The ADC and its core supply input, none on a chip without ADC calibration.
+    pub type VcoreAdc = Option<(Adc<'static, ADC1<'static>, Async>, VcorePin)>;
 
     pub struct Vcore {
         dac: AsyncDS4432<BusDevice>,
@@ -51,8 +53,7 @@ mod dac {
         enable: Output<'static>,
         /// The DC jack's sense, high with a plug in.
         plug: Input<'static>,
-        adc: Adc<'static, ADC1<'static>, Async>,
-        vcore_pin: VcorePin,
+        adc: VcoreAdc,
     }
 
     impl Vcore {
@@ -61,8 +62,7 @@ mod dac {
             monitor: AsyncINA260<BusDevice>,
             enable: Output<'static>,
             plug: Input<'static>,
-            adc: Adc<'static, ADC1<'static>, Async>,
-            vcore_pin: VcorePin,
+            adc: VcoreAdc,
         ) -> Self {
             Self {
                 dac,
@@ -70,7 +70,6 @@ mod dac {
                 enable,
                 plug,
                 adc,
-                vcore_pin,
             }
         }
 
@@ -131,8 +130,13 @@ mod dac {
         /// Logs the input power and the core voltage with the ASIC temperature, and returns them:
         /// the input power, voltage and current, and the core voltage on the ADC (calibrated mV).
         pub async fn log(&mut self, asic_temp: f32) -> Reading {
-            let vcore_mv = self.adc.read_oneshot(&mut self.vcore_pin).await;
-            let vcore_v = (vcore_mv > 0).then(|| f32::from(vcore_mv) / 1000.0);
+            let vcore_mv = match &mut self.adc {
+                Some((adc, pin)) => adc.read_oneshot(pin).await.ok(),
+                None => None,
+            };
+            let vcore_v = vcore_mv
+                .filter(|&mv| mv > 0)
+                .map(|mv| f32::from(mv) / 1000.0);
             match (
                 self.monitor.power().await,
                 self.monitor.current().await,

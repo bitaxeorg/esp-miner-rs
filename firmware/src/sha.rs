@@ -84,12 +84,12 @@ fn sha256(state: &mut [u32; 8], block: &[u8; 64]) {
 fn sha512(state: &mut [u64; 8], block: &[u8; 128]) {
     // the state as the accelerator holds it: the digest's bytes, read as little-endian words
     let mut h = [0u32; 16];
-    for (pair, word) in h.chunks_exact_mut(2).zip(state.iter()) {
+    for (pair, word) in h.as_chunks_mut::<2>().0.iter_mut().zip(state.iter()) {
         pair[0] = ((word >> 32) as u32).swap_bytes();
         pair[1] = (*word as u32).swap_bytes();
     }
     compress(MODE_SHA512, &mut h, block);
-    for (word, pair) in state.iter_mut().zip(h.chunks_exact(2)) {
+    for (word, pair) in state.iter_mut().zip(h.as_chunks::<2>().0) {
         *word = (u64::from(pair[0].swap_bytes()) << 32) | u64::from(pair[1].swap_bytes());
     }
 }
@@ -104,8 +104,8 @@ fn compress(mode: u32, h: &mut [u32], block: &[u8]) {
         for (i, word) in h.iter().enumerate() {
             write_volatile(H_MEM.add(i), *word);
         }
-        for (i, bytes) in block.chunks_exact(4).enumerate() {
-            let word = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        for (i, bytes) in block.as_chunks::<4>().0.iter().enumerate() {
+            let word = u32::from_le_bytes(*bytes);
             write_volatile(M_MEM.add(i), word);
         }
         write_volatile(CONTINUE, 1);

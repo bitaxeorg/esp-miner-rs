@@ -6,7 +6,6 @@ use core::cell::RefCell;
 
 use alloc::vec::Vec;
 use embassy_sync::blocking_mutex::{raw::CriticalSectionRawMutex, Mutex};
-use esp_storage::FlashStorage;
 use miner_core::spiffs::{self, File};
 use picoserve::{
     io::{Read, Write},
@@ -25,7 +24,7 @@ static VERSION: Mutex<CriticalSectionRawMutex, RefCell<Option<heapless::String<6
 
 /// The `www` partition, for the SPIFFS reader.
 struct Partition<'a> {
-    storage: &'a mut FlashStorage<'static>,
+    storage: &'a mut flash::Storage,
     region: flash::Region,
 }
 
@@ -34,9 +33,12 @@ impl spiffs::Flash for Partition<'_> {
         if offset + buf.len() as u32 > self.region.size {
             return Err(spiffs::Error);
         }
-        self.storage
-            .read(self.region.offset + offset, buf)
-            .map_err(|_| spiffs::Error)
+        embedded_storage::nor_flash::ReadNorFlash::read(
+            self.storage,
+            self.region.offset + offset,
+            buf,
+        )
+        .map_err(|_| spiffs::Error)
     }
 }
 

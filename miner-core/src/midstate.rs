@@ -34,7 +34,7 @@ pub fn midstate(job: &MiningJob, version: u32) -> [u8; 32] {
         Err(_) => [0; 32],
     };
     let mut out = [0; 32];
-    for (i, word) in state.chunks_exact(4).enumerate() {
+    for (i, word) in state.as_chunks::<4>().0.iter().enumerate() {
         out[(7 - i) * 4..(8 - i) * 4].copy_from_slice(word);
     }
     out
@@ -122,7 +122,7 @@ mod tests {
         let nonce: u32 = 2_083_236_893;
         let chip = midstates(&job, mask, MAX_MIDSTATES)[2];
         let mut state = [0u8; 32];
-        for (i, word) in chip.chunks_exact(4).enumerate() {
+        for (i, word) in chip.as_chunks::<4>().0.iter().enumerate() {
             state[(7 - i) * 4..(8 - i) * 4].copy_from_slice(word);
         }
         let mut engine = sha256::Midstate::new(state, 64).to_engine();
@@ -147,7 +147,7 @@ mod tests {
         let nonce: u32 = 2_083_236_893;
         let chip = midstate(&job, job.version);
         let mut state = [0u8; 32];
-        for (i, word) in chip.chunks_exact(4).enumerate() {
+        for (i, word) in chip.as_chunks::<4>().0.iter().enumerate() {
             state[(7 - i) * 4..(8 - i) * 4].copy_from_slice(word);
         }
         let mut engine = sha256::Midstate::new(state, 64).to_engine();

@@ -1,6 +1,5 @@
 use std::vec::Vec as StdVec;
 
-use datum_client::client::Template as _;
 use embedded_bitcoin_rpc::Node;
 
 use super::*;

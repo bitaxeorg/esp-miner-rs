@@ -29,7 +29,7 @@ pub struct Slot(());
 impl Slot {
     /// A place, if one is free.
     pub fn take() -> Option<Self> {
-        OPEN.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        OPEN.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             (n < MAX_SOCKETS).then_some(n + 1)
         })
         .ok()

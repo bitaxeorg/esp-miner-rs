@@ -13,7 +13,6 @@ use esp_bootloader_esp_idf::{
         PARTITION_TABLE_MAX_LEN,
     },
 };
-use esp_storage::FlashStorage;
 use heapless::{String, Vec};
 use picoserve::io::Read;
 
@@ -86,7 +85,7 @@ fn image_size<F: ReadNorFlash>(storage: &mut F, offset: u32, limit: u32) -> Opti
 }
 
 fn describe(
-    storage: &mut FlashStorage<'static>,
+    storage: &mut flash::Storage,
     entry: &PartitionEntry,
     booted: Option<u32>,
 ) -> Partition {
@@ -125,7 +124,7 @@ pub async fn partitions() -> Vec<Partition, 4> {
     };
     let mut buffer = [0; PARTITION_TABLE_MAX_LEN];
     let (booted, entries) = {
-        let Ok(table) = read_partition_table(storage, &mut buffer) else {
+        let Ok(table) = read_partition_table(storage.raw(), &mut buffer) else {
             return list;
         };
         let booted = table.booted_partition().ok().flatten().map(|p| p.offset());
@@ -165,7 +164,7 @@ async fn fingerprint() -> Option<String<64>> {
         let mut guard = flash::lock().await;
         let storage = guard.as_mut()?;
         let mut buffer = [0; PARTITION_TABLE_MAX_LEN];
-        let entry = read_partition_table(storage, &mut buffer)
+        let entry = read_partition_table(storage.raw(), &mut buffer)
             .ok()?
             .booted_partition()
             .ok()
@@ -197,7 +196,7 @@ async fn compute_checksum() -> Option<Checksum> {
     let mut guard = flash::lock().await;
     let storage = guard.as_mut()?;
     let mut buffer = [0; PARTITION_TABLE_MAX_LEN];
-    let entry = read_partition_table(storage, &mut buffer)
+    let entry = read_partition_table(storage.raw(), &mut buffer)
         .ok()?
         .booted_partition()
         .ok()
@@ -265,7 +264,7 @@ pub async fn confirm() {
         return;
     };
     let mut buffer = [0; PARTITION_TABLE_MAX_LEN];
-    if let Ok(mut updater) = OtaUpdater::new(storage, &mut buffer) {
+    if let Ok(mut updater) = OtaUpdater::new(storage.raw(), &mut buffer) {
         if matches!(
             updater.current_ota_state(),
             Ok(OtaImageState::New | OtaImageState::PendingVerify)
@@ -449,7 +448,7 @@ async fn write_www<R: Read>(body: &mut R, total: usize) -> Result<(), &'static s
         {
             let mut guard = flash::lock().await;
             let storage = guard.as_mut().ok_or("Flash unavailable")?;
-            // into the sector erased above (`FlashStorage::write` would erase it again)
+            // into the sector erased above
             NorFlash::write(storage, region.offset + written as u32, &sector)
                 .map_err(|_| "Write Error")?;
         }
@@ -536,7 +535,7 @@ async fn write_update<R: Read>(
     let mut guard = flash::lock().await;
     let storage = guard.as_mut().ok_or("Flash unavailable")?;
     let mut table = [0u8; PARTITION_TABLE_MAX_LEN];
-    let mut updater = OtaUpdater::new(storage, &mut table).map_err(|_| "No OTA partition")?;
+    let mut updater = OtaUpdater::new(storage.raw(), &mut table).map_err(|_| "No OTA partition")?;
     // still the partition written, the running one not having changed meanwhile
     match updater.next_partition() {
         Ok((_, next)) if next == slot => {}
@@ -555,11 +554,11 @@ async fn next_partition() -> Result<(AppPartitionSubType, u32, u32), &'static st
     let mut guard = flash::lock().await;
     let storage = guard.as_mut().ok_or("Flash unavailable")?;
     let mut table = [0u8; PARTITION_TABLE_MAX_LEN];
-    let slot = OtaUpdater::new(storage, &mut table)
+    let slot = OtaUpdater::new(storage.raw(), &mut table)
         .and_then(|mut updater| updater.next_partition().map(|(_, slot)| slot))
         .map_err(|_| "No OTA partition")?;
     let mut table = [0u8; PARTITION_TABLE_MAX_LEN];
-    let entry = read_partition_table(storage, &mut table)
+    let entry = read_partition_table(storage.raw(), &mut table)
         .ok()
         .and_then(|t| t.find_partition(PartitionType::App(slot)).ok().flatten())
         .ok_or("No OTA partition")?;
@@ -682,7 +681,7 @@ pub async fn set_boot(label: &str) -> Result<(), &'static str> {
     let mut buffer = [0; PARTITION_TABLE_MAX_LEN];
     let (subtype, offset, len) = {
         let table =
-            read_partition_table(storage, &mut buffer).map_err(|_| "Partition not found")?;
+            read_partition_table(storage.raw(), &mut buffer).map_err(|_| "Partition not found")?;
         let entry = table
             .iter()
             .find(|e| e.label_as_str() == label)
@@ -696,7 +695,8 @@ pub async fn set_boot(label: &str) -> Result<(), &'static str> {
         return Err("No valid firmware found on partition");
     }
     let mut buffer = [0; PARTITION_TABLE_MAX_LEN];
-    let mut updater = OtaUpdater::new(storage, &mut buffer).map_err(|_| "Partition not found")?;
+    let mut updater =
+        OtaUpdater::new(storage.raw(), &mut buffer).map_err(|_| "Partition not found")?;
     if subtype == AppPartitionSubType::Factory {
         updater.reset_data().map_err(|_| "Partition not found")?;
     } else {
