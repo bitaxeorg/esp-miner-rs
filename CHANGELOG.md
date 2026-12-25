@@ -23,6 +23,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   the network comes back, and a phone joining its setup access point gets one, where frames sent
   while disconnected could block every later one until a restart. Its radio sends at up to 20 dBm,
   where it was held to 5 dBm.
+- The fallback pool of a device never set up is P2Poolv2's public Testnet5 pool, in place of
+  solo.ckpool.org. A device whose pools are saved keeps them.
 
 ## 0.11.0 - 2026-12-18
 

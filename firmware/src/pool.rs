@@ -62,10 +62,11 @@ pub const VERSION_MASK_REQUEST: u32 = 0x1fff_e000;
 /// The pool of the default settings.
 pub const DEFAULT_URL: &str = "public-pool.io";
 pub const DEFAULT_PORT: u16 = 21496;
-/// The fallback pool of the default settings.
-pub const DEFAULT_FALLBACK_URL: &str = "solo.ckpool.org";
-pub const DEFAULT_FALLBACK_PORT: u16 = 3333;
 pub const DEFAULT_USER: &str = "1HLQGxzAQWnLore3fWHc2W8UP1CgMv1GKQ.miner1";
+/// The fallback pool of the default settings, on Testnet5: its user is a testnet address.
+pub const DEFAULT_FALLBACK_URL: &str = "testnet5.p2poolv2.org";
+pub const DEFAULT_FALLBACK_PORT: u16 = 3333;
+pub const DEFAULT_FALLBACK_USER: &str = "n3BuLaHCwev9V9yzMYoUw9WKy2dNoB8Dps.miner1";
 pub const DEFAULT_PASSWORD: &str = "x";
 pub const DEFAULT_DIFFICULTY: u32 = 1000;
 const CLIENT_NAME: &str = "esp-miner-rs";

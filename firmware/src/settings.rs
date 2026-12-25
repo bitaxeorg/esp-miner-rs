@@ -84,7 +84,7 @@ pub struct Settings {
 impl Settings {
     fn defaults() -> Self {
         let mut pools: [String; MAX_POOLS] = Default::default();
-        let entry = |url: &str, port: u16| {
+        let entry = |url: &str, port: u16, user: &str| {
             format!(
                 concat!(
                     r#"{{"stratumProtocol":"SV1","stratumURL":"{}","stratumPort":{},"#,
@@ -96,13 +96,17 @@ impl Settings {
                 ),
                 url,
                 port,
-                pool::DEFAULT_USER,
+                user,
                 pool::DEFAULT_PASSWORD,
                 pool::DEFAULT_DIFFICULTY,
             )
         };
-        pools[0] = entry(pool::DEFAULT_URL, pool::DEFAULT_PORT);
-        pools[1] = entry(pool::DEFAULT_FALLBACK_URL, pool::DEFAULT_FALLBACK_PORT);
+        pools[0] = entry(pool::DEFAULT_URL, pool::DEFAULT_PORT, pool::DEFAULT_USER);
+        pools[1] = entry(
+            pool::DEFAULT_FALLBACK_URL,
+            pool::DEFAULT_FALLBACK_PORT,
+            pool::DEFAULT_FALLBACK_USER,
+        );
         Self {
             ssid: option_env!("WIFI_SSID").unwrap_or("").into(),
             wifi_pass: option_env!("WIFI_PASSWORD").unwrap_or("").into(),
