@@ -25,6 +25,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   where it was held to 5 dBm.
 - The fallback pool of a device never set up is P2Poolv2's public Testnet5 pool, in place of
   solo.ckpool.org. A device whose pools are saved keeps them.
+- On the boards of several chips, the chips no longer return the same nonces twice while their
+  frequency rises, which pools refused as duplicate shares.
 
 ## 0.11.0 - 2026-12-18
 

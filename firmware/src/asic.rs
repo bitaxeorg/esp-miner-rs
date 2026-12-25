@@ -15,7 +15,7 @@ use bm13xx_asic::{
     register::{
         AutoWorkCfg, ChipIdentification, CoreRegisterControl, PLL1Parameter, Register, TicketMask,
     },
-    Asic,
+    Asic, CmdDelay,
 };
 use bm13xx_chain::{Baud, Chain, Sensor, SensorRead, HASHES_PER_COUNT, MAX_HASH_DOMAINS};
 use bm13xx_protocol::{
@@ -283,9 +283,10 @@ fn hertz(mhz: f32) -> HertzU64 {
 }
 
 /// A frequency change while mining: the chip model gives the PLL steps toward the new
-/// frequency, each sent once the delay of the one before is over, the chain mining meanwhile. At
-/// the new frequency the hash counting number follows it (the chain writes it only at its
-/// bring-up) and the chips' difficulty the new hashrate.
+/// frequency, each sent once the delay of the one before is over, the chain mining meanwhile. The
+/// hash counting number follows (the chain writes it only at its bring-up), before the first step
+/// when the chips go faster, after the last when they slow down; at the new frequency, the chips'
+/// difficulty follows the new hashrate.
 struct Ramp {
     /// The frequency asked for, in MHz.
     target: f32,
@@ -293,12 +294,39 @@ struct Ramp {
 }
 
 /// A model of the chips at `frequency` MHz, for the frames the chain doesn't send while mining:
-/// the PLL steps of a frequency change, the hash counting number after it, a new version mask.
+/// the PLL steps of a frequency change, its hash counting number, a new version mask.
 /// Brought to the chain's state through every step from the reset frequency.
 fn chip_model(frequency: f32) -> board::Asic {
     let mut model = board::Asic::default();
     while model.set_hash_freq_next(hertz(frequency)).is_some() {}
     model
+}
+
+/// The frames that give the chips their hash counting number and their version mask.
+type HashCountingSteps = heapless::Vec<CmdDelay, 4>;
+
+/// The hash counting number of the chips of `chain` at `model`'s frequency, how long a core works
+/// on its share of the nonces, and the version mask `mask`. A chip faster than its number is for
+/// goes on into the next chip's share, and both return the same nonces.
+fn hash_counting(
+    model: &mut board::Asic,
+    mask: u32,
+    chain: &AsicChain<'_, '_, '_>,
+) -> HashCountingSteps {
+    let (asics, interval) = (chain.asic_cnt, chain.asic_addr_interval);
+    core::iter::from_fn(|| model.set_version_rolling_next(mask, asics, interval)).collect()
+}
+
+/// Sends the frames of [`hash_counting`] to the chips.
+async fn set_hash_counting(
+    shared: SharedUart<'_, '_>,
+    steps: HashCountingSteps,
+) -> Result<(), ChainError> {
+    for step in steps {
+        shared.send(&step.cmd).await?;
+        Timer::after_millis(u64::from(step.delay_ms)).await;
+    }
+    Ok(())
 }
 
 /// The versions the chips hash a job of `mask` with: those of the mask's bits they roll, or, for
@@ -322,6 +350,11 @@ fn job_interval(expected_ghs: f32, mask: u32, chain: &AsicChain<'_, '_, '_>) -> 
         expected_ghs,
         rolled_versions(mask, chain),
     )))
+}
+
+/// The hashrate of `asic_count` chips at `frequency` MHz, in GH/s.
+fn hashrate_ghs(frequency: f32, asic_count: usize) -> f32 {
+    frequency * board::SMALL_CORE_COUNT as f32 * asic_count as f32 / 1000.0
 }
 
 /// The chips' difficulty for `asic_count` chips at `frequency` MHz.
@@ -1344,6 +1377,9 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
     let mut book = JobBook::<JOB_IDS>::new();
     let mut ramp: Option<Ramp> = None;
     let mut model = chip_model(frequency);
+    // the frequency the chips' hash counting number and the time between two jobs are for, never
+    // under the one they run at
+    let mut counting_frequency = frequency;
     // the version bits the chips roll
     let mut chip_mask = if board::HW_VERSION_ROLLING {
         VERSION_MASK_REQUEST
@@ -1510,6 +1546,17 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                 }
                 None => {}
             }
+            // before the chips go faster; when they slow down, once they have
+            if ramp.is_some() && target > counting_frequency {
+                if board::HW_VERSION_ROLLING {
+                    let steps = hash_counting(&mut chip_model(target), chip_mask, &chain);
+                    set_hash_counting(shared, steps).await?;
+                    // a core already past its new number goes on through the other chips'
+                    // shares, up to its next job
+                    next_job = Instant::now();
+                }
+                counting_frequency = target;
+            }
         }
         if let Some((difficulty, at)) = raised {
             if Instant::now() >= at {
@@ -1524,16 +1571,10 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
             } else {
                 frequency = r.target;
                 if board::HW_VERSION_ROLLING {
-                    // the hash counting number for the new frequency, and the mask again
-                    while let Some(step) = model.set_version_rolling_next(
-                        chip_mask,
-                        chain.asic_cnt,
-                        chain.asic_addr_interval,
-                    ) {
-                        shared.send(&step.cmd).await?;
-                        Timer::after_millis(u64::from(step.delay_ms)).await;
-                    }
+                    let steps = hash_counting(&mut model, chip_mask, &chain);
+                    set_hash_counting(shared, steps).await?;
                 }
+                counting_frequency = frequency;
                 let reached = model.hash_freq().to_kHz() as f32 / 1000.0;
                 ramp = None;
                 let difficulty = difficulty_for(reached, chain.asic_cnt);
@@ -1555,8 +1596,7 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                         raised = Some((difficulty, Instant::now() + RAISE_GRACE));
                     }
                 }
-                expected =
-                    reached * board::SMALL_CORE_COUNT as f32 * chain.asic_cnt as f32 / 1000.0;
+                expected = hashrate_ghs(reached, chain.asic_cnt);
                 wlog!(
                     Info,
                     "asic",
@@ -1764,6 +1804,14 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
         }
         if Instant::now() >= next_job {
             if let Ok(job) = JOBS.try_receive() {
+                let mask = job.version_mask & VERSION_MASK_REQUEST;
+                if board::HW_VERSION_ROLLING && ramp.is_some() && mask != chip_mask {
+                    // with the number the chips have, not that of the frequency the ramp is at
+                    wlog!(Info, "asic", "version mask {:#010x}", mask);
+                    let steps = hash_counting(&mut chip_model(counting_frequency), mask, &chain);
+                    set_hash_counting(shared, steps).await?;
+                    chip_mask = mask;
+                }
                 let id = send_work(
                     &mut chain,
                     shared,
@@ -1773,8 +1821,13 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                     &job,
                 )
                 .await?;
+                let hashrate = if ramp.is_some() {
+                    expected.max(hashrate_ghs(counting_frequency, chain.asic_cnt))
+                } else {
+                    expected
+                };
                 // a job that rolls fewer versions lasts less
-                next_job = Instant::now() + job_interval(expected, job.version_mask, &chain);
+                next_job = Instant::now() + job_interval(hashrate, job.version_mask, &chain);
                 LAST_JOB_MS.store(Instant::now().as_millis() as u32, Ordering::Relaxed);
                 book.insert(id, job);
             }
@@ -2434,12 +2487,7 @@ async fn send_work(
         let mask = job.version_mask & VERSION_MASK_REQUEST;
         if mask != *chip_mask {
             wlog!(Info, "asic", "version mask {:#010x}", mask);
-            while let Some(step) =
-                model.set_version_rolling_next(mask, chain.asic_cnt, chain.asic_addr_interval)
-            {
-                shared.send(&step.cmd).await?;
-                Timer::after_millis(u64::from(step.delay_ms)).await;
-            }
+            set_hash_counting(shared, hash_counting(model, mask, chain)).await?;
             *chip_mask = mask;
         }
         chain
