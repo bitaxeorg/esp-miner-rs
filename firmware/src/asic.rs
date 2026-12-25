@@ -2059,8 +2059,8 @@ async fn end_diagnosis(
 
 /// Reads `reg` on every core of chip `chip` into `values`, by core. Their answers come back to
 /// back, which the UART's receive FIFO may not hold: a receive error is counted, not a chain
-/// error, and the cores whose answer is missing are read again one at a time. Returns the receive
-/// errors.
+/// error, and the cores whose answer is missing are read again one at a time, all of them together
+/// first when none answered. Returns the receive errors.
 async fn read_core_values<R: CoreRegister + Copy>(
     chain: &mut AsicChain<'_, '_, '_>,
     chip: usize,
@@ -2069,12 +2069,17 @@ async fn read_core_values<R: CoreRegister + Copy>(
 ) -> Result<u32, ChainError> {
     values.fill(None);
     let mut errors = 0;
-    match chain.read_core_register(chip, None, reg, values).await {
-        Ok(_) => {}
-        Err(bm13xx_chain::Error::Io(_)) => errors += 1,
-        Err(e) => return Err(e),
+    for _ in 0..2 {
+        match chain.read_core_register(chip, None, reg, values).await {
+            Ok(_) => {}
+            Err(bm13xx_chain::Error::Io(_)) => errors += 1,
+            Err(e) => return Err(e),
+        }
+        if values.iter().any(Option::is_some) {
+            break;
+        }
     }
-    // answers are also lost without an error; a chip none of whose cores answered is silent
+    // answers are also lost without an error; a chip none of whose cores answered twice is silent
     if values.iter().all(Option::is_none) {
         return Ok(errors);
     }

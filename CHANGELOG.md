@@ -27,6 +27,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   solo.ckpool.org. A device whose pools are saved keeps them.
 - On the boards of several chips, the chips no longer return the same nonces twice while their
   frequency rises, which pools refused as duplicate shares.
+- Core Diagnosis: a chip whose cores' first answers are all lost is read again, where it was shown as
+  not answering.
 
 ## 0.11.0 - 2026-12-18
 
