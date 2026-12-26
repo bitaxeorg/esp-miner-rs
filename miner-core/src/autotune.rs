@@ -17,7 +17,7 @@ use heapless::{String, Vec};
 
 use crate::{
     json::JsonWriter,
-    json_read::{members, number},
+    json_read::{elements, members, number},
 };
 
 /// The most core voltages, and the most frequencies, a test takes.
@@ -169,6 +169,13 @@ impl Board {
             frequency,
             limits,
         }
+    }
+
+    /// Whether a test may take `limits`.
+    fn allows(&self, limits: &Limits) -> bool {
+        limits.max_temp_c <= self.max_temp_c
+            && limits.max_power_w <= self.max_power_w
+            && (!self.has_vr_temp || limits.max_vr_temp_c <= self.max_vr_temp_c)
     }
 
     /// The default test.
@@ -526,6 +533,87 @@ impl End {
     }
 }
 
+/// Points of a finished test to measure again, and for how long.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RetestRequest {
+    /// Their cells, each once.
+    cells: Vec<u8, MAX_CELLS>,
+    settle_s: u32,
+    measure_s: u32,
+}
+
+impl RetestRequest {
+    pub fn points(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn measure_s(&self) -> u32 {
+        self.measure_s
+    }
+}
+
+/// The points of `run` to measure again, from a request's JSON: an object whose `points` are
+/// arrays of a core voltage (mV) and a frequency (MHz) of the test, and whose optional `settle`
+/// and `measure` (s) take the place of the test's. The test's limits stay.
+pub fn parse_retest(body: &str, run: &Run, board: &Board) -> Result<RetestRequest, StartError> {
+    if run.running() {
+        return Err(error(format_args!("An auto-tune test is already running")));
+    }
+    // a stored test may come from a firmware that allowed more
+    if !board.allows(&run.config.limits) {
+        return Err(error(format_args!(
+            "The test's limits are above the board's: start a new test"
+        )));
+    }
+    let mut request = RetestRequest {
+        cells: Vec::new(),
+        settle_s: run.config.settle_s,
+        measure_s: run.config.measure_s,
+    };
+    let invalid = || error(format_args!("Invalid JSON"));
+    for member in members(body.trim()) {
+        let (key, value) = member.map_err(|_| invalid())?;
+        let name = &key[1..key.len() - 1];
+        let duration = |(lo, hi): (u32, u32)| match number(value) {
+            Some(n) if n >= f64::from(lo) && n <= f64::from(hi) && n == f64::from(n as u32) => {
+                Ok(n as u32)
+            }
+            _ => Err(error(format_args!("{name} must be from {lo} to {hi}"))),
+        };
+        match name {
+            "settle" => request.settle_s = duration(SETTLE_RANGE_S)?,
+            "measure" => request.measure_s = duration(MEASURE_RANGE_S)?,
+            "points" => {
+                for point in elements(value).ok_or_else(invalid)? {
+                    let i = run.cell_of_point(point.map_err(|_| invalid())?, board)?;
+                    if !request.cells.contains(&i) {
+                        // never full: each cell of the grid comes once
+                        let _ = request.cells.push(i);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if request.cells.is_empty() {
+        return Err(error(format_args!("No point to test again")));
+    }
+    Ok(request)
+}
+
+/// Points of a finished test being measured again: the other points keep their results.
+#[derive(Clone, Debug, PartialEq)]
+struct Retest {
+    /// How the test had ended.
+    end: End,
+    settle_s: u32,
+    measure_s: u32,
+    /// How many points are measured again.
+    points: usize,
+    /// Those that are not yet (their cells), with the results they had.
+    before: AllocVec<(usize, Cell)>,
+}
+
 /// A test and its results.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
@@ -539,6 +627,8 @@ pub struct Run {
     pub before_mhz: f32,
     /// The last point tested a second time (its cell).
     retried: Option<usize>,
+    /// While points of the finished test are measured again.
+    retest: Option<Retest>,
 }
 
 impl Run {
@@ -550,6 +640,7 @@ impl Run {
             before_mv,
             before_mhz,
             retried: None,
+            retest: None,
         }
     }
 
@@ -598,6 +689,75 @@ impl Run {
         self.cells[i].state = CellState::Running;
     }
 
+    /// The cell of `point`, the JSON array of a core voltage (mV) and a frequency (MHz) of the
+    /// test that `board` allows.
+    fn cell_of_point(&self, point: &str, board: &Board) -> Result<u8, StartError> {
+        let mut values = elements(point)
+            .into_iter()
+            .flatten()
+            .map(|v| v.ok().and_then(number));
+        let (Some(Some(mv)), Some(Some(mhz)), None) = (values.next(), values.next(), values.next())
+        else {
+            return Err(error(format_args!(
+                "A point is a core voltage (mV) and a frequency (MHz)"
+            )));
+        };
+        let place = |axis: &[u16], value: f64| axis.iter().position(|&a| f64::from(a) == value);
+        let (Some(v), Some(f)) = (
+            place(&self.config.voltages, mv),
+            place(&self.config.frequencies, mhz),
+        ) else {
+            return Err(error(format_args!("{mv} mV, {mhz} MHz is not in the test")));
+        };
+        let within = |value: u16, (lo, hi): (u16, u16)| (lo..=hi).contains(&value);
+        if !within(self.config.voltages[v], board.voltage_mv)
+            || !within(self.config.frequencies[f], board.frequency_mhz)
+        {
+            return Err(error(format_args!(
+                "{mv} mV, {mhz} MHz is beyond what the board allows"
+            )));
+        }
+        Ok(self.index(v, f) as u8)
+    }
+
+    /// Runs the finished test again for the points of `request` alone: the others keep their
+    /// results, and so do these until measured again.
+    pub fn retest(&mut self, request: &RetestRequest) {
+        let Some(end) = self.end.take() else {
+            return;
+        };
+        // what the test had left stays untested
+        for cell in self.cells.iter_mut() {
+            if cell.state == CellState::Pending {
+                cell.state = CellState::Skipped;
+            }
+        }
+        let before = request
+            .cells
+            .iter()
+            .map(|&i| (i.into(), core::mem::take(&mut self.cells[usize::from(i)])))
+            .collect();
+        self.retried = None;
+        self.retest = Some(Retest {
+            end,
+            settle_s: request.settle_s,
+            measure_s: request.measure_s,
+            points: request.points(),
+            before,
+        });
+    }
+
+    /// The test as its points are run now: with the durations asked for when some of them are
+    /// measured again.
+    pub fn running_config(&self) -> Config {
+        let mut config = self.config.clone();
+        if let Some(retest) = &self.retest {
+            config.settle_s = retest.settle_s;
+            config.measure_s = retest.measure_s;
+        }
+        config
+    }
+
     /// Whether point (`v`, `f`), which failed for `reason`, is to be tested again: once, after a
     /// chain error, which a disturbance on the chips' line can cause at any core voltage. It is
     /// then the next point.
@@ -615,10 +775,15 @@ impl Run {
     /// of its core voltage are skipped. A point both less efficient (more J/TH) and slower (fewer
     /// GH/s) than the nearest core voltage below that passed at its frequency ends its column: the
     /// higher core voltages of that frequency are skipped. While either improves, they are still
-    /// tested: a best point may lie above.
+    /// tested: a best point may lie above. A point measured again ends neither: each point asked
+    /// for is tested.
     pub fn finish(&mut self, v: usize, f: usize, cell: Cell) {
         let i = self.index(v, f);
         self.cells[i] = cell;
+        if let Some(retest) = self.retest.as_mut() {
+            retest.before.retain(|&(j, _)| j != i);
+            return;
+        }
         let width = self.config.frequencies.len();
         let skip = |cells: &mut [Cell], j: usize| {
             if cells[j].state == CellState::Pending {
@@ -650,8 +815,20 @@ impl Run {
         }
     }
 
-    /// Ends the test: a running point is interrupted.
+    /// Ends the test: a running point is interrupted. Points that were to be measured again and
+    /// are not get their results back, and the test ends as it had, unless something other than
+    /// the user ended it.
     pub fn stop(&mut self, end: End) {
+        if let Some(retest) = self.retest.take() {
+            for (i, cell) in retest.before {
+                self.cells[i] = cell;
+            }
+            self.end = Some(match end {
+                End::Completed | End::Stopped => retest.end,
+                _ => end,
+            });
+            return;
+        }
         for cell in self.cells.iter_mut() {
             if cell.state == CellState::Running {
                 cell.state = CellState::Interrupted;
@@ -679,7 +856,8 @@ impl Run {
             .iter()
             .filter(|c| c.state == CellState::Pending)
             .count() as u32;
-        let per_point = self.config.settle_s + self.config.measure_s + APPLY_ESTIMATE_S;
+        let config = self.running_config();
+        let per_point = config.settle_s + config.measure_s + APPLY_ESTIMATE_S;
         pending * per_point + current_left_s
     }
 
@@ -1196,7 +1374,7 @@ pub const CELL_FIELDS: [&str; 14] = [
 
 /// Bytes the JSON of a test takes, at most: for a buffer sized once.
 pub fn json_capacity(cells: usize) -> usize {
-    1536 + cells * 112
+    1600 + cells * 112
 }
 
 /// Writes `fields` as members, each value with its decimals, `null` when not finite.
@@ -1299,7 +1477,21 @@ pub fn write_json<W: Write>(
             .begin_object()
             .field_num("coreVoltage", run.before_mv);
         write_fields(j, &[("frequency", run.before_mhz, 0)]);
-        j.end_object().key("current");
+        j.end_object().key("retest");
+        match &run.retest {
+            Some(r) => {
+                j.begin_object()
+                    .field_num("points", r.points)
+                    .field_num("left", r.before.len())
+                    .field_num("settle", r.settle_s)
+                    .field_num("measure", r.measure_s)
+                    .end_object();
+            }
+            None => {
+                j.null();
+            }
+        }
+        j.key("current");
         match progress {
             Some(p) => {
                 j.begin_object()
@@ -1315,7 +1507,7 @@ pub fn write_json<W: Write>(
                 j.null();
             }
         }
-        let left = progress.map_or(0, |p| p.left_s(c));
+        let left = progress.map_or(0, |p| p.left_s(&run.running_config()));
         j.field_num("remaining", run.remaining_s(left)).key("best");
         match run.best() {
             Some((v, f)) => j.begin_array().num(v).num(f).end_array(),
@@ -1438,10 +1630,16 @@ impl Run {
     pub fn encode(&self) -> AllocVec<u8> {
         let c = &self.config;
         let cells = self.grid();
+        // while points are measured again, the test as it would stand if that stopped here
+        let end = self.retest.as_ref().map_or(self.end, |r| Some(r.end));
+        let had = |i: usize| {
+            let before = &self.retest.as_ref()?.before;
+            before.iter().find(|(j, _)| *j == i).map(|(_, cell)| cell)
+        };
         let mut out = AllocVec::with_capacity(64 + cells.len() * STORED_CELL);
         out.extend_from_slice(&MAGIC);
         out.push(VERSION);
-        out.push(self.end.map_or(0, |e| e as u8));
+        out.push(end.map_or(0, |e| e as u8));
         out.push(c.voltages.len() as u8);
         out.push(c.frequencies.len() as u8);
         for &v in c.voltages.iter().chain(c.frequencies.iter()) {
@@ -1458,7 +1656,8 @@ impl Run {
         put16(&mut out, scaled(l.min_hashrate_pct, 10.0));
         put16(&mut out, self.before_mv);
         put32(&mut out, self.before_mhz.to_bits());
-        for cell in cells {
+        for (i, cell) in cells.iter().enumerate() {
+            let cell = had(i).unwrap_or(cell);
             out.push(cell.state as u8);
             out.push(cell.reason as u8);
             put16(&mut out, cell.measured_s);

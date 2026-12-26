@@ -26,7 +26,7 @@ use esp_nvs::{Key, Nvs};
 use miner_core::{
     autotune::{
         self as at, Board, CellState, Config, End, Limits, Phase, PointMeter, Progress, Reason,
-        Run, Sample, StartError, Verdict,
+        RetestRequest, Run, Sample, StartError, Verdict,
     },
     json::JsonWriter,
     thermal,
@@ -59,6 +59,7 @@ const MAX_CURRENT_FRACTION: f32 = 0.9;
 
 enum Control {
     Start(Config),
+    Retest(RetestRequest),
     Stop,
 }
 
@@ -116,6 +117,26 @@ fn refused(message: &str) -> StartError {
 /// the chips cannot be tested or a test runs.
 pub fn start(body: &str) -> Result<(), StartError> {
     let config = at::parse_start(body, &board())?;
+    ready(&config.limits)?;
+    launch(Control::Start(config))
+}
+
+/// Measures points of the last test again, the others keeping their results, from a request's
+/// JSON (`miner_core::autotune::parse_retest`); refused as [`start`] is, and without a test.
+pub async fn retest(body: &str) -> Result<(), StartError> {
+    let (request, limits) = {
+        let run = RUN.lock().await;
+        let Some(run) = run.as_deref() else {
+            return Err(refused("No test yet: start one first"));
+        };
+        (at::parse_retest(body, run, &board())?, run.config.limits)
+    };
+    ready(&limits)?;
+    launch(Control::Retest(request))
+}
+
+/// Whether the chips can be tested now, under `limits`: why not otherwise.
+fn ready(limits: &Limits) -> Result<(), StartError> {
     if selftest::active() {
         return Err(refused("The self-test is running"));
     }
@@ -133,7 +154,7 @@ pub fn start(body: &str) -> Result<(), StartError> {
     }
     // the fan holds the chips at its target: a lower limit would fail every point
     let least = f32::from(temp_target) + at::COOL_MARGIN_C;
-    if auto_fan && config.limits.max_temp_c < least {
+    if auto_fan && limits.max_temp_c < least {
         let mut message = StartError::new();
         let _ = core::fmt::Write::write_fmt(
             &mut message,
@@ -155,13 +176,18 @@ pub fn start(body: &str) -> Result<(), StartError> {
     if crate::cores::running() {
         return Err(refused("A core diagnosis is running"));
     }
+    Ok(())
+}
+
+/// Hands a test to its task, unless one runs.
+fn launch(control: Control) -> Result<(), StartError> {
     if BUSY
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         return Err(refused("An auto-tune test is already running"));
     }
-    CONTROL.signal(Control::Start(config));
+    CONTROL.signal(control);
     Ok(())
 }
 
@@ -537,7 +563,7 @@ async fn test(settings: (u16, f32)) -> End {
                     f,
                     run.config.voltages[v],
                     run.config.frequencies[f],
-                    run.config.clone(),
+                    run.running_config(),
                 )
             })
         };
@@ -586,11 +612,10 @@ async fn test(settings: (u16, f32)) -> End {
                     wlog!(
                         Warn,
                         "autotune",
-                        "{} mV, {} MHz failed ({}): the rest of {} mV skipped",
+                        "{} mV, {} MHz failed ({})",
                         voltage,
                         frequency,
-                        cell.reason.as_str(),
-                        voltage
+                        cell.reason.as_str()
                     );
                 }
                 if let Some(run) = RUN.lock().await.as_mut() {
@@ -602,14 +627,18 @@ async fn test(settings: (u16, f32)) -> End {
                     };
                     let before = skipped(run);
                     run.finish(v, f, cell);
-                    if cell.state == CellState::Done && skipped(run) > before {
-                        wlog!(
-                            Info,
-                            "autotune",
-                            "{} MHz less efficient and slower at {} mV than below: not tested higher",
-                            frequency,
-                            voltage
-                        );
+                    if skipped(run) > before {
+                        if cell.state == CellState::Done {
+                            wlog!(
+                                Info,
+                                "autotune",
+                                "{} MHz less efficient and slower at {} mV than below: not tested higher",
+                                frequency,
+                                voltage
+                            );
+                        } else {
+                            wlog!(Info, "autotune", "the rest of {} mV skipped", voltage);
+                        }
                     }
                 }
                 save().await;
@@ -674,25 +703,42 @@ async fn restore_step(point: (u16, u16), step: (u16, f32), restarts: Option<u32>
 #[embassy_executor::task]
 pub async fn autotune_task() {
     loop {
-        let Control::Start(config) = CONTROL.wait().await else {
-            // a stop that came before its start was taken: nothing runs
-            BUSY.store(false, Ordering::Release);
-            continue;
-        };
+        let control = CONTROL.wait().await;
         let settings = settings::with(|s| (s.core_voltage, s.frequency));
-        wlog!(
-            Info,
-            "autotune",
-            "test started: {} voltages from {} mV x {} frequencies from {} MHz, {} s + {} s a point",
-            config.voltages.len(),
-            config.voltages.first().copied().unwrap_or(0),
-            config.frequencies.len(),
-            config.frequencies.first().copied().unwrap_or(0),
-            config.settle_s,
-            config.measure_s
-        );
-        let run = system::boxed_external(|| Run::new(config, settings.0, settings.1));
-        *RUN.lock().await = Some(run);
+        match control {
+            // a stop that came before its start was taken: nothing runs
+            Control::Stop => {
+                BUSY.store(false, Ordering::Release);
+                continue;
+            }
+            Control::Start(config) => {
+                wlog!(
+                    Info,
+                    "autotune",
+                    "test started: {} voltages from {} mV x {} frequencies from {} MHz, {} s + {} s a point",
+                    config.voltages.len(),
+                    config.voltages.first().copied().unwrap_or(0),
+                    config.frequencies.len(),
+                    config.frequencies.first().copied().unwrap_or(0),
+                    config.settle_s,
+                    config.measure_s
+                );
+                let run = system::boxed_external(|| Run::new(config, settings.0, settings.1));
+                *RUN.lock().await = Some(run);
+            }
+            Control::Retest(request) => {
+                wlog!(
+                    Info,
+                    "autotune",
+                    "testing {} points of the last test again, each measured {} s",
+                    request.points(),
+                    request.measure_s()
+                );
+                if let Some(run) = RUN.lock().await.as_mut() {
+                    run.retest(&request);
+                }
+            }
+        }
         save().await;
         // the test's state machine in PSRAM, so that the task's own future stays small
         TESTING.store(true, Ordering::Release);

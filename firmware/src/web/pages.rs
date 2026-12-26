@@ -1673,7 +1673,15 @@ pub async fn autotune() -> Reply {
              </form></div>\
              <div class='card'><div class='card-title'>Efficiency</div><div id='at-summary' class='at-summary'></div>\
              <div class='at-map-wrap'><svg id='at-map' role='img' aria-label='Auto-tune heat map'></svg></div>\
-             <div id='at-legend' class='at-legend'></div></div>"
+             <form id='at-picked' class='at-picked hidden' onsubmit='autotuneRetest(event)'><div id='at-picked-text'></div>\
+             <div class='at-picked-row'><label for='at-picked-measure'>Measure each point</label>\
+             <input class='input-text' type='number' id='at-picked-measure' min='{0}' max='{1}' step='1' required> s\
+             <button class='btn btn-small' type='submit'>Test again</button>\
+             <button class='btn btn-small btn-secondary' type='button' id='at-apply' onclick='autotuneApplyPicked()'>Apply</button>\
+             <button class='btn btn-small btn-secondary' type='button' onclick='autotunePick([])'>Clear</button>\
+             <span class='muted' id='at-picked-estimate'></span></div></form>\
+             <div id='at-legend' class='at-legend'></div></div>",
+            MEASURE_RANGE_S.0, MEASURE_RANGE_S.1
         );
     })
 }

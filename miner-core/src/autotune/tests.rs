@@ -290,6 +290,175 @@ fn only_a_chain_error_is_tested_again() {
     }
 }
 
+/// A finished test of `small_config`: (0, 1) failed, so (0, 2) was skipped.
+fn completed_run() -> Run {
+    let mut run = Run::new(small_config(), 1150, 525.0);
+    while let Some((v, f)) = run.next_point() {
+        run.begin(v, f);
+        let cell = if (v, f) == (0, 1) {
+            failed(Reason::Chain)
+        } else {
+            measured(1000.0 + 100.0 * f as f32, 18.0 + v as f32)
+        };
+        run.finish(v, f, cell);
+    }
+    run.stop(End::Completed);
+    run
+}
+
+fn retest_of(run: &Run, body: &str) -> Result<RetestRequest, StdString> {
+    parse_retest(body, run, &gamma()).map_err(|e| e.as_str().into())
+}
+
+#[test]
+fn chosen_points_are_measured_again_and_the_others_kept() {
+    let mut run = completed_run();
+    let first = run.clone();
+    let request = retest_of(
+        &run,
+        r#"{"points":[[1200,490],[1100,525],[1100,550],[1200,490]],"measure":1800}"#,
+    )
+    .unwrap();
+    assert_eq!((request.points(), request.measure_s()), (3, 1800));
+    run.retest(&request);
+    assert!(run.running());
+    let config = run.running_config();
+    assert_eq!((config.settle_s, config.measure_s), (10, 1800));
+    assert_eq!(run.config, small_config());
+    assert_eq!(run.remaining_s(0), 3 * (10 + 1800 + APPLY_ESTIMATE_S));
+    // row by row; a failure ends no row
+    assert_eq!(run.next_point(), Some((0, 1)));
+    run.begin(0, 1);
+    run.finish(0, 1, failed(Reason::Chip));
+    assert_eq!(run.next_point(), Some((0, 2)));
+    run.begin(0, 2);
+    run.finish(0, 2, measured(1234.0, 20.0));
+    assert_eq!(run.next_point(), Some((2, 0)));
+    run.begin(2, 0);
+    run.finish(2, 0, measured(900.0, 30.0));
+    assert_eq!(run.next_point(), None);
+    run.stop(End::Completed);
+    assert_eq!(run.end, Some(End::Completed));
+    assert_eq!(run.running_config(), small_config());
+    assert_eq!(run.cells[1].reason, Reason::Chip);
+    assert_eq!(run.cells[2].hashrate_ghs, 1234.0);
+    assert_eq!(run.cells[6].hashrate_ghs, 900.0);
+    for i in [0, 3, 4, 5, 7, 8] {
+        assert_eq!(run.cells[i].hashrate_ghs, first.cells[i].hashrate_ghs);
+        assert_eq!(run.cells[i].state, first.cells[i].state);
+    }
+}
+
+#[test]
+fn points_not_measured_again_get_their_results_back() {
+    let points = r#"{"points":[[1150,490],[1150,525],[1150,550]]}"#;
+    for (end, expected) in [
+        (End::Stopped, End::Completed),
+        (End::Overheat, End::Overheat),
+        (End::Paused, End::Paused),
+    ] {
+        let mut run = completed_run();
+        let request = retest_of(&run, points).unwrap();
+        run.retest(&request);
+        run.begin(1, 0);
+        run.finish(1, 0, measured(777.0, 19.0));
+        run.begin(1, 1);
+        run.live(measured(5.0, 5.0));
+        // a restart now would leave the same results as a stop
+        let stored = Run::decode(&run.encode()).unwrap().restored();
+        assert_eq!(stored.end, Some(End::Completed));
+        run.stop(end);
+        assert_eq!(run.end, Some(expected));
+        for r in [&run, &stored] {
+            let hashrates = [3, 4, 5].map(|i| r.cells[i].hashrate_ghs);
+            assert_eq!(hashrates, [777.0, 1100.0, 1200.0]);
+            assert!(r.grid()[3..6].iter().all(|c| c.state == CellState::Done));
+        }
+    }
+}
+
+#[test]
+fn what_an_interrupted_test_had_left_is_not_tested_with_the_chosen_points() {
+    let mut run = Run::new(small_config(), 1150, 525.0);
+    run.begin(0, 0);
+    run.stop(End::Interrupted);
+    let request = retest_of(&run, r#"{"points":[[1100,490]]}"#).unwrap();
+    run.retest(&request);
+    assert_eq!(run.next_point(), Some((0, 0)));
+    run.begin(0, 0);
+    // a chain error still gets its second try
+    assert!(run.retry(0, 0, Reason::Chain));
+    assert_eq!(run.next_point(), Some((0, 0)));
+    run.finish(0, 0, done());
+    assert_eq!(run.next_point(), None);
+}
+
+#[test]
+fn a_retest_request_beyond_the_test_or_the_board_is_refused() {
+    let run = completed_run();
+    let refused = |body: &str| retest_of(&run, body).unwrap_err();
+    assert_eq!(refused(""), "Invalid JSON");
+    assert_eq!(refused("{}"), "No point to test again");
+    assert_eq!(refused(r#"{"points":[]}"#), "No point to test again");
+    assert_eq!(refused(r#"{"points":3}"#), "Invalid JSON");
+    for point in ["[1100]", "[1100,490,1]", r#"["1100",490]"#, "1100"] {
+        assert_eq!(
+            refused(&format!(r#"{{"points":[{point}]}}"#)),
+            "A point is a core voltage (mV) and a frequency (MHz)"
+        );
+    }
+    assert_eq!(
+        refused(r#"{"points":[[1100,500]]}"#),
+        "1100 mV, 500 MHz is not in the test"
+    );
+    assert_eq!(
+        refused(r#"{"points":[[1100,490]],"measure":9}"#),
+        "measure must be from 10 to 3600"
+    );
+    assert_eq!(
+        refused(r#"{"points":[[1100,490]],"settle":"x"}"#),
+        "settle must be from 5 to 600"
+    );
+    // a test stored by a firmware that allowed more
+    let mut wide = completed_run();
+    wide.config.voltages[2] = 1300;
+    assert_eq!(
+        retest_of(&wide, r#"{"points":[[1300,490]]}"#).unwrap_err(),
+        "1300 mV, 490 MHz is beyond what the board allows"
+    );
+    wide.config.limits.max_power_w = 60.0;
+    assert_eq!(
+        retest_of(&wide, r#"{"points":[[1100,490]]}"#).unwrap_err(),
+        "The test's limits are above the board's: start a new test"
+    );
+    let running = Run::new(small_config(), 1150, 525.0);
+    assert_eq!(
+        retest_of(&running, r#"{"points":[[1100,490]]}"#).unwrap_err(),
+        "An auto-tune test is already running"
+    );
+}
+
+#[test]
+fn the_json_tells_the_points_measured_again() {
+    let mut run = completed_run();
+    assert!(json(Some(&run), None).contains(r#""retest":null,"current":null"#));
+    let request = retest_of(
+        &run,
+        r#"{"points":[[1150,490],[1150,525]],"measure":600,"settle":20}"#,
+    )
+    .unwrap();
+    run.retest(&request);
+    run.begin(1, 0);
+    run.finish(1, 0, done());
+    let out = json(Some(&run), None);
+    assert!(out.contains(r#""state":"running","running":true"#), "{out}");
+    assert!(
+        out.contains(r#""retest":{"points":2,"left":1,"settle":20,"measure":600}"#),
+        "{out}"
+    );
+    assert!(out.contains(r#""settle":10,"measure":30,"#), "{out}");
+}
+
 /// A point measured at `hashrate_ghs` and `power_w`.
 fn measured(hashrate_ghs: f32, power_w: f32) -> Cell {
     Cell {
@@ -1034,7 +1203,7 @@ fn the_json_of_a_running_test_has_every_cell() {
     };
     let out = json(Some(&run), Some(&progress));
     assert!(out.starts_with(
-        r#"{"state":"running","running":true,"settings":{"coreVoltage":1150,"frequency":525},"voltages":[1100,1150,1200],"frequencies":[490,525,550],"settle":10,"measure":30,"limits":{"maxTemp":70.0,"maxVrTemp":90.0,"maxPower":40.0,"maxCurrent":22.5,"minInputVoltage":4.50,"minHashrate":70.0},"before":{"coreVoltage":1150,"frequency":525},"current":{"coreVoltage":1150,"frequency":490,"phase":"measuring","waiting":false,"elapsed":12,"duration":30},"remaining":368,"best":[0,0],"fields":["state","reason","hashrate","power","efficiency","tempAvg","tempMax","vrTempAvg","vrTempMax","coreVoltage","nonces","errors","seconds","fanMax"],"cells":[["done",null,812.3,14.56,17.92,55.2,57.9,null,null,1098,512,3,600,72],["failed","errors",901.0,null,null,null,null,null,null,null,40,21,12,null],["skipped",null,"#
+        r#"{"state":"running","running":true,"settings":{"coreVoltage":1150,"frequency":525},"voltages":[1100,1150,1200],"frequencies":[490,525,550],"settle":10,"measure":30,"limits":{"maxTemp":70.0,"maxVrTemp":90.0,"maxPower":40.0,"maxCurrent":22.5,"minInputVoltage":4.50,"minHashrate":70.0},"before":{"coreVoltage":1150,"frequency":525},"retest":null,"current":{"coreVoltage":1150,"frequency":490,"phase":"measuring","waiting":false,"elapsed":12,"duration":30},"remaining":368,"best":[0,0],"fields":["state","reason","hashrate","power","efficiency","tempAvg","tempMax","vrTempAvg","vrTempMax","coreVoltage","nonces","errors","seconds","fanMax"],"cells":[["done",null,812.3,14.56,17.92,55.2,57.9,null,null,1098,512,3,600,72],["failed","errors",901.0,null,null,null,null,null,null,null,40,21,12,null],["skipped",null,"#
     ), "{out}");
     assert_eq!(out.matches(r#"["pending""#).count(), 5);
     assert!(out.len() < json_capacity(9), "{}", out.len());

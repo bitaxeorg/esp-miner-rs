@@ -1300,7 +1300,8 @@ async function setCustomWww(on) {
 }
 
 // Auto-tune: the start form, the running point and the heat map of the results, from
-// `/api/system/autotune`; a measured point is applied by a click, its frequency and core voltage
+// `/api/system/autotune`; the points clicked are measured again
+// (`POST /api/system/autotune/retest`), or a measured one applied, its frequency and core voltage
 // saved through `PATCH /api/system`
 const AUTOTUNE_REASONS = {
   errors: "Too many errors", temperature: "ASIC temp. limit", vrTemperature: "VR temp. limit",
@@ -1319,11 +1320,15 @@ const AUTOTUNE_PHASES = {
   applying: "applying", cooling: "cooling down", settling: "settling", measuring: "measuring",
   restoring: "restoring the settings",
 };
+const AUTOTUNE_BEST = 5;
 let autotune = null;
+// the cells chosen on the map
+let autotunePicked = [];
 
 function autotuneInit() {
   if (!document.getElementById("autotune")) return;
   document.getElementById("at-form").addEventListener("input", autotuneEstimate);
+  document.getElementById("at-picked-measure").addEventListener("input", autotunePickedShow);
   autotuneEstimate();
   autotunePoll();
   setInterval(autotunePoll, 5000);
@@ -1413,7 +1418,10 @@ function autotuneFill(at) {
 function autotuneRender() {
   const at = autotune;
   const running = !!at.running;
-  if (running) autotuneFill(at);
+  if (running) {
+    autotuneFill(at);
+    autotunePicked = [];
+  }
   for (const input of document.querySelectorAll("#at-form input")) input.disabled = running;
   document.getElementById("at-start").classList.toggle("hidden", running);
   document.getElementById("at-stop").classList.toggle("hidden", !running);
@@ -1433,8 +1441,11 @@ function autotuneRender() {
     html = "<div class='at-now'>Testing <b>" + c.coreVoltage + " mV, " + c.frequency + " MHz</b>: " +
       escapeHtml(AUTOTUNE_PHASES[c.phase] || c.phase) + ", " + left +
       (c.waiting ? " <span class='badge amber'>waiting for work from the pool</span>" : "") + "</div>" +
-      "<div class='muted'>Point " + tested + " of " + cells.length + ", at most " + autotuneDuration(at.remaining) +
-      " left in the test. The settings come back at the end.</div>";
+      "<div class='muted'>" + (at.retest
+        ? "Testing again, point " + (at.retest.points - at.retest.left + 1) + " of " + at.retest.points
+        : "Point " + tested + " of " + cells.length) +
+      ", at most " + autotuneDuration(at.remaining) + " left in the test. The settings come back at the end" +
+      (at.retest ? ", and the other points keep their results" : "") + ".</div>";
     if (c.duration) {
       const pct = Math.min(100, (100 * c.elapsed) / c.duration);
       html += "<div class='bar at-bar'><span style='width:" + pct.toFixed(1) + "%'></span></div>";
@@ -1450,12 +1461,61 @@ function autotuneRender() {
   status.innerHTML = html;
   autotuneSummary(cells);
   autotuneDraw();
+  autotunePickedShow();
+}
+// chooses the cells `picked`
+function autotunePick(picked) {
+  const measure = document.getElementById("at-picked-measure");
+  if (!autotunePicked.length && picked.length) measure.value = autotune.measure;
+  autotunePicked = picked;
+  autotuneDraw();
+  autotunePickedShow();
+}
+function autotuneToggle(i) {
+  if (!autotune || autotune.running) return;
+  autotunePick(autotunePicked.includes(i) ? autotunePicked.filter((p) => p !== i) : [...autotunePicked, i]);
+}
+// the most efficient points measured, the best first
+function autotuneBest(cells) {
+  return cells.map((c, i) => [c, i]).filter(([c]) => c.state === "done" && c.efficiency !== null)
+    .sort(([a], [b]) => a.efficiency - b.efficiency).slice(0, AUTOTUNE_BEST).map(([, i]) => i);
+}
+function autotunePickBest() {
+  if (autotune && autotune.cells && !autotune.running) autotunePick(autotuneBest(autotuneCells(autotune)));
+}
+// the points chosen and what can be done with them
+function autotunePickedShow() {
+  const at = autotune;
+  const n = autotunePicked.length;
+  document.getElementById("at-picked").classList.toggle("hidden", !n);
+  if (!n) return;
+  const cells = autotuneCells(at), nf = at.frequencies.length;
+  const name = (i) => autotunePoint(at, Math.floor(i / nf), i % nf);
+  let text = n + " points: " + [...autotunePicked].sort((a, b) => a - b).map(name).join("; ");
+  const one = n === 1 ? cells[autotunePicked[0]] : null;
+  if (one) {
+    text = name(autotunePicked[0]) + ": ";
+    if (one.state === "done") {
+      text += (one.efficiency !== null ? one.efficiency.toFixed(2) + " J/TH, " : "") + hashSuffix(one.hashrate) +
+        ", measured " + autotuneDuration(one.seconds);
+    } else if (one.state === "failed") {
+      text += "failed (" + (AUTOTUNE_REASONS[one.reason] || one.reason) + ")";
+    } else {
+      text += "not tested";
+    }
+  }
+  document.getElementById("at-picked-text").textContent = text;
+  document.getElementById("at-apply").classList.toggle("hidden", !one || one.state !== "done");
+  const measure = Number(document.getElementById("at-picked-measure").value);
+  document.getElementById("at-picked-estimate").textContent =
+    measure > 0 ? "at most " + autotuneDuration(n * (at.settle + measure + 30)) : "";
 }
 function autotuneSummary(cells) {
   const at = autotune;
   const box = document.getElementById("at-summary");
   if (!at.best) {
-    box.innerHTML = cells.length ? "<div class='muted'>No point measured to the end yet.</div>" : "";
+    box.innerHTML = cells.length ? "<div class='muted'>No point measured to the end yet." +
+      (at.running ? "" : " Click points to test them again.") + "</div>" : "";
     return;
   }
   const [v, f] = at.best;
@@ -1463,8 +1523,10 @@ function autotuneSummary(cells) {
   box.innerHTML = "<div>Best: <b>" + autotunePoint(at, v, f) + "</b>, " + c.efficiency.toFixed(2) + " J/TH (" +
     hashSuffix(c.hashrate) + ", " + c.power.toFixed(1) + " W" +
     (c.tempMax !== null ? ", " + c.tempMax.toFixed(1) + " °C max" : "") + ")</div>" +
-    (at.running ? "" : "<button class='btn btn-small' type='button' onclick='autotuneApply(" + v + "," + f + ")'>Apply</button>") +
-    "<div class='muted'>" + (at.running ? "" : "Click a measured point to apply it. ") +
+    (at.running ? "" : "<button class='btn btn-small' type='button' onclick='autotuneApply(" + v + "," + f + ")'>Apply</button>" +
+      "<button class='btn btn-small btn-secondary' type='button' onclick='autotunePickBest()'>Choose the " +
+      autotuneBest(cells).length + " best</button>") +
+    "<div class='muted'>" + (at.running ? "" : "Click points to test them again, for longer if needed, or to apply one. ") +
     "Settings in use: " + at.settings.coreVoltage + " mV, " + at.settings.frequency + " MHz.</div>";
 }
 function autotuneDraw() {
@@ -1531,7 +1593,8 @@ function autotuneCell(c, v, f, x, y, w, h, color) {
   const at = autotune;
   const lines = [];
   let fill = "", cls = "at-cell " + c.state;
-  const clickable = c.state === "done" && !at.running;
+  const clickable = !at.running;
+  const i = v * at.frequencies.length + f;
   if (c.state === "done") {
     if (c.efficiency !== null) {
       fill = color(c.efficiency);
@@ -1575,9 +1638,10 @@ function autotuneCell(c, v, f, x, y, w, h, color) {
     title.push("Nonces: " + c.nonces + ", in error: " + c.errors);
     title.push("Measured: " + autotuneDuration(c.seconds));
   }
-  if (clickable) title.push("Click to apply");
-  let out = "<g class='" + cls + (clickable ? " clickable" : "") + (inUse ? " inuse" : "") + "'" +
-    (clickable ? " onclick='autotuneApply(" + v + "," + f + ")'" : "") + "><title>" + escapeHtml(title.join("\n")) + "</title>" +
+  if (clickable) title.push("Click to choose");
+  let out = "<g class='" + cls + (clickable ? " clickable" : "") + (inUse ? " inuse" : "") +
+    (autotunePicked.includes(i) ? " picked" : "") + "'" +
+    (clickable ? " onclick='autotuneToggle(" + i + ")'" : "") + "><title>" + escapeHtml(title.join("\n")) + "</title>" +
     "<rect x='" + (x + 2) + "' y='" + (y + 2) + "' width='" + (w - 4) + "' height='" + (h - 4) + "' rx='3'" +
     (fill ? " style='fill:" + fill + "'" : "") + "/>";
   const cx = x + w / 2, top = y + h / 2 - (lines.length - 1) * 8 + 4;
@@ -1588,11 +1652,21 @@ function autotuneCell(c, v, f, x, y, w, h, color) {
   if (best) out += "<text x='" + (x + w - 7) + "' y='" + (y + 15) + "' text-anchor='end' class='at-star'>★</text>";
   return out + "</g>";
 }
-async function autotuneStart(event) {
+function autotuneStart(event) {
   event.preventDefault();
-  const body = autotuneFormValues();
+  return autotunePost("start", autotuneFormValues());
+}
+function autotuneRetest(event) {
+  event.preventDefault();
+  const at = autotune, nf = at.frequencies.length;
+  return autotunePost("retest", {
+    points: autotunePicked.map((i) => [at.voltages[Math.floor(i / nf)], at.frequencies[i % nf]]),
+    measure: Number(document.getElementById("at-picked-measure").value),
+  });
+}
+async function autotunePost(action, body) {
   try {
-    const r = await fetch("/api/system/autotune/start", {
+    const r = await fetch("/api/system/autotune/" + action, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -1614,6 +1688,10 @@ async function autotuneStop() {
     showToast("error", "Stopping the test failed: " + e.message);
   }
   setTimeout(autotunePoll, 500);
+}
+function autotuneApplyPicked() {
+  const i = autotunePicked[0], nf = autotune.frequencies.length;
+  return autotuneApply(Math.floor(i / nf), i % nf);
 }
 async function autotuneApply(v, f) {
   const at = autotune;

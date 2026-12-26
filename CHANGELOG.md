@@ -33,6 +33,9 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   dropped, unless more than ten errors come in ten seconds.
 - Auto-tune: a point that fails with a chain error is tested again once before the higher
   frequencies of its core voltage are skipped.
+- Auto-tune: once a test has ended, points chosen on its map, or its five best, can be tested again
+  alone, each measured for the time asked (`POST /api/system/autotune/retest`); the other points
+  keep their results. A click on a point chooses it, an Apply button then applies it.
 
 ## 0.11.0 - 2026-12-18
 

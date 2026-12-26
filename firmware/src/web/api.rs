@@ -866,10 +866,16 @@ pub async fn autotune() -> Reply {
     Reply::json(crate::autotune::json().await)
 }
 
-/// `POST /api/system/autotune/start` with the test's ranges, limits and durations, all optional.
-pub struct AutotuneStart;
+pub enum Autotune {
+    /// `POST /api/system/autotune/start` with the test's ranges, limits and durations, all
+    /// optional.
+    Start,
+    /// `POST /api/system/autotune/retest` with the points of the last test to measure again
+    /// (`points`: core voltage and frequency pairs), and optionally for how long.
+    Retest,
+}
 
-impl RequestHandlerService for AutotuneStart {
+impl RequestHandlerService for Autotune {
     async fn call_request_handler_service<R: Read, W: ResponseWriter<Error = R::Error>>(
         &self,
         _state: &(),
@@ -882,10 +888,16 @@ impl RequestHandlerService for AutotuneStart {
                 StatusCode::BAD_REQUEST,
                 "Content length invalid or too large",
             ),
-            Ok(body) => match crate::autotune::start(&body) {
-                Ok(()) => Reply::message(StatusCode::OK, "Auto-tune started"),
-                Err(e) => Reply::message(StatusCode::BAD_REQUEST, &e),
-            },
+            Ok(body) => {
+                let started = match self {
+                    Self::Start => crate::autotune::start(&body),
+                    Self::Retest => crate::autotune::retest(&body).await,
+                };
+                match started {
+                    Ok(()) => Reply::message(StatusCode::OK, "Auto-tune started"),
+                    Err(e) => Reply::message(StatusCode::BAD_REQUEST, &e),
+                }
+            }
         };
         let connection = request.body_connection.finalize().await?;
         reply.write_to(connection, response_writer).await

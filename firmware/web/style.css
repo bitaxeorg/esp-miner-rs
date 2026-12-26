@@ -466,6 +466,11 @@ body.dashboard-editing .dashboard [data-widget] { outline: 1px dashed var(--colo
 .at-cell.inuse rect { stroke: var(--color-text-main); stroke-width: 2.5; stroke-dasharray: none; }
 .at-cell.clickable { cursor: pointer; }
 .at-cell.clickable:hover rect { filter: brightness(1.18); }
+.at-cell.picked rect { stroke: #60a5fa; stroke-width: 3.5; stroke-dasharray: none; }
+.at-picked { position: sticky; bottom: 0; z-index: 2; margin-top: .75rem; padding: .75rem 0; display: flex; flex-direction: column; gap: .5rem; background: var(--color-bg-card); border-top: 1px solid var(--surface-border); }
+.at-picked-row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.at-picked .btn-small { margin-left: 0; }
+.at-picked .input-text { width: 6rem; }
 .at-cell .at-star { fill: #facc15; font-size: 13px; }
 #at-map.narrow .at-cell text { font-size: 11px; }
 #at-map.narrow .at-cell .at-big { font-size: 12.5px; }
