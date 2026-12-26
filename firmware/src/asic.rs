@@ -17,7 +17,9 @@ use bm13xx_asic::{
     },
     Asic, CmdDelay,
 };
-use bm13xx_chain::{Baud, Chain, Sensor, SensorRead, HASHES_PER_COUNT, MAX_HASH_DOMAINS};
+use bm13xx_chain::{
+    Baud, Chain, HashFreqRamp, Sensor, SensorRead, HASHES_PER_COUNT, MAX_HASH_DOMAINS,
+};
 use bm13xx_protocol::{
     command::{Command, Destination},
     response::ResponseType,
@@ -292,51 +294,31 @@ fn hertz(mhz: f32) -> HertzU64 {
     HertzU64::kHz((mhz * 1000.0) as u64)
 }
 
-/// A frequency change while mining: the chip model gives the PLL steps toward the new
-/// frequency, each sent once the delay of the one before is over, the chain mining meanwhile. The
-/// hash counting number follows (the chain writes it only at its bring-up), before the first step
-/// when the chips go faster, after the last when they slow down; at the new frequency, the chips'
-/// difficulty follows the new hashrate.
+/// A frequency change while mining, run by the chain one step at a time, the chain mining
+/// meanwhile. At the new frequency, the chips' difficulty follows the new hashrate.
 struct Ramp {
     /// The frequency asked for, in MHz.
     target: f32,
+    steps: HashFreqRamp,
     next: Instant,
 }
 
-/// A model of the chips at `frequency` MHz, for the frames the chain doesn't send while mining:
-/// the PLL steps of a frequency change, its hash counting number, a new version mask.
-/// Brought to the chain's state through every step from the reset frequency.
-fn chip_model(frequency: f32) -> board::Asic {
-    let mut model = board::Asic::default();
-    while model.set_hash_freq_next(hertz(frequency)).is_some() {}
-    model
-}
-
-/// The frames that give the chips their hash counting number and their version mask.
-type HashCountingSteps = heapless::Vec<CmdDelay, 4>;
-
-/// The hash counting number of the chips of `chain` at `model`'s frequency, how long a core works
-/// on its share of the nonces, and the version mask `mask`. A chip faster than its number is for
-/// goes on into the next chip's share, and both return the same nonces.
-fn hash_counting(
-    model: &mut board::Asic,
-    mask: u32,
-    chain: &AsicChain<'_, '_, '_>,
-) -> HashCountingSteps {
-    let (asics, interval) = (chain.asic_cnt, chain.asic_addr_interval);
-    core::iter::from_fn(|| model.set_version_rolling_next(mask, asics, interval)).collect()
-}
-
-/// Sends the frames of [`hash_counting`] to the chips.
-async fn set_hash_counting(
-    shared: SharedUart<'_, '_>,
-    steps: HashCountingSteps,
-) -> Result<(), ChainError> {
-    for step in steps {
-        shared.send(&step.cmd).await?;
-        Timer::after_millis(u64::from(step.delay_ms)).await;
+impl Ramp {
+    fn new(target: f32) -> Self {
+        Self {
+            target,
+            steps: HashFreqRamp::new(hertz(target)),
+            next: Instant::now(),
+        }
     }
-    Ok(())
+}
+
+/// The frame that has every chip of `chain` roll the version bits of `mask`: the last of the
+/// sequence, the one before being the hash counting number, which the chain keeps.
+fn version_mask_step(mask: u32, chain: &AsicChain<'_, '_, '_>) -> Option<CmdDelay> {
+    let mut model = board::Asic::default();
+    let (asics, interval) = (chain.asic_cnt, chain.asic_addr_interval);
+    core::iter::from_fn(|| model.set_version_rolling_next(mask, asics, interval)).last()
 }
 
 /// The versions the chips hash a job of `mask` with: those of the mask's bits they roll, or, for
@@ -634,7 +616,7 @@ async fn measure_activity(
     frequency: f32,
     activity: &mut Activity,
 ) -> Result<(), ChainError> {
-    let mut model = chip_model(frequency);
+    let model = board::Asic::default();
     activity.frequency = frequency;
     activity.difficulty = 1;
     activity.version_mask = if board::HW_VERSION_ROLLING {
@@ -667,15 +649,7 @@ async fn measure_activity(
         if Instant::now() >= next_job {
             let job = miner_core::self_test::job(jobs);
             jobs += 1;
-            let id = send_work(
-                chain,
-                shared,
-                &mut model,
-                &mut chip_mask,
-                &mut midstate_job,
-                &job,
-            )
-            .await?;
+            let id = send_work(chain, shared, &mut chip_mask, &mut midstate_job, &job).await?;
             next_job = Instant::now() + job_interval(expected, job.version_mask, chain);
             book.insert(id, job);
             activity.jobs += 1;
@@ -783,7 +757,6 @@ async fn run_nonce_probe(
         nbits: job.nbits,
     });
     let mut jobs = ProbeJobs {
-        model: chip_model(frequency),
         chip_mask: if board::HW_VERSION_ROLLING {
             VERSION_MASK_REQUEST
         } else {
@@ -815,7 +788,6 @@ async fn run_nonce_probe(
 /// The nonce probe's jobs: the fixed job, its `ntime` moved on by one for each job of a
 /// measurement.
 struct ProbeJobs {
-    model: board::Asic,
     chip_mask: u32,
     midstate_job: u8,
     book: JobBook<JOB_IDS>,
@@ -838,7 +810,6 @@ impl ProbeJobs {
         let id = send_work(
             chain,
             shared,
-            &mut self.model,
             &mut self.chip_mask,
             &mut self.midstate_job,
             &job,
@@ -1386,7 +1357,7 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
 
     let mut book = JobBook::<JOB_IDS>::new();
     let mut ramp: Option<Ramp> = None;
-    let mut model = chip_model(frequency);
+    let model = board::Asic::default();
     // the frequency the chips' hash counting number and the time between two jobs are for, never
     // under the one they run at
     let mut counting_frequency = frequency;
@@ -1455,7 +1426,7 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                     }
                 }
                 DiagStage::Draining(until) if Instant::now() >= until => {
-                    end_diagnosis(&mut chain, shared, &model, dg).await?;
+                    end_diagnosis(&mut chain, shared, dg).await?;
                     dg.stage = DiagStage::Read;
                 }
                 _ => {}
@@ -1468,7 +1439,7 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                     untune_cores(&mut chain, shared, &plan).await?;
                 }
                 if let Some(plan) = wanted {
-                    if tune_cores(&mut chain, shared, &model, &plan).await? {
+                    if tune_cores(&mut chain, shared, &plan).await? {
                         tuned = Some(plan);
                     } else {
                         untune_cores(&mut chain, shared, &plan).await?;
@@ -1507,13 +1478,14 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                 tier_read = Some((SensorRead::new(0, Sensor::SupplyVoltage(0)), 0, 0));
             }
             if let Some((chip, channel)) = read_one {
-                // the next channel, the next chip, or the round's end
+                // the next channel, the next chip, or the round's end; a new frequency ends it
                 let (chip, channel) = if channel + 1 < cd::TIERS {
                     (chip, channel + 1)
                 } else {
                     (chip + 1, 0)
                 };
-                tier_read = (chip < chain.asic_cnt.min(tiers.len())).then(|| {
+                let more = chip < chain.asic_cnt.min(tiers.len()) && !NEW_FREQUENCY.signaled();
+                tier_read = more.then(|| {
                     let sensor = Sensor::SupplyVoltage(channel as u8);
                     (SensorRead::new(chip, sensor), chip, channel)
                 });
@@ -1522,8 +1494,9 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                 }
             }
         }
-        // a new frequency waits for the end of a diagnosis, which it ends
-        if let Some(target) = diag.is_none().then(|| NEW_FREQUENCY.try_take()).flatten() {
+        // a new frequency waits for the end of a diagnosis, which it ends, and of a supply reading
+        let free = diag.is_none() && tier_read.is_none();
+        if let Some(target) = free.then(|| NEW_FREQUENCY.try_take()).flatten() {
             if !board::LIVE_FREQUENCY && target != frequency {
                 wlog!(
                     Info,
@@ -1535,7 +1508,13 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                 return Ok(());
             }
             match ramp.as_mut() {
-                Some(ramp) => ramp.target = target,
+                // the wait of the last step sent still holds
+                Some(ramp) => {
+                    *ramp = Ramp {
+                        next: ramp.next,
+                        ..Ramp::new(target)
+                    }
+                }
                 None if target != frequency => {
                     wlog!(
                         Info,
@@ -1549,23 +1528,12 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                         untune_cores(&mut chain, shared, &plan).await?;
                         coretune::set_applied(false);
                     }
-                    ramp = Some(Ramp {
-                        target,
-                        next: Instant::now(),
-                    });
+                    ramp = Some(Ramp::new(target));
                 }
                 None => {}
             }
-            // before the chips go faster; when they slow down, once they have
-            if ramp.is_some() && target > counting_frequency {
-                if board::HW_VERSION_ROLLING {
-                    let steps = hash_counting(&mut chip_model(target), chip_mask, &chain);
-                    set_hash_counting(shared, steps).await?;
-                    // a core already past its new number goes on through the other chips'
-                    // shares, up to its next job
-                    next_job = Instant::now();
-                }
-                counting_frequency = target;
+            if ramp.is_some() {
+                counting_frequency = counting_frequency.max(target);
             }
         }
         if let Some((difficulty, at)) = raised {
@@ -1575,17 +1543,15 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
             }
         }
         if let Some(r) = ramp.as_mut().filter(|r| Instant::now() >= r.next) {
-            if let Some(step) = model.set_hash_freq_next(hertz(r.target)) {
-                shared.send(&step.cmd).await?;
+            if let Some(step) = chain.hash_freq_step(&mut r.steps).await? {
                 r.next = Instant::now() + Duration::from_millis(u64::from(step.delay_ms));
+                if step.new_job {
+                    next_job = Instant::now();
+                }
             } else {
                 frequency = r.target;
-                if board::HW_VERSION_ROLLING {
-                    let steps = hash_counting(&mut model, chip_mask, &chain);
-                    set_hash_counting(shared, steps).await?;
-                }
                 counting_frequency = frequency;
-                let reached = model.hash_freq().to_kHz() as f32 / 1000.0;
+                let reached = chain.asic().hash_freq().to_kHz() as f32 / 1000.0;
                 ramp = None;
                 let difficulty = difficulty_for(reached, chain.asic_cnt);
                 let before = asic_difficulty_now();
@@ -1814,23 +1780,8 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
         }
         if Instant::now() >= next_job {
             if let Ok(job) = JOBS.try_receive() {
-                let mask = job.version_mask & VERSION_MASK_REQUEST;
-                if board::HW_VERSION_ROLLING && ramp.is_some() && mask != chip_mask {
-                    // with the number the chips have, not that of the frequency the ramp is at
-                    wlog!(Info, "asic", "version mask {:#010x}", mask);
-                    let steps = hash_counting(&mut chip_model(counting_frequency), mask, &chain);
-                    set_hash_counting(shared, steps).await?;
-                    chip_mask = mask;
-                }
-                let id = send_work(
-                    &mut chain,
-                    shared,
-                    &mut model,
-                    &mut chip_mask,
-                    &mut midstate_job,
-                    &job,
-                )
-                .await?;
+                let id =
+                    send_work(&mut chain, shared, &mut chip_mask, &mut midstate_job, &job).await?;
                 let hashrate = if ramp.is_some() {
                     expected.max(hashrate_ghs(counting_frequency, chain.asic_cnt))
                 } else {
@@ -2022,7 +1973,6 @@ async fn start_diagnosis(
 async fn end_diagnosis(
     chain: &mut AsicChain<'_, '_, '_>,
     shared: SharedUart<'_, '_>,
-    model: &board::Asic,
     diag: &mut Diag,
 ) -> Result<(), ChainError> {
     let d = &mut diag.d;
@@ -2045,7 +1995,7 @@ async fn end_diagnosis(
             d.rx_errors += read?;
             for (clock, count) in clocks.iter_mut().zip(&counts) {
                 *clock = count
-                    .and_then(|c| model.core_hash_clock_freq(c))
+                    .and_then(|c| chain.asic().core_hash_clock_freq(c))
                     .map(|f| f.to_kHz() as f32 / 1000.0);
             }
             d.set_clocks(i, &clocks);
@@ -2333,7 +2283,7 @@ async fn lab_command(
             let clocks: alloc::vec::Vec<Option<u32>> = counts
                 .iter()
                 .map(|c| {
-                    c.and_then(|c| model.core_hash_clock_freq(c))
+                    c.and_then(|c| chain.asic().core_hash_clock_freq(c))
                         .map(|f| (f.to_kHz() / 100) as u32)
                 })
                 .collect();
@@ -2392,10 +2342,9 @@ fn pll1_parameter(_model: &board::Asic, _mhz: f32) -> Option<u32> {
 async fn tune_cores(
     chain: &mut AsicChain<'_, '_, '_>,
     shared: SharedUart<'_, '_>,
-    model: &board::Asic,
     plan: &TunePlan,
 ) -> Result<bool, ChainError> {
-    let Some(parameter) = pll1_parameter(model, plan.clock_mhz()) else {
+    let Some(parameter) = pll1_parameter(chain.asic(), plan.clock_mhz()) else {
         return Ok(false);
     };
     let (asics, interval) = (chain.asic_cnt, chain.asic_addr_interval);
@@ -2493,7 +2442,6 @@ async fn write_cores(
 async fn send_work(
     chain: &mut AsicChain<'_, '_, '_>,
     shared: SharedUart<'_, '_>,
-    model: &mut board::Asic,
     chip_mask: &mut u32,
     midstate_job: &mut u8,
     job: &MiningJob,
@@ -2502,7 +2450,10 @@ async fn send_work(
         let mask = job.version_mask & VERSION_MASK_REQUEST;
         if mask != *chip_mask {
             wlog!(Info, "asic", "version mask {:#010x}", mask);
-            set_hash_counting(shared, hash_counting(model, mask, chain)).await?;
+            if let Some(step) = version_mask_step(mask, chain) {
+                shared.send(&step.cmd).await?;
+                Timer::after_millis(u64::from(step.delay_ms)).await;
+            }
             *chip_mask = mask;
         }
         chain
