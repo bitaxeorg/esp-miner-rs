@@ -554,6 +554,20 @@ async fn test(settings: (u16, f32)) -> End {
         match point(&config, voltage, frequency, chips, settings, bring_up).await {
             Ok(cell) => {
                 bring_up = cell.state == CellState::Failed && cell.reason.needs_bring_up();
+                let again = match RUN.lock().await.as_mut() {
+                    Some(run) => run.retry(v, f, cell.reason),
+                    None => false,
+                };
+                if again {
+                    wlog!(
+                        Warn,
+                        "autotune",
+                        "{} mV, {} MHz failed (chain): testing it again",
+                        voltage,
+                        frequency
+                    );
+                    continue;
+                }
                 if cell.state == CellState::Done {
                     wlog!(
                         Info,

@@ -253,6 +253,43 @@ fn points_go_row_by_row_and_a_failure_skips_the_rest_of_its_row() {
     assert_eq!(run.next_point(), None);
 }
 
+#[test]
+fn a_point_is_tested_again_once_after_a_chain_error() {
+    let mut run = Run::new(small_config(), 1150, 525.0);
+    run.finish(0, 0, done());
+    run.begin(0, 1);
+    assert!(run.retry(0, 1, Reason::Chain));
+    assert_eq!(run.next_point(), Some((0, 1)));
+    // its second chain error ends its row
+    run.begin(0, 1);
+    assert!(!run.retry(0, 1, Reason::Chain));
+    run.finish(0, 1, failed(Reason::Chain));
+    assert_eq!(run.cells[2].state, CellState::Skipped);
+    // another point has its own second try
+    assert_eq!(run.next_point(), Some((1, 0)));
+    run.begin(1, 0);
+    assert!(run.retry(1, 0, Reason::Chain));
+}
+
+#[test]
+fn only_a_chain_error_is_tested_again() {
+    let mut run = Run::new(small_config(), 1150, 525.0);
+    for reason in [
+        Reason::Errors,
+        Reason::Temperature,
+        Reason::Power,
+        Reason::HashDomain,
+        Reason::Chip,
+        Reason::NoHashrate,
+        Reason::NotApplied,
+        Reason::LowHashrate,
+    ] {
+        run.begin(0, 0);
+        assert!(!run.retry(0, 0, reason));
+        assert_eq!(run.cells[0].state, CellState::Running);
+    }
+}
+
 /// A point measured at `hashrate_ghs` and `power_w`.
 fn measured(hashrate_ghs: f32, power_w: f32) -> Cell {
     Cell {

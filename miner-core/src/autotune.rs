@@ -537,6 +537,8 @@ pub struct Run {
     /// The core voltage (mV) and frequency (MHz) of the settings when the test started.
     pub before_mv: u16,
     pub before_mhz: f32,
+    /// The last point tested a second time (its cell).
+    retried: Option<usize>,
 }
 
 impl Run {
@@ -547,6 +549,7 @@ impl Run {
             end: None,
             before_mv,
             before_mhz,
+            retried: None,
         }
     }
 
@@ -593,6 +596,19 @@ impl Run {
     pub fn begin(&mut self, v: usize, f: usize) {
         let i = self.index(v, f);
         self.cells[i].state = CellState::Running;
+    }
+
+    /// Whether point (`v`, `f`), which failed for `reason`, is to be tested again: once, after a
+    /// chain error, which a disturbance on the chips' line can cause at any core voltage. It is
+    /// then the next point.
+    pub fn retry(&mut self, v: usize, f: usize, reason: Reason) -> bool {
+        let i = self.index(v, f);
+        if reason != Reason::Chain || self.retried == Some(i) {
+            return false;
+        }
+        self.retried = Some(i);
+        self.cells[i] = Cell::default();
+        true
     }
 
     /// Records the result of point (`v`, `f`). A failed point ends its row: the higher frequencies

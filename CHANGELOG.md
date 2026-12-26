@@ -31,6 +31,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   not answering.
 - A byte received badly from the chips no longer brings the whole chain up again: its frame is
   dropped, unless more than ten errors come in ten seconds.
+- Auto-tune: a point that fails with a chain error is tested again once before the higher
+  frequencies of its core voltage are skipped.
 
 ## 0.11.0 - 2026-12-18
 
