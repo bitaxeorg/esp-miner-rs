@@ -17,8 +17,13 @@ and the clients of the API (AxeOS, the swarm, apps) work with both.
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
 
-- Stratum Local: update `stratum-local` to 0.5.1 and reuse its job validation and coinbase streaming
+## 0.12.0 - 2026-12-26
+
+ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
+
+- Stratum Local: update `stratum-local` to 0.5.2 and reuse its job validation and coinbase streaming
   helpers.
+- Stratum Local: a job received twice, or older than the last one for the same block, is ignored.
 - Wi-Fi (esp-radio 1.0.0-rc.0): after the board loses its network, it gets an address again when
   the network comes back, and a phone joining its setup access point gets one, where frames sent
   while disconnected could block every later one until a restart. Its radio sends at up to 20 dBm,
