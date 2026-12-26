@@ -1302,13 +1302,14 @@ async function setCustomWww(on) {
 // Auto-tune: the start form, the running point and the heat map of the results, from
 // `/api/system/autotune`; the points clicked are measured again
 // (`POST /api/system/autotune/retest`), or a measured one applied, its frequency and core voltage
-// saved through `PATCH /api/system`
+// saved through `PATCH /api/system`; the grid is made larger by
+// `POST /api/system/autotune/extend`
 const AUTOTUNE_REASONS = {
   errors: "Too many errors", temperature: "ASIC temp. limit", vrTemperature: "VR temp. limit",
   power: "Power limit", current: "Current limit", inputVoltage: "Input voltage low",
   regulatorFault: "Regulator fault", hashDomain: "Hash domain stopped", chip: "Chip stopped",
   chain: "Chain error", noHashrate: "No hashrate", notApplied: "Not reached",
-  lowHashrate: "Hashrate too low",
+  lowHashrate: "Low hashrate",
 };
 const AUTOTUNE_ENDS = {
   completed: "Test completed", stopped: "Test stopped", interrupted: "Test interrupted by a restart",
@@ -1324,11 +1325,14 @@ const AUTOTUNE_BEST = 5;
 let autotune = null;
 // the cells chosen on the map
 let autotunePicked = [];
+// the test the extension's form was last filled from
+let autotuneExtendOf = "";
 
 function autotuneInit() {
   if (!document.getElementById("autotune")) return;
   document.getElementById("at-form").addEventListener("input", autotuneEstimate);
   document.getElementById("at-picked-measure").addEventListener("input", autotunePickedShow);
+  document.getElementById("at-extend").addEventListener("input", autotuneExtendEstimate);
   autotuneEstimate();
   autotunePoll();
   setInterval(autotunePoll, 5000);
@@ -1361,9 +1365,9 @@ function autotuneAxis(min, max, step) {
   values.push(max);
   return values;
 }
-function autotuneFormValues() {
+function autotuneFormValues(form = "at-form") {
   const body = {};
-  for (const input of document.querySelectorAll("#at-form input[name]")) {
+  for (const input of document.querySelectorAll("#" + form + " input[name]")) {
     if (input.value !== "") body[input.name] = Number(input.value);
   }
   return body;
@@ -1372,7 +1376,7 @@ function autotuneEstimate() {
   const v = autotuneFormValues();
   const nv = autotuneAxis(v.voltageMin, v.voltageMax, v.voltageStep).length;
   const nf = autotuneAxis(v.frequencyMin, v.frequencyMax, v.frequencyStep).length;
-  const max = (autotune && autotune.bounds && autotune.bounds.maxSteps) || 10;
+  const max = (autotune && autotune.bounds && autotune.bounds.maxSteps) || 16;
   const el = document.getElementById("at-estimate");
   if (!nv || !nf) {
     el.textContent = "Each range needs its lowest value at most its highest, and a step.";
@@ -1429,6 +1433,7 @@ function autotuneRender() {
   const status = document.getElementById("at-status");
   const cells = at.cells ? autotuneCells(at) : [];
   const tested = cells.filter((c) => ["done", "failed", "interrupted", "running"].includes(c.state)).length;
+  const skipped = cells.filter((c) => c.state === "skipped").length;
   let html = "";
   if (at.state === "idle") {
     html = "<div class='muted'>No test yet.</div>";
@@ -1443,7 +1448,7 @@ function autotuneRender() {
       (c.waiting ? " <span class='badge amber'>waiting for work from the pool</span>" : "") + "</div>" +
       "<div class='muted'>" + (at.retest
         ? "Testing again, point " + (at.retest.points - at.retest.left + 1) + " of " + at.retest.points
-        : "Point " + tested + " of " + cells.length) +
+        : "Point " + tested + " of " + (cells.length - skipped)) +
       ", at most " + autotuneDuration(at.remaining) + " left in the test. The settings come back at the end" +
       (at.retest ? ", and the other points keep their results" : "") + ".</div>";
     if (c.duration) {
@@ -1462,6 +1467,80 @@ function autotuneRender() {
   autotuneSummary(cells);
   autotuneDraw();
   autotunePickedShow();
+  autotuneExtendShow();
+}
+// the form that extends the last test, filled with its values when they change
+function autotuneExtendShow() {
+  const at = autotune;
+  const shown = !!at.cells && !at.running;
+  document.getElementById("at-extend").classList.toggle("hidden", !shown);
+  if (!shown) return;
+  const of = JSON.stringify([at.voltages, at.frequencies, at.settle, at.measure]);
+  if (of !== autotuneExtendOf) {
+    autotuneExtendOf = of;
+    const set = (name, value, min, max) => {
+      const input = document.querySelector("#at-extend input[name='" + name + "']");
+      input.value = value;
+      if (min !== undefined) input.min = min;
+      if (max !== undefined) input.max = max;
+    };
+    // an axis only gets longer
+    for (const [axis, values] of [["voltage", at.voltages], ["frequency", at.frequencies]]) {
+      const lowest = values[0], highest = values[values.length - 1];
+      set(axis + "Min", lowest, at.bounds[axis + "Min"], lowest);
+      set(axis + "Max", highest, highest, at.bounds[axis + "Max"]);
+    }
+    set("settle", at.settle);
+    set("measure", at.measure);
+  }
+  autotuneExtendEstimate();
+}
+// the values of an axis as the device extends it: by its step, the largest between two values
+function autotuneExtendAxis(values, min, max, step) {
+  const steps = values.slice(1).map((v, i) => v - values[i]);
+  if (steps.length) step = Math.max(...steps);
+  const axis = [...values];
+  while (axis[0] > min && axis.length <= 100) axis.unshift(Math.max(axis[0] - step, min));
+  while (axis[axis.length - 1] < max && axis.length <= 100) axis.push(Math.min(axis[axis.length - 1] + step, max));
+  return axis;
+}
+// the points an extension adds, and those the test left
+function autotuneExtendEstimate() {
+  const at = autotune;
+  if (!at || !at.cells) return;
+  const v = autotuneFormValues("at-extend");
+  const voltages = autotuneExtendAxis(at.voltages, v.voltageMin, v.voltageMax, at.defaults.voltageStep);
+  const frequencies = autotuneExtendAxis(at.frequencies, v.frequencyMin, v.frequencyMax, at.defaults.frequencyStep);
+  const cells = autotuneCells(at), nf = at.frequencies.length;
+  let points = 0, left = 0;
+  for (const mv of voltages) {
+    for (const mhz of frequencies) {
+      const i = at.voltages.indexOf(mv), f = at.frequencies.indexOf(mhz);
+      if (i >= 0 && f >= 0) {
+        if (["pending", "interrupted"].includes(cells[i * nf + f].state)) left++;
+      } else if (i >= 0) {
+        if (mhz < at.frequencies[0] || !at.ended.voltages.includes(i)) points++;
+      } else if (f >= 0) {
+        if (mv < at.voltages[0] || !at.ended.frequencies.includes(f)) points++;
+      } else {
+        points++;
+      }
+    }
+  }
+  const el = document.getElementById("at-extend-estimate");
+  const max = at.bounds.maxSteps;
+  const tooMany = voltages.length > max || frequencies.length > max;
+  if (tooMany) {
+    el.textContent = "At most " + max + " values per axis: extend the test less far.";
+  } else if (points + left === 0) {
+    el.textContent = "Nothing to add yet: extend the core voltages or the frequencies.";
+  } else {
+    const per = (v.settle ?? at.settle) + (v.measure ?? at.measure) + 30;
+    el.textContent = voltages.length + " core voltages × " + frequencies.length + " frequencies: " +
+      [points && points + " points added", left && left + " left by the test"].filter(Boolean).join(", ") +
+      ", at most " + autotuneDuration((points + left) * per) + " (less when a core voltage or a frequency stops early).";
+  }
+  document.getElementById("at-extend-start").disabled = tooMany || points + left === 0;
 }
 // chooses the cells `picked`
 function autotunePick(picked) {
@@ -1663,6 +1742,10 @@ function autotuneRetest(event) {
     points: autotunePicked.map((i) => [at.voltages[Math.floor(i / nf)], at.frequencies[i % nf]]),
     measure: Number(document.getElementById("at-picked-measure").value),
   });
+}
+function autotuneExtend(event) {
+  event.preventDefault();
+  return autotunePost("extend", autotuneFormValues("at-extend"));
 }
 async function autotunePost(action, body) {
   try {

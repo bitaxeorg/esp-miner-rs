@@ -1643,26 +1643,23 @@ pub async fn autotune() -> Reply {
         out.push_str(
             "</div><details class='at-advanced'><summary>Advanced</summary><div class='grid grid-3'>",
         );
-        autotune_fields(
-            out,
-            "Durations of a point (s)",
-            &[
-                (
-                    "settle",
-                    "settle",
-                    DEFAULT_SETTLE_S as f32,
-                    SETTLE_RANGE_S.0,
-                    SETTLE_RANGE_S.1,
-                ),
-                (
-                    "measured",
-                    "measure",
-                    DEFAULT_MEASURE_S as f32,
-                    MEASURE_RANGE_S.0,
-                    MEASURE_RANGE_S.1,
-                ),
-            ],
-        );
+        let durations = [
+            (
+                "settle",
+                "settle",
+                DEFAULT_SETTLE_S as f32,
+                SETTLE_RANGE_S.0,
+                SETTLE_RANGE_S.1,
+            ),
+            (
+                "measured",
+                "measure",
+                DEFAULT_MEASURE_S as f32,
+                MEASURE_RANGE_S.0,
+                MEASURE_RANGE_S.1,
+            ),
+        ];
+        autotune_fields(out, "Durations of a point (s)", &durations);
         let _ = write!(
             out,
             "</div><div class='help'>Shorter points are less precise: for checks only. \
@@ -1680,8 +1677,35 @@ pub async fn autotune() -> Reply {
              <button class='btn btn-small btn-secondary' type='button' id='at-apply' onclick='autotuneApplyPicked()'>Apply</button>\
              <button class='btn btn-small btn-secondary' type='button' onclick='autotunePick([])'>Clear</button>\
              <span class='muted' id='at-picked-estimate'></span></div></form>\
-             <div id='at-legend' class='at-legend'></div></div>",
+             <div id='at-legend' class='at-legend'></div></div>\
+             <form class='card hidden' id='at-extend' onsubmit='autotuneExtend(event)'>\
+             <div class='card-title'>Extend the Test</div>\
+             <p class='muted'>Adds core voltages and frequencies on either side, by the steps of the test, at most {MAX_STEPS} \
+             values per axis. The points measured keep their results: only those added are tested, and those a test stopped or \
+             cut had left. A core voltage or a frequency that ended early stays so.</p><div class='grid grid-3'>",
             MEASURE_RANGE_S.0, MEASURE_RANGE_S.1
+        );
+        // the values are the last test's, which `app.js` fills in
+        autotune_fields(
+            out,
+            "Core Voltage (mV)",
+            &[
+                ("from", "voltageMin", v0, vlo, vhi),
+                ("to", "voltageMax", v1, vlo, vhi),
+            ],
+        );
+        autotune_fields(
+            out,
+            "Frequency (MHz)",
+            &[
+                ("from", "frequencyMin", f0, flo, fhi),
+                ("to", "frequencyMax", f1, flo, fhi),
+            ],
+        );
+        autotune_fields(out, "Durations of a point (s)", &durations);
+        out.push_str(
+            "</div><div class='help' id='at-extend-estimate'></div>\
+             <div class='buttons'><button class='btn' type='submit' id='at-extend-start'>Extend</button></div></form>",
         );
     })
 }

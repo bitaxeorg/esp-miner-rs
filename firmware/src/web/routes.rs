@@ -163,6 +163,9 @@ fn api_route<'a, R: Read + 'a, W: ResponseWriter<Error = R::Error> + 'a>(
         ("POST", "/api/system/autotune/retest") => {
             Box::pin(service(r, w, api::Autotune::Retest, ()))
         }
+        ("POST", "/api/system/autotune/extend") => {
+            Box::pin(service(r, w, api::Autotune::Extend, ()))
+        }
         ("POST", "/api/system/autotune/stop") => Box::pin(reply(r, w, api::autotune_stop)),
         ("GET", "/api/system/cores") => Box::pin(reply(r, w, api::cores)),
         #[cfg(feature = "lab")]

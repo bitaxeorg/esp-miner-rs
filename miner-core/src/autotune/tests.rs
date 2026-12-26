@@ -29,6 +29,11 @@ fn gamma() -> Board {
     )
 }
 
+/// A grid's cells, on the host's heap.
+fn on_heap(count: usize, cell: Cell) -> Box<[Cell]> {
+    std::vec![cell; count].into_boxed_slice()
+}
+
 fn values(range: Range) -> std::vec::Vec<u16> {
     range.values().unwrap().iter().copied().collect()
 }
@@ -60,7 +65,7 @@ fn a_range_too_long_empty_or_without_step_has_no_values() {
     let long = Range {
         min: 400,
         max: 690,
-        step: 25,
+        step: 15,
     };
     assert!(long.values().is_none());
     assert!(Range {
@@ -77,13 +82,13 @@ fn a_range_too_long_empty_or_without_step_has_no_values() {
     }
     .values()
     .is_none());
-    // ten values fit
-    let ten = Range {
+    // as many as an axis takes fit
+    let full = Range {
         min: 400,
-        max: 490,
+        max: 550,
         step: 10,
     };
-    assert_eq!(ten.values().unwrap().len(), MAX_STEPS);
+    assert_eq!(full.values().unwrap().len(), MAX_STEPS);
 }
 
 #[test]
@@ -190,7 +195,7 @@ fn a_start_request_beyond_the_board_is_refused() {
     );
     assert_eq!(
         refused(r#"{"frequencyStep":10}"#).as_str(),
-        "More than 10 frequencies: choose a larger step"
+        "More than 16 frequencies: choose a larger step"
     );
     assert_eq!(
         refused(r#"{"voltageMin":1200,"voltageMax":1100}"#).as_str(),
@@ -232,7 +237,7 @@ fn failed(reason: Reason) -> Cell {
 
 #[test]
 fn points_go_row_by_row_and_a_failure_skips_the_rest_of_its_row() {
-    let mut run = Run::new(small_config(), 1150, 525.0);
+    let mut run = Run::new(small_config(), 1150, 525.0, on_heap);
     assert!(run.running());
     assert_eq!(run.next_point(), Some((0, 0)));
     run.begin(0, 0);
@@ -255,7 +260,7 @@ fn points_go_row_by_row_and_a_failure_skips_the_rest_of_its_row() {
 
 #[test]
 fn a_point_is_tested_again_once_after_a_chain_error() {
-    let mut run = Run::new(small_config(), 1150, 525.0);
+    let mut run = Run::new(small_config(), 1150, 525.0, on_heap);
     run.finish(0, 0, done());
     run.begin(0, 1);
     assert!(run.retry(0, 1, Reason::Chain));
@@ -273,7 +278,7 @@ fn a_point_is_tested_again_once_after_a_chain_error() {
 
 #[test]
 fn only_a_chain_error_is_tested_again() {
-    let mut run = Run::new(small_config(), 1150, 525.0);
+    let mut run = Run::new(small_config(), 1150, 525.0, on_heap);
     for reason in [
         Reason::Errors,
         Reason::Temperature,
@@ -292,7 +297,7 @@ fn only_a_chain_error_is_tested_again() {
 
 /// A finished test of `small_config`: (0, 1) failed, so (0, 2) was skipped.
 fn completed_run() -> Run {
-    let mut run = Run::new(small_config(), 1150, 525.0);
+    let mut run = Run::new(small_config(), 1150, 525.0, on_heap);
     while let Some((v, f)) = run.next_point() {
         run.begin(v, f);
         let cell = if (v, f) == (0, 1) {
@@ -365,7 +370,7 @@ fn points_not_measured_again_get_their_results_back() {
         run.begin(1, 1);
         run.live(measured(5.0, 5.0));
         // a restart now would leave the same results as a stop
-        let stored = Run::decode(&run.encode()).unwrap().restored();
+        let stored = Run::decode(&run.encode(), on_heap).unwrap().restored();
         assert_eq!(stored.end, Some(End::Completed));
         run.stop(end);
         assert_eq!(run.end, Some(expected));
@@ -379,7 +384,7 @@ fn points_not_measured_again_get_their_results_back() {
 
 #[test]
 fn what_an_interrupted_test_had_left_is_not_tested_with_the_chosen_points() {
-    let mut run = Run::new(small_config(), 1150, 525.0);
+    let mut run = Run::new(small_config(), 1150, 525.0, on_heap);
     run.begin(0, 0);
     run.stop(End::Interrupted);
     let request = retest_of(&run, r#"{"points":[[1100,490]]}"#).unwrap();
@@ -431,10 +436,296 @@ fn a_retest_request_beyond_the_test_or_the_board_is_refused() {
         retest_of(&wide, r#"{"points":[[1100,490]]}"#).unwrap_err(),
         "The test's limits are above the board's: start a new test"
     );
-    let running = Run::new(small_config(), 1150, 525.0);
+    let running = Run::new(small_config(), 1150, 525.0, on_heap);
     assert_eq!(
         retest_of(&running, r#"{"points":[[1100,490]]}"#).unwrap_err(),
         "An auto-tune test is already running"
+    );
+}
+
+/// The board of [`pictured`]'s tests.
+fn wide_board() -> Board {
+    Board {
+        voltage_mv: (800, 1500),
+        frequency_mhz: (25, 600),
+        ..gamma()
+    }
+}
+
+/// A finished test from 900 mV and 50 MHz by 50, a string a core voltage, the lowest first, a
+/// letter a frequency: `D` done, `F` failed, `s` skipped, `p` pending, `i` interrupted. The points
+/// done are all as good.
+fn pictured(rows: &[&str]) -> Run {
+    let axis = |first: u16, count: usize| (0..count as u16).map(|i| first + 50 * i).collect();
+    let config = Config {
+        voltages: axis(900, rows.len()),
+        frequencies: axis(50, rows[0].len()),
+        ..small_config()
+    };
+    let mut run = Run::new(config, 1150, 525.0, on_heap);
+    let states = rows.iter().flat_map(|row| row.chars());
+    for (cell, state) in run.cells.iter_mut().zip(states) {
+        *cell = match state {
+            'D' => done(),
+            'F' => failed(Reason::Chip),
+            's' => Cell {
+                state: CellState::Skipped,
+                ..Cell::default()
+            },
+            'i' => Cell {
+                state: CellState::Interrupted,
+                ..Cell::default()
+            },
+            _ => Cell::default(),
+        };
+    }
+    run.end = Some(End::Completed);
+    run
+}
+
+/// The picture of a test, as [`pictured`] takes it.
+fn picture(run: &Run) -> std::vec::Vec<StdString> {
+    let letter = |c: &Cell| match c.state {
+        CellState::Pending => 'p',
+        CellState::Running => 'r',
+        CellState::Done => 'D',
+        CellState::Failed => 'F',
+        CellState::Skipped => 's',
+        CellState::Interrupted => 'i',
+    };
+    let rows = run.grid().chunks(run.config.frequencies.len());
+    rows.map(|row| row.iter().map(letter).collect()).collect()
+}
+
+fn extend(run: &mut Run, body: &str) -> Result<usize, StdString> {
+    let request =
+        parse_extend(body, run, &wide_board()).map_err(|e| StdString::from(e.as_str()))?;
+    run.extend(&request, on_heap);
+    Ok(request.points())
+}
+
+/// A test of the chips from 900 to 1350 mV and 50 to 500 MHz: core voltages ended by a failure,
+/// frequencies up to 400 MHz ended by a core voltage too high for them, some points measured again
+/// since: 1000 mV had failed at 100 MHz.
+const WIDE: [&str; 10] = [
+    "DDFsssssss",
+    "DDDFssssss",
+    "sDDDFsssss",
+    "sDDDDFssss",
+    "sDDDDDFsss",
+    "sDssDDDFss",
+    "sDsssDDDFs",
+    "sssssDsDDD",
+    "sssssssDDD",
+    "ssssssssDD",
+];
+
+#[test]
+fn an_extended_test_keeps_its_results_and_tests_the_points_added() {
+    let mut run = pictured(&WIDE);
+    let marked = run.index(9, 9);
+    run.cells[marked].hashrate_ghs = 1027.0;
+    let body = r#"{"voltageMax":1500,"frequencyMax":600,"measure":120}"#;
+    assert_eq!(extend(&mut run, body), Ok(18));
+    assert_eq!(
+        run.config.voltages.as_slice(),
+        [900, 950, 1000, 1050, 1100, 1150, 1200, 1250, 1300, 1350, 1400, 1450, 1500]
+    );
+    assert_eq!(
+        run.config.frequencies.as_slice(),
+        [50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 550, 600]
+    );
+    assert_eq!((run.config.settle_s, run.config.measure_s), (10, 120));
+    assert_eq!(
+        picture(&run),
+        [
+            "DDFsssssssss",
+            "DDDFssssssss",
+            "sDDDFsssssss",
+            "sDDDDFssssss",
+            "sDDDDDFsssss",
+            "sDssDDDFssss",
+            "sDsssDDDFsss",
+            "sssssDsDDDpp",
+            "sssssssDDDpp",
+            "ssssssssDDpp",
+            "sssssssspppp",
+            "sssssssspppp",
+            "sssssssspppp",
+        ]
+    );
+    assert_eq!(run.cells[run.index(9, 9)].hashrate_ghs, 1027.0);
+    assert_eq!(run.end, None);
+    assert_eq!(run.remaining_s(0), 18 * (10 + 120 + APPLY_ESTIMATE_S));
+    // the rules of a test, with the results it had
+    assert_eq!(run.next_point(), Some((7, 10)));
+    run.begin(7, 10);
+    run.finish(7, 10, failed(Reason::Chip));
+    assert_eq!(run.next_point(), Some((8, 10)));
+    while let Some((v, f)) = run.next_point().filter(|&(v, _)| v < 10) {
+        run.begin(v, f);
+        run.finish(v, f, done());
+    }
+    // slower and less efficient than 1350 mV, a point the test had
+    run.begin(10, 8);
+    run.finish(10, 8, measured(900.0, 30.0));
+    assert_eq!(picture(&run)[11..], ["sssssssssppp", "sssssssssppp"]);
+}
+
+#[test]
+fn a_core_voltage_or_frequency_that_ended_stays_so_once_its_points_are_measured_again() {
+    // 900 mV now passes where it had failed, and no result shows why 100 MHz had ended
+    let mut run = pictured(&["DDss", "DDDF", "DsDD", "DsDD"]);
+    assert_eq!(
+        extend(&mut run, r#"{"voltageMax":1100,"frequencyMax":250}"#),
+        Ok(2 + 4)
+    );
+    assert_eq!(picture(&run), ["DDsss", "DDDFs", "DsDDp", "DsDDp", "psppp"]);
+    // a failure under points that pass ends nothing, a core voltage failing sooner than the one
+    // below ends no frequency
+    let mut run = pictured(&["DDD", "FDD", "DFs"]);
+    assert_eq!(
+        extend(&mut run, r#"{"voltageMax":1050,"frequencyMax":200}"#),
+        Ok(2 + 4)
+    );
+    assert_eq!(picture(&run), ["DDDp", "FDDp", "DFss", "pppp"]);
+    // the last result of a frequency is worse than the one below
+    let mut run = pictured(&["DD", "DD"]);
+    run.cells[2] = measured(900.0, 30.0);
+    assert_eq!(extend(&mut run, r#"{"voltageMax":1000}"#), Ok(1));
+    assert_eq!(picture(&run), ["DD", "DD", "sp"]);
+}
+
+#[test]
+fn a_test_is_extended_downward_too() {
+    let mut run = pictured(&["Fsss", "DDFs"]);
+    assert_eq!(
+        extend(&mut run, r#"{"voltageMin":825,"frequencyMin":25}"#),
+        Ok(2 * 5 + 2)
+    );
+    // by the step of the test, the lowest as asked for
+    assert_eq!(run.config.voltages.as_slice(), [825, 850, 900, 950]);
+    assert_eq!(run.config.frequencies.as_slice(), [25, 50, 100, 150, 200]);
+    assert_eq!(picture(&run), ["ppppp", "ppppp", "pFsss", "pDDFs"]);
+    // the step stays the same after an end closer than it
+    run.stop(End::Stopped);
+    extend(&mut run, r#"{"voltageMax":1060}"#).unwrap();
+    assert_eq!(
+        run.config.voltages.as_slice(),
+        [825, 850, 900, 950, 1000, 1050, 1060]
+    );
+}
+
+#[test]
+fn a_test_stopped_or_cut_goes_on_with_the_same_ends() {
+    let mut run = pictured(&["DDDF", "DDDD", "DDDD"]);
+    assert_eq!(extend(&mut run, r#"{"voltageMax":1050}"#), Ok(4));
+    run.begin(3, 0);
+    run.finish(3, 0, done());
+    run.begin(3, 1);
+    run.live(measured(5.0, 5.0));
+    // a restart, and points measured again before it goes on
+    let mut run = Run::decode(&run.encode(), on_heap).unwrap().restored();
+    assert_eq!(picture(&run)[3], "Dipp");
+    let request = retest_of(&run, r#"{"points":[[1050,50]]}"#);
+    let request = request.unwrap_err();
+    assert_eq!(request, "1050 mV, 50 MHz is beyond what the board allows");
+    let request = parse_retest(r#"{"points":[[1050,50]]}"#, &run, &wide_board()).unwrap();
+    run.retest(&request);
+    assert_eq!(run.next_point(), Some((3, 0)));
+    let out = json(Some(&run), None);
+    assert_eq!(out.matches(r#"["pending""#).count(), 1, "{out}");
+    run.begin(3, 0);
+    run.finish(3, 0, done());
+    assert_eq!(run.next_point(), None);
+    run.stop(End::Completed);
+    assert_eq!(run.end, Some(End::Interrupted));
+    assert_eq!(extend(&mut run, ""), Ok(3));
+    assert_eq!(picture(&run)[3], "Dppp");
+    while let Some((v, f)) = run.next_point() {
+        run.begin(v, f);
+        run.finish(v, f, done());
+    }
+    run.stop(End::Completed);
+    assert_eq!(
+        extend(&mut run, "{}").unwrap_err(),
+        "No point to add: extend the core voltages or the frequencies"
+    );
+}
+
+#[test]
+fn an_extension_beyond_the_test_or_the_board_is_refused() {
+    let mut run = pictured(&WIDE);
+    let mut refused = |body: &str| extend(&mut run, body).unwrap_err();
+    assert_eq!(refused("x"), "Invalid JSON");
+    assert_eq!(
+        refused(r#"{"voltageMax":1300}"#),
+        "voltageMax must be from 1350 to 1500"
+    );
+    assert_eq!(
+        refused(r#"{"voltageMin":950}"#),
+        "voltageMin must be from 800 to 900"
+    );
+    assert_eq!(
+        refused(r#"{"frequencyMax":601}"#),
+        "frequencyMax must be from 500 to 600"
+    );
+    assert_eq!(
+        refused(r#"{"frequencyMin":"a"}"#),
+        "frequencyMin must be from 25 to 50"
+    );
+    assert_eq!(
+        refused(r#"{"measure":5}"#),
+        "measure must be from 10 to 3600"
+    );
+    assert_eq!(
+        refused(r#"{"voltageMax":1350,"frequencyMax":500}"#),
+        "No point to add: extend the core voltages or the frequencies"
+    );
+    // nothing changed
+    assert_eq!(picture(&run), WIDE);
+    let board = Board {
+        voltage_mv: (100, 1500),
+        ..wide_board()
+    };
+    let refused = |body: &str, board: &Board, run: &Run| {
+        StdString::from(parse_extend(body, run, board).unwrap_err().as_str())
+    };
+    assert_eq!(
+        refused(r#"{"voltageMin":500}"#, &board, &run),
+        "More than 16 core voltages: extend the test less far"
+    );
+    assert_eq!(
+        refused("", &gamma(), &run),
+        "The test goes beyond what the board allows: start a new test"
+    );
+    run.config.limits.max_power_w = 41.0;
+    assert_eq!(
+        refused("", &wide_board(), &run),
+        "The test's limits are above the board's: start a new test"
+    );
+    run.end = None;
+    assert_eq!(
+        refused("", &wide_board(), &run),
+        "An auto-tune test is already running"
+    );
+}
+
+#[test]
+fn a_test_of_one_core_voltage_is_extended_by_the_step_of_the_board() {
+    let mut run = pictured(&["DD"]);
+    assert_eq!(extend(&mut run, r#"{"voltageMax":1010}"#), Ok(6));
+    assert_eq!(run.config.voltages.as_slice(), [900, 950, 1000, 1010]);
+}
+
+#[test]
+fn the_json_tells_what_an_extension_leaves_untested() {
+    let out = json(Some(&pictured(&WIDE)), None);
+    assert!(
+        out.contains(
+            r#""ended":{"voltages":[0,1,2,3,4,5,6],"frequencies":[0,1,2,3,4,5,6,7]},"defaults""#
+        ),
+        "{out}"
     );
 }
 
@@ -470,7 +761,7 @@ fn measured(hashrate_ghs: f32, power_w: f32) -> Cell {
 
 #[test]
 fn a_frequency_less_efficient_and_slower_at_a_higher_core_voltage_is_not_tested_higher() {
-    let mut run = Run::new(small_config(), 1150, 525.0);
+    let mut run = Run::new(small_config(), 1150, 525.0, on_heap);
     run.finish(0, 0, measured(1000.0, 18.0));
     run.finish(0, 1, measured(1000.0, 19.0));
     run.finish(0, 2, measured(1000.0, 18.0));
@@ -494,7 +785,7 @@ fn the_point_is_compared_with_the_nearest_core_voltage_below_that_passed() {
     let mut config = small_config();
     config.voltages = Vec::from_slice(&[1100, 1150, 1200, 1250]).unwrap();
     let run_with = |last: Cell| {
-        let mut run = Run::new(config.clone(), 1150, 525.0);
+        let mut run = Run::new(config.clone(), 1150, 525.0, on_heap);
         run.finish(0, 0, measured(1000.0, 18.0));
         run.finish(1, 0, failed(Reason::Errors));
         run.finish(2, 0, last);
@@ -508,7 +799,7 @@ fn the_point_is_compared_with_the_nearest_core_voltage_below_that_passed() {
 
 #[test]
 fn a_stop_interrupts_the_running_point_and_a_restart_the_test() {
-    let mut run = Run::new(small_config(), 1150, 525.0);
+    let mut run = Run::new(small_config(), 1150, 525.0, on_heap);
     run.finish(0, 0, done());
     run.begin(0, 1);
     let restarted = run.clone().restored();
@@ -525,7 +816,7 @@ fn a_stop_interrupts_the_running_point_and_a_restart_the_test() {
 
 #[test]
 fn the_estimate_counts_the_pending_points() {
-    let mut run = Run::new(small_config(), 1150, 525.0);
+    let mut run = Run::new(small_config(), 1150, 525.0, on_heap);
     run.finish(0, 0, done());
     run.begin(0, 1);
     // 7 pending points of 10 + 30 + 30 s, plus the running one
@@ -536,7 +827,7 @@ fn the_estimate_counts_the_pending_points() {
 
 #[test]
 fn the_best_point_has_the_lowest_j_per_th() {
-    let mut run = Run::new(small_config(), 1150, 525.0);
+    let mut run = Run::new(small_config(), 1150, 525.0, on_heap);
     assert_eq!(run.best(), None);
     run.finish(0, 0, done());
     run.finish(
@@ -981,7 +1272,7 @@ fn a_running_point_shows_its_readings_once_measured() {
     assert_eq!(live.power_w, 18.0);
     assert!((live.efficiency_j_th() - 18.0).abs() < 1e-3);
     // in the run's running cell, its efficiency in the JSON
-    let mut run = Run::new(small_config(), 1150, 525.0);
+    let mut run = Run::new(small_config(), 1150, 525.0, on_heap);
     run.begin(0, 1);
     run.live(live);
     let c = run.cells[1];
@@ -1042,7 +1333,7 @@ fn a_point_under_its_least_hashrate_fails() {
 // ---- encodings
 
 fn finished_run() -> Run {
-    let mut run = Run::new(small_config(), 1150, 525.0);
+    let mut run = Run::new(small_config(), 1150, 525.0, on_heap);
     run.finish(
         0,
         0,
@@ -1077,15 +1368,18 @@ fn finished_run() -> Run {
     run
 }
 
+/// The bytes before the cells of a stored test of three core voltages and three frequencies.
+const STORED_HEADER: usize = 2 + 1 + 1 + 2 + 2 * 6 + 2 * 2 + 2 * 6 + 2 + 4;
+
 #[test]
 fn a_test_survives_its_storage() {
     let run = finished_run();
     let bytes = run.encode();
     assert_eq!(
         bytes.len(),
-        2 + 1 + 1 + 2 + 2 * 6 + 2 * 2 + 2 * 6 + 2 + 4 + 9 * STORED_CELL
+        STORED_HEADER + 3 * STORED_CELL + 6 * STORED_UNTESTED
     );
-    let back = Run::decode(&bytes).unwrap();
+    let back = Run::decode(&bytes, on_heap).unwrap();
     assert_eq!(back.config, run.config);
     assert_eq!(back.end, None);
     assert_eq!((back.before_mv, back.before_mhz), (1150, 525.0));
@@ -1108,7 +1402,7 @@ fn a_test_survives_its_storage() {
     let restored = back.restored();
     assert_eq!(restored.end, Some(End::Interrupted));
     assert_eq!(restored.cells[3].state, CellState::Interrupted);
-    // a 10 × 10 test fits one chunk of an NVS blob, 4000 bytes
+    // a 10 × 10 test measured whole fits one chunk of an NVS blob, 4000 bytes
     let mut full = Run::new(
         Config {
             voltages: Vec::from_slice(&[
@@ -1121,32 +1415,50 @@ fn a_test_survives_its_storage() {
         },
         1150,
         525.0,
+        on_heap,
     );
     full.stop(End::Completed);
+    let untested = full.encode().len();
+    full.cells.fill(done());
     let bytes = full.encode();
+    assert_eq!(
+        bytes.len(),
+        untested + 100 * (STORED_CELL - STORED_UNTESTED)
+    );
     assert!(bytes.len() < 4000, "{}", bytes.len());
-    assert_eq!(Run::decode(&bytes).unwrap().encode(), bytes);
+    assert_eq!(Run::decode(&bytes, on_heap).unwrap().encode(), bytes);
 }
 
 #[test]
 fn a_test_stored_by_an_older_format_is_read() {
     let run = finished_run();
     let bytes = run.encode();
-    let cells = run.grid().len();
-    let header = bytes.len() - cells * STORED_CELL;
     // the least hashrate, after the other limits: not in versions 1 and 2
-    let least = 2 + 1 + 1 + 2 + 2 * 6 + 2 * 2 + 2 * 5;
+    let least = STORED_HEADER - 8;
+    // every cell whole, those not tested too
     let older = |version: u8, cell: usize| {
         let mut out = bytes[..least].to_vec();
-        out.extend_from_slice(&bytes[least + 2..header]);
+        out.extend_from_slice(&bytes[least + if version < 3 { 2 } else { 0 }..STORED_HEADER]);
         out[2] = version;
-        for c in bytes[header..].chunks(STORED_CELL) {
-            out.extend_from_slice(&c[..cell]);
+        let mut left = &bytes[STORED_HEADER..];
+        while let Some(&state) = left.first() {
+            let whole = state != 0 && state != 4;
+            let (stored, rest) = left.split_at(if whole { STORED_CELL } else { 1 });
+            left = rest;
+            let mut full = stored.to_vec();
+            if !whole {
+                // no reason, no time; no reading; no nonce, no error; no fan
+                full.extend([0; 3]);
+                full.extend([0xff; 16]);
+                full.extend([0; 8]);
+                full.extend([0xff; 2]);
+            }
+            out.extend_from_slice(&full[..cell]);
         }
         out
     };
     // the first format: cells without their last two bytes, the fan
-    let back = Run::decode(&older(1, STORED_CELL - 2)).unwrap();
+    let back = Run::decode(&older(1, STORED_CELL - 2), on_heap).unwrap();
     let c = back.cells[0];
     assert_eq!((c.state, c.nonces, c.errors), (CellState::Done, 512, 3));
     assert!((c.hashrate_ghs - 812.34).abs() < 0.01);
@@ -1156,24 +1468,28 @@ fn a_test_stored_by_an_older_format_is_read() {
     // written again, in the current format
     assert_eq!(back.encode()[2], VERSION);
     // the second: the fan kept
-    let back = Run::decode(&older(2, STORED_CELL)).unwrap();
+    let back = Run::decode(&older(2, STORED_CELL), on_heap).unwrap();
     assert_eq!(back.cells[0].fan_max_pct, 72.0);
     assert!(back.config.limits.min_hashrate_pct.is_nan());
     assert_eq!(back.config.limits.max_power_w, 40.0);
+    // the third: the least hashrate, the cells not tested whole
+    let third = older(3, STORED_CELL);
+    assert_eq!(third.len(), STORED_HEADER + 9 * STORED_CELL);
+    assert_eq!(Run::decode(&third, on_heap).unwrap().encode(), bytes);
 }
 
 #[test]
 fn bytes_that_are_not_a_test_are_refused() {
     let bytes = finished_run().encode();
-    assert!(Run::decode(&bytes[..bytes.len() - 1]).is_none());
+    assert!(Run::decode(&bytes[..bytes.len() - 1], on_heap).is_none());
     let mut longer = bytes.clone();
     longer.push(0);
-    assert!(Run::decode(&longer).is_none());
+    assert!(Run::decode(&longer, on_heap).is_none());
     let mut other = bytes.clone();
     other[2] = 9;
-    assert!(Run::decode(&other).is_none());
-    assert!(Run::decode(b"").is_none());
-    assert!(Run::decode(b"ATx").is_none());
+    assert!(Run::decode(&other, on_heap).is_none());
+    assert!(Run::decode(b"", on_heap).is_none());
+    assert!(Run::decode(b"ATx", on_heap).is_none());
 }
 
 fn json(run: Option<&Run>, progress: Option<&Progress>) -> StdString {
@@ -1233,19 +1549,16 @@ fn the_json_of_a_running_test_has_every_cell() {
 fn the_json_of_a_full_grid_fits_its_capacity() {
     let mut run = Run::new(
         Config {
-            voltages: Vec::from_slice(&[
-                1000, 1010, 1020, 1030, 1040, 1050, 1060, 1070, 1080, 1090,
-            ])
-            .unwrap(),
-            frequencies: Vec::from_slice(&[400, 410, 420, 430, 440, 450, 460, 470, 480, 490])
-                .unwrap(),
+            voltages: (1000..1016).collect(),
+            frequencies: (1100..1116).collect(),
             ..small_config()
         },
         1150,
         525.0,
+        on_heap,
     );
-    for v in 0..10 {
-        for f in 0..10 {
+    for v in 0..MAX_STEPS {
+        for f in 0..MAX_STEPS {
             run.finish(
                 v,
                 f,
@@ -1268,5 +1581,9 @@ fn the_json_of_a_full_grid_fits_its_capacity() {
         }
     }
     let out = json(Some(&run), None);
-    assert!(out.len() <= json_capacity(100), "{}", out.len());
+    assert!(
+        out.len() <= json_capacity(MAX_STEPS * MAX_STEPS),
+        "{}",
+        out.len()
+    );
 }

@@ -25,8 +25,8 @@ use embassy_time::{Duration, Instant, Timer};
 use esp_nvs::{Key, Nvs};
 use miner_core::{
     autotune::{
-        self as at, Board, CellState, Config, End, Limits, Phase, PointMeter, Progress, Reason,
-        RetestRequest, Run, Sample, StartError, Verdict,
+        self as at, Board, CellState, Config, End, ExtendRequest, Limits, Phase, PointMeter,
+        Progress, Reason, RetestRequest, Run, Sample, StartError, Verdict,
     },
     json::JsonWriter,
     thermal,
@@ -60,6 +60,7 @@ const MAX_CURRENT_FRACTION: f32 = 0.9;
 enum Control {
     Start(Config),
     Retest(RetestRequest),
+    Extend(ExtendRequest),
     Stop,
 }
 
@@ -133,6 +134,20 @@ pub async fn retest(body: &str) -> Result<(), StartError> {
     };
     ready(&limits)?;
     launch(Control::Retest(request))
+}
+
+/// Makes the last test larger, its points keeping their results, and tests those added and left,
+/// from a request's JSON (`miner_core::autotune::parse_extend`); refused as [`retest`] is.
+pub async fn extend(body: &str) -> Result<(), StartError> {
+    let (request, limits) = {
+        let run = RUN.lock().await;
+        let Some(run) = run.as_deref() else {
+            return Err(refused("No test yet: start one first"));
+        };
+        (at::parse_extend(body, run, &board())?, run.config.limits)
+    };
+    ready(&limits)?;
+    launch(Control::Extend(request))
 }
 
 /// Whether the chips can be tested now, under `limits`: why not otherwise.
@@ -218,7 +233,8 @@ pub async fn json() -> String {
     let progress = PROGRESS.lock(Cell::get);
     let run = RUN.lock().await;
     let cells = run.as_ref().map_or(0, |r| r.grid().len());
-    let mut out = String::with_capacity(at::json_capacity(cells));
+    // up to 30 KiB: not from the internal RAM
+    let mut out = system::string_external(at::json_capacity(cells));
     let mut j = JsonWriter::new(&mut out);
     at::write_json(&mut j, run.as_deref(), progress.as_ref(), &board, settings);
     let _ = j.finish();
@@ -261,7 +277,7 @@ pub async fn load() {
 
 /// The test of `bytes`, in PSRAM, interrupted if it was running.
 fn restore_run(bytes: &[u8]) -> Option<Box<Run>> {
-    let run = Run::decode(bytes)?;
+    let run = Run::decode(bytes, system::boxed_slice_external)?;
     Some(system::boxed_external(|| run.restored()))
 }
 
@@ -723,7 +739,9 @@ pub async fn autotune_task() {
                     config.settle_s,
                     config.measure_s
                 );
-                let run = system::boxed_external(|| Run::new(config, settings.0, settings.1));
+                let run = system::boxed_external(|| {
+                    Run::new(config, settings.0, settings.1, system::boxed_slice_external)
+                });
                 *RUN.lock().await = Some(run);
             }
             Control::Retest(request) => {
@@ -736,6 +754,23 @@ pub async fn autotune_task() {
                 );
                 if let Some(run) = RUN.lock().await.as_mut() {
                     run.retest(&request);
+                }
+            }
+            Control::Extend(request) => {
+                let (voltages, frequencies) = request.axes();
+                wlog!(
+                    Info,
+                    "autotune",
+                    "the last test extended to {}-{} mV x {}-{} MHz: at most {} points, each measured {} s",
+                    voltages.first().copied().unwrap_or(0),
+                    voltages.last().copied().unwrap_or(0),
+                    frequencies.first().copied().unwrap_or(0),
+                    frequencies.last().copied().unwrap_or(0),
+                    request.points(),
+                    request.measure_s()
+                );
+                if let Some(run) = RUN.lock().await.as_mut() {
+                    run.extend(&request, system::boxed_slice_external);
                 }
             }
         }

@@ -74,7 +74,8 @@ This is a proof of concept:
   voltage; after a chip or hash domain failure the chain starts again at the next core voltage.
   The saved settings never change during the test and come back at its end; the results, kept
   across restarts, show as a heat map of efficiency, where points can be chosen to apply one, or to
-  test some again alone, for longer if needed.
+  test some again alone, for longer if needed; the test can be extended to more core voltages and
+  frequencies, up to 16 of each, its results kept.
 - Debug (Logs page) hard resets the ASIC and reads every register address of the chain, twice at
   reset and twice once the chain is brought up, recording the frames sent in between; then the
   chips mine fixed jobs for a minute at difficulty 1, every nonce counted by chip, core and small

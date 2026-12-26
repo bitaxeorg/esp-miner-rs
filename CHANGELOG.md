@@ -36,6 +36,9 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - Auto-tune: once a test has ended, points chosen on its map, or its five best, can be tested again
   alone, each measured for the time asked (`POST /api/system/autotune/retest`); the other points
   keep their results. A click on a point chooses it, an Apply button then applies it.
+- Auto-tune: a test that has ended can be extended to lower or higher core voltages and frequencies
+  (`POST /api/system/autotune/extend`), its results kept: only the points added are tested, and
+  those a stopped test had left. An axis takes up to 16 values, 10 before.
 
 ## 0.11.0 - 2026-12-18
 

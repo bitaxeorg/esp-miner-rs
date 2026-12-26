@@ -873,6 +873,10 @@ pub enum Autotune {
     /// `POST /api/system/autotune/retest` with the points of the last test to measure again
     /// (`points`: core voltage and frequency pairs), and optionally for how long.
     Retest,
+    /// `POST /api/system/autotune/extend` with the last test's new ends (`voltageMin`,
+    /// `voltageMax`, `frequencyMin`, `frequencyMax`) and durations, all optional: the points
+    /// tested keep their results.
+    Extend,
 }
 
 impl RequestHandlerService for Autotune {
@@ -892,6 +896,7 @@ impl RequestHandlerService for Autotune {
                 let started = match self {
                     Self::Start => crate::autotune::start(&body),
                     Self::Retest => crate::autotune::retest(&body).await,
+                    Self::Extend => crate::autotune::extend(&body).await,
                 };
                 match started {
                     Ok(()) => Reply::message(StatusCode::OK, "Auto-tune started"),

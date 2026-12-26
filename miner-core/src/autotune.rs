@@ -10,7 +10,7 @@
 //! results and their JSON and storage encodings; the firmware applies the points and feeds the
 //! readings.
 
-use alloc::vec::Vec as AllocVec;
+use alloc::{boxed::Box, vec::Vec as AllocVec};
 use core::fmt::Write;
 
 use heapless::{String, Vec};
@@ -21,9 +21,7 @@ use crate::{
 };
 
 /// The most core voltages, and the most frequencies, a test takes.
-pub const MAX_STEPS: usize = 10;
-/// The most points of a test.
-pub const MAX_CELLS: usize = MAX_STEPS * MAX_STEPS;
+pub const MAX_STEPS: usize = 16;
 /// The most values per axis of a default test.
 pub const DEFAULT_MAX_STEPS: usize = 8;
 
@@ -533,11 +531,21 @@ impl End {
     }
 }
 
+/// A whole number of seconds, the member `name` of a request.
+fn duration(name: &str, value: &str, (lo, hi): (u32, u32)) -> Result<u32, StartError> {
+    match number(value) {
+        Some(n) if n >= f64::from(lo) && n <= f64::from(hi) && n == f64::from(n as u32) => {
+            Ok(n as u32)
+        }
+        _ => Err(error(format_args!("{name} must be from {lo} to {hi}"))),
+    }
+}
+
 /// Points of a finished test to measure again, and for how long.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RetestRequest {
     /// Their cells, each once.
-    cells: Vec<u8, MAX_CELLS>,
+    cells: AllocVec<u8>,
     settle_s: u32,
     measure_s: u32,
 }
@@ -556,17 +564,9 @@ impl RetestRequest {
 /// arrays of a core voltage (mV) and a frequency (MHz) of the test, and whose optional `settle`
 /// and `measure` (s) take the place of the test's. The test's limits stay.
 pub fn parse_retest(body: &str, run: &Run, board: &Board) -> Result<RetestRequest, StartError> {
-    if run.running() {
-        return Err(error(format_args!("An auto-tune test is already running")));
-    }
-    // a stored test may come from a firmware that allowed more
-    if !board.allows(&run.config.limits) {
-        return Err(error(format_args!(
-            "The test's limits are above the board's: start a new test"
-        )));
-    }
+    run.can_go_on(board)?;
     let mut request = RetestRequest {
-        cells: Vec::new(),
+        cells: AllocVec::new(),
         settle_s: run.config.settle_s,
         measure_s: run.config.measure_s,
     };
@@ -574,21 +574,14 @@ pub fn parse_retest(body: &str, run: &Run, board: &Board) -> Result<RetestReques
     for member in members(body.trim()) {
         let (key, value) = member.map_err(|_| invalid())?;
         let name = &key[1..key.len() - 1];
-        let duration = |(lo, hi): (u32, u32)| match number(value) {
-            Some(n) if n >= f64::from(lo) && n <= f64::from(hi) && n == f64::from(n as u32) => {
-                Ok(n as u32)
-            }
-            _ => Err(error(format_args!("{name} must be from {lo} to {hi}"))),
-        };
         match name {
-            "settle" => request.settle_s = duration(SETTLE_RANGE_S)?,
-            "measure" => request.measure_s = duration(MEASURE_RANGE_S)?,
+            "settle" => request.settle_s = duration(name, value, SETTLE_RANGE_S)?,
+            "measure" => request.measure_s = duration(name, value, MEASURE_RANGE_S)?,
             "points" => {
                 for point in elements(value).ok_or_else(invalid)? {
                     let i = run.cell_of_point(point.map_err(|_| invalid())?, board)?;
                     if !request.cells.contains(&i) {
-                        // never full: each cell of the grid comes once
-                        let _ = request.cells.push(i);
+                        request.cells.push(i);
                     }
                 }
             }
@@ -597,6 +590,141 @@ pub fn parse_retest(body: &str, run: &Run, board: &Board) -> Result<RetestReques
     }
     if request.cells.is_empty() {
         return Err(error(format_args!("No point to test again")));
+    }
+    Ok(request)
+}
+
+/// A finished test's axes made longer, and how long its points left to test settle and are
+/// measured.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtendRequest {
+    voltages: Vec<u16, MAX_STEPS>,
+    frequencies: Vec<u16, MAX_STEPS>,
+    settle_s: u32,
+    measure_s: u32,
+    points: usize,
+}
+
+impl ExtendRequest {
+    /// The points to test, at most: fewer when core voltages or frequencies end early.
+    pub fn points(&self) -> usize {
+        self.points
+    }
+
+    pub fn measure_s(&self) -> u32 {
+        self.measure_s
+    }
+
+    /// The core voltages (mV) and frequencies (MHz) of the test once extended.
+    pub fn axes(&self) -> (&[u16], &[u16]) {
+        (&self.voltages, &self.frequencies)
+    }
+}
+
+/// The step of an axis: the largest between two of its values, the first and the last being
+/// possibly closer; `default` for a single value.
+fn step_of(axis: &[u16], default: u16) -> u16 {
+    let steps = axis.windows(2).map(|w| w[1] - w[0]);
+    steps.max().unwrap_or(default).max(1)
+}
+
+/// `axis` with more values on either side, by `step`, down to `min` and up to `max`, which are its
+/// ends. `None` when they are more than [`MAX_STEPS`].
+fn extended_axis(axis: &[u16], (min, max): (u16, u16), step: u16) -> Option<Vec<u16, MAX_STEPS>> {
+    let mut values = Vec::from_slice(axis).ok()?;
+    while let Some(&lowest) = values.first().filter(|&&v| v > min) {
+        values
+            .insert(0, lowest.saturating_sub(step).max(min))
+            .ok()?;
+    }
+    while let Some(&highest) = values.last().filter(|&&v| v < max) {
+        values.push(highest.saturating_add(step).min(max)).ok()?;
+    }
+    Some(values)
+}
+
+/// A finished test made larger, from a request's JSON: an object whose optional `voltageMin`,
+/// `voltageMax` (mV), `frequencyMin` and `frequencyMax` (MHz) are the new ends of the axes, which
+/// keep their steps, and whose optional `settle` and `measure` (s) take the place of the test's.
+/// The test's limits stay. The points added are tested, and those the test had left; with the same
+/// ends, a test that was stopped or cut goes on.
+pub fn parse_extend(body: &str, run: &Run, board: &Board) -> Result<ExtendRequest, StartError> {
+    run.can_go_on(board)?;
+    let config = &run.config;
+    let ends = |axis: &[u16]| {
+        let first = axis.first().copied().unwrap_or(0);
+        (first, axis.last().copied().unwrap_or(first))
+    };
+    let (mut voltage, mut frequency) = (ends(&config.voltages), ends(&config.frequencies));
+    let within = |ends: (u16, u16), (lo, hi): (u16, u16)| lo <= ends.0 && ends.1 <= hi;
+    if !within(voltage, board.voltage_mv) || !within(frequency, board.frequency_mhz) {
+        return Err(error(format_args!(
+            "The test goes beyond what the board allows: start a new test"
+        )));
+    }
+    let mut settle_s = config.settle_s;
+    let mut measure_s = config.measure_s;
+    let trimmed = body.trim();
+    if !trimmed.is_empty() {
+        for member in members(trimmed) {
+            let (key, value) = member.map_err(|_| error(format_args!("Invalid JSON")))?;
+            let name = &key[1..key.len() - 1];
+            // an axis only gets longer
+            let end = |lo: u16, hi: u16| match number(value) {
+                Some(n) if n >= lo.into() && n <= hi.into() && n == f64::from(n as u16) => {
+                    Ok(n as u16)
+                }
+                _ => Err(error(format_args!("{name} must be from {lo} to {hi}"))),
+            };
+            match name {
+                "voltageMin" => voltage.0 = end(board.voltage_mv.0, ends(&config.voltages).0)?,
+                "voltageMax" => voltage.1 = end(ends(&config.voltages).1, board.voltage_mv.1)?,
+                "frequencyMin" => {
+                    frequency.0 = end(board.frequency_mhz.0, ends(&config.frequencies).0)?;
+                }
+                "frequencyMax" => {
+                    frequency.1 = end(ends(&config.frequencies).1, board.frequency_mhz.1)?;
+                }
+                "settle" => settle_s = duration(name, value, SETTLE_RANGE_S)?,
+                "measure" => measure_s = duration(name, value, MEASURE_RANGE_S)?,
+                _ => {}
+            }
+        }
+    }
+    let axis = |axis: &[u16], ends: (u16, u16), step: u16, many: &str| {
+        extended_axis(axis, ends, step_of(axis, step)).ok_or_else(|| {
+            error(format_args!(
+                "More than {MAX_STEPS} {many}: extend the test less far"
+            ))
+        })
+    };
+    let mut request = ExtendRequest {
+        voltages: axis(
+            &config.voltages,
+            voltage,
+            board.voltage.step,
+            "core voltages",
+        )?,
+        frequencies: axis(
+            &config.frequencies,
+            frequency,
+            board.frequency.step,
+            "frequencies",
+        )?,
+        settle_s,
+        measure_s,
+        points: 0,
+    };
+    request.points = request
+        .voltages
+        .iter()
+        .flat_map(|&mv| request.frequencies.iter().map(move |&mhz| (mv, mhz)))
+        .filter(|&(mv, mhz)| run.extended_cell(mv, mhz).state == CellState::Pending)
+        .count();
+    if request.points == 0 {
+        return Err(error(format_args!(
+            "No point to add: extend the core voltages or the frequencies"
+        )));
     }
     Ok(request)
 }
@@ -614,12 +742,16 @@ struct Retest {
     before: AllocVec<(usize, Cell)>,
 }
 
+/// Makes a grid's cells on the heap: so many, all the same. Up to 11 KiB, which the caller puts
+/// in the memory it chooses.
+pub type MakeCells = fn(usize, Cell) -> Box<[Cell]>;
+
 /// A test and its results.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
     pub config: Config,
     /// Row by row: core voltage `v`, frequency `f` at `v * frequencies + f`.
-    pub cells: [Cell; MAX_CELLS],
+    pub cells: Box<[Cell]>,
     /// `None` while the test runs.
     pub end: Option<End>,
     /// The core voltage (mV) and frequency (MHz) of the settings when the test started.
@@ -632,10 +764,11 @@ pub struct Run {
 }
 
 impl Run {
-    pub fn new(config: Config, before_mv: u16, before_mhz: f32) -> Self {
+    pub fn new(config: Config, before_mv: u16, before_mhz: f32, make: MakeCells) -> Self {
+        let cells = config.voltages.len() * config.frequencies.len();
         Self {
             config,
-            cells: [Cell::default(); MAX_CELLS],
+            cells: make(cells, Cell::default()),
             end: None,
             before_mv,
             before_mhz,
@@ -655,18 +788,39 @@ impl Run {
 
     /// The cells of the grid, row by row.
     pub fn grid(&self) -> &[Cell] {
-        &self.cells[..self.config.voltages.len() * self.config.frequencies.len()]
+        &self.cells
     }
 
-    /// The next point to test, as (core voltage index, frequency index): the first pending one,
-    /// row by row, each row from its lowest frequency.
+    /// Whether cell `i` is still to be tested: a pending one, among those measured again when
+    /// some are.
+    fn to_test(&self, i: usize) -> bool {
+        self.cells[i].state == CellState::Pending
+            && self
+                .retest
+                .as_ref()
+                .is_none_or(|r| r.before.iter().any(|&(j, _)| j == i))
+    }
+
+    /// The next point to test, as (core voltage index, frequency index): the first one left, row
+    /// by row, each row from its lowest frequency.
     pub fn next_point(&self) -> Option<(usize, usize)> {
         let width = self.config.frequencies.len();
-        let i = self
-            .grid()
-            .iter()
-            .position(|c| c.state == CellState::Pending)?;
+        let i = (0..self.cells.len()).find(|&i| self.to_test(i))?;
         Some((i / width, i % width))
+    }
+
+    /// Whether points of this test can be tested on `board`: why not otherwise. A stored test may
+    /// come from a firmware that allowed more.
+    fn can_go_on(&self, board: &Board) -> Result<(), StartError> {
+        if self.running() {
+            return Err(error(format_args!("An auto-tune test is already running")));
+        }
+        if !board.allows(&self.config.limits) {
+            return Err(error(format_args!(
+                "The test's limits are above the board's: start a new test"
+            )));
+        }
+        Ok(())
     }
 
     /// Shows `cell`'s readings in the running point's place while it is measured.
@@ -726,12 +880,6 @@ impl Run {
         let Some(end) = self.end.take() else {
             return;
         };
-        // what the test had left stays untested
-        for cell in self.cells.iter_mut() {
-            if cell.state == CellState::Pending {
-                cell.state = CellState::Skipped;
-            }
-        }
         let before = request
             .cells
             .iter()
@@ -745,6 +893,120 @@ impl Run {
             points: request.points(),
             before,
         });
+    }
+
+    /// The state of point (`v`, `f`).
+    fn state(&self, v: usize, f: usize) -> CellState {
+        self.cells[self.index(v, f)].state
+    }
+
+    /// Whether `cell`, at point (`v`, `f`), is both less efficient (more J/TH) and slower (fewer
+    /// GH/s) than the nearest core voltage below that passed at its frequency.
+    fn worse_than_below(&self, v: usize, f: usize, cell: &Cell) -> bool {
+        let below = (0..v).rev().find(|&b| self.state(b, f) == CellState::Done);
+        below.is_some_and(|b| {
+            let below = &self.cells[self.index(b, f)];
+            cell.efficiency_j_th() > below.efficiency_j_th()
+                && cell.hashrate_ghs < below.hashrate_ghs
+        })
+    }
+
+    /// Whether point (`v`, `f`), skipped, was so by a failure at a lower frequency, not by lower
+    /// core voltages. The results can no longer tell once points are measured again, so the
+    /// points tested around it do: none at a higher frequency, and a failure below, or no core
+    /// voltage below that passed at its frequency.
+    fn skipped_by_failure(&self, v: usize, f: usize) -> bool {
+        let tested = |s: &CellState| matches!(s, CellState::Done | CellState::Failed);
+        let row = |range: core::ops::Range<usize>| range.map(|g| self.state(v, g));
+        !row(f + 1..self.config.frequencies.len()).any(|s| tested(&s))
+            && (row(0..f).rev().find(tested) == Some(CellState::Failed)
+                || !(0..v).any(|b| self.state(b, f) == CellState::Done))
+    }
+
+    /// Whether core voltage `v` ended: a frequency failed, and those above it are not to be
+    /// tested.
+    fn voltage_ended(&self, v: usize) -> bool {
+        for f in (0..self.config.frequencies.len()).rev() {
+            match self.state(v, f) {
+                CellState::Failed => return true,
+                CellState::Skipped if self.skipped_by_failure(v, f) => return true,
+                CellState::Skipped => {}
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether frequency `f` ended: it got less efficient and slower at a core voltage, and those
+    /// above are not to be tested.
+    fn frequency_ended(&self, f: usize) -> bool {
+        for v in (0..self.config.voltages.len()).rev() {
+            match self.state(v, f) {
+                CellState::Done => {
+                    return self.worse_than_below(v, f, &self.cells[self.index(v, f)])
+                }
+                CellState::Skipped if !self.skipped_by_failure(v, f) => return true,
+                CellState::Skipped => {}
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// The cell of core voltage `mv` and frequency `mhz` in the test extended to them: a point
+    /// tested keeps its result; one left, or cut short, is to be tested, as is a new one unless
+    /// its core voltage or its frequency ended.
+    fn extended_cell(&self, mv: u16, mhz: u16) -> Cell {
+        let (voltages, frequencies) = (&self.config.voltages, &self.config.frequencies);
+        let v = voltages.iter().position(|&a| a == mv);
+        let f = frequencies.iter().position(|&a| a == mhz);
+        let above = |axis: &[u16], value: u16| axis.last().is_some_and(|&last| value > last);
+        let ended = match (v, f) {
+            (Some(v), Some(f)) => {
+                let cell = self.cells[self.index(v, f)];
+                return match cell.state {
+                    CellState::Done | CellState::Failed | CellState::Skipped => cell,
+                    _ => Cell::default(),
+                };
+            }
+            (Some(v), None) => above(frequencies, mhz) && self.voltage_ended(v),
+            (None, Some(f)) => above(voltages, mv) && self.frequency_ended(f),
+            (None, None) => false,
+        };
+        Cell {
+            state: if ended {
+                CellState::Skipped
+            } else {
+                CellState::Pending
+            },
+            ..Cell::default()
+        }
+    }
+
+    /// Runs the finished test again over the larger grid of `request`: the points tested keep
+    /// their results, those left and those added are tested by the rules of a new test.
+    pub fn extend(&mut self, request: &ExtendRequest, make: MakeCells) {
+        if self.running() {
+            return;
+        }
+        let points = request
+            .voltages
+            .iter()
+            .flat_map(|&mv| request.frequencies.iter().map(move |&mhz| (mv, mhz)));
+        let mut cells = make(
+            request.voltages.len() * request.frequencies.len(),
+            Cell::default(),
+        );
+        for (cell, (mv, mhz)) in cells.iter_mut().zip(points) {
+            *cell = self.extended_cell(mv, mhz);
+        }
+        self.cells = cells;
+        self.config.voltages = request.voltages.clone();
+        self.config.frequencies = request.frequencies.clone();
+        self.config.settle_s = request.settle_s;
+        self.config.measure_s = request.measure_s;
+        self.retried = None;
+        self.end = None;
     }
 
     /// The test as its points are run now: with the durations asked for when some of them are
@@ -796,19 +1058,9 @@ impl Run {
                     skip(&mut self.cells, v * width + above);
                 }
             }
-            CellState::Done => {
-                let below = (0..v)
-                    .rev()
-                    .find(|&b| self.cells[b * width + f].state == CellState::Done);
-                let worse = below.is_some_and(|b| {
-                    let below = &self.cells[b * width + f];
-                    cell.efficiency_j_th() > below.efficiency_j_th()
-                        && cell.hashrate_ghs < below.hashrate_ghs
-                });
-                if worse {
-                    for above in v + 1..self.config.voltages.len() {
-                        skip(&mut self.cells, above * width + f);
-                    }
+            CellState::Done if self.worse_than_below(v, f, &cell) => {
+                for above in v + 1..self.config.voltages.len() {
+                    skip(&mut self.cells, above * width + f);
                 }
             }
             _ => {}
@@ -851,11 +1103,7 @@ impl Run {
         if !self.running() {
             return 0;
         }
-        let pending = self
-            .grid()
-            .iter()
-            .filter(|c| c.state == CellState::Pending)
-            .count() as u32;
+        let pending = (0..self.cells.len()).filter(|&i| self.to_test(i)).count() as u32;
         let config = self.running_config();
         let per_point = config.settle_s + config.measure_s + APPLY_ESTIMATE_S;
         pending * per_point + current_left_s
@@ -1374,7 +1622,7 @@ pub const CELL_FIELDS: [&str; 14] = [
 
 /// Bytes the JSON of a test takes, at most: for a buffer sized once.
 pub fn json_capacity(cells: usize) -> usize {
-    1600 + cells * 112
+    2000 + cells * 112
 }
 
 /// Writes `fields` as members, each value with its decimals, `null` when not finite.
@@ -1400,8 +1648,8 @@ fn write_limits<W: Write>(j: &mut JsonWriter<W>, l: &Limits) {
     j.end_object();
 }
 
-fn write_cell<W: Write>(j: &mut JsonWriter<W>, c: &Cell) {
-    j.begin_array().str(c.state.as_str());
+fn write_cell<W: Write>(j: &mut JsonWriter<W>, c: &Cell, state: CellState) {
+    j.begin_array().str(state.as_str());
     if c.reason == Reason::None {
         j.null();
     } else {
@@ -1518,10 +1766,27 @@ pub fn write_json<W: Write>(
             j.str(name);
         }
         j.end_array().key("cells").begin_array();
-        for cell in run.grid() {
-            write_cell(j, cell);
+        for (i, cell) in run.grid().iter().enumerate() {
+            // points the test had left are not tested with those measured again
+            let left_out = run.retest.is_some() && !run.to_test(i);
+            let state = match cell.state {
+                CellState::Pending if left_out => CellState::Skipped,
+                state => state,
+            };
+            write_cell(j, cell, state);
         }
-        j.end_array();
+        // the core voltages whose higher frequencies, and the frequencies whose higher core
+        // voltages, an extension leaves untested
+        j.end_array().key("ended").begin_object();
+        j.key("voltages").begin_array();
+        for v in (0..c.voltages.len()).filter(|&v| run.voltage_ended(v)) {
+            j.num(v);
+        }
+        j.end_array().key("frequencies").begin_array();
+        for f in (0..c.frequencies.len()).filter(|&f| run.frequency_ended(f)) {
+            j.num(f);
+        }
+        j.end_array().end_object();
     }
     j.key("defaults").begin_object();
     for (key, value) in [
@@ -1581,10 +1846,10 @@ pub fn write_json<W: Write>(
 // ---- storage
 
 /// The first bytes of a stored test, and its format's version: 2 adds the fan to each cell, 3
-/// the least hashrate to the limits; a test stored by version 1 is still read, its fan unknown,
-/// and one by version 1 or 2 without a least hashrate.
+/// the least hashrate to the limits, 4 keeps the state alone of a point not tested; a test stored
+/// by version 1 is still read, its fan unknown, and one by version 1 or 2 without a least hashrate.
 const MAGIC: [u8; 2] = *b"AT";
-const VERSION: u8 = 3;
+const VERSION: u8 = 4;
 /// A stored measurement that is unknown.
 const NONE_U16: u16 = u16::MAX;
 
@@ -1622,8 +1887,14 @@ fn unscaled_opt(v: u16, scale: f32) -> Option<f32> {
     (v != NONE_U16).then(|| f32::from(v) / scale)
 }
 
-/// Bytes a stored cell takes.
+/// Bytes a stored cell takes, and one not tested.
 pub const STORED_CELL: usize = 30;
+pub const STORED_UNTESTED: usize = 1;
+
+/// Whether a cell in `state` has nothing else to store.
+fn untested(state: CellState) -> bool {
+    matches!(state, CellState::Pending | CellState::Skipped)
+}
 
 impl Run {
     /// The test in a compact binary form, to keep across restarts.
@@ -1636,7 +1907,12 @@ impl Run {
             let before = &self.retest.as_ref()?.before;
             before.iter().find(|(j, _)| *j == i).map(|(_, cell)| cell)
         };
-        let mut out = AllocVec::with_capacity(64 + cells.len() * STORED_CELL);
+        let stored = cells.iter().enumerate();
+        let bytes = stored.map(|(i, cell)| match had(i).unwrap_or(cell).state {
+            state if untested(state) => STORED_UNTESTED,
+            _ => STORED_CELL,
+        });
+        let mut out = AllocVec::with_capacity(28 + 4 * MAX_STEPS + bytes.sum::<usize>());
         out.extend_from_slice(&MAGIC);
         out.push(VERSION);
         out.push(end.map_or(0, |e| e as u8));
@@ -1659,6 +1935,9 @@ impl Run {
         for (i, cell) in cells.iter().enumerate() {
             let cell = had(i).unwrap_or(cell);
             out.push(cell.state as u8);
+            if untested(cell.state) {
+                continue;
+            }
             out.push(cell.reason as u8);
             put16(&mut out, cell.measured_s);
             let hashrate = cell.hashrate_ghs * 100.0;
@@ -1684,7 +1963,7 @@ impl Run {
     }
 
     /// A test from [`Run::encode`]'s bytes; `None` when they are not one.
-    pub fn decode(bytes: &[u8]) -> Option<Self> {
+    pub fn decode(bytes: &[u8], make: MakeCells) -> Option<Self> {
         let mut r = Reader(bytes);
         if r.take(2)? != MAGIC {
             return None;
@@ -1732,10 +2011,14 @@ impl Run {
             measure_s,
             limits,
         };
-        let mut run = Run::new(config, before_mv, before_mhz);
+        let mut run = Run::new(config, before_mv, before_mhz, make);
         run.end = end;
-        for cell in &mut run.cells[..nv * nf] {
+        for cell in run.cells.iter_mut() {
             let state = CellState::from_u8(r.u8()?)?;
+            if version >= 4 && untested(state) {
+                cell.state = state;
+                continue;
+            }
             let reason = Reason::from_u8(r.u8()?);
             let measured_s = r.u16()?;
             let hashrate = r.u32()?;

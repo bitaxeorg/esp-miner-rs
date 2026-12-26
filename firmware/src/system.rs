@@ -294,6 +294,14 @@ pub fn zeroed_external_bytes(length: usize) -> Option<alloc::boxed::Box<[u8]>> {
     zeroed(length, false)
 }
 
+/// An empty string with room for `capacity` bytes, in the PSRAM's part of the heap when there is
+/// one: for a large document, which does not grow past it.
+pub fn string_external(capacity: usize) -> alloc::string::String {
+    let mut bytes = zeroed_bytes(capacity).map_or_else(alloc::vec::Vec::new, Into::into);
+    bytes.clear();
+    alloc::string::String::from_utf8(bytes).unwrap_or_default()
+}
+
 /// The free bytes of the heap's PSRAM part.
 pub fn free_external_heap() -> usize {
     esp_alloc::HEAP.free_caps(external())
