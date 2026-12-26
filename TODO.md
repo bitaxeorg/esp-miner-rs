@@ -3,17 +3,41 @@
 ## ESP-Miner: what changed on its `master` since the compatibility commit
 
 esp-miner-rs follows ESP-Miner `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4;
-the `ESP-Miner compatibility` line of `CHANGELOG.md`). Checked on 2026-12-14 up to `89638f3`
-(2026-12-11, 50 commits, none released yet: the next release is v2.16.0):
+the `ESP-Miner compatibility` line of `CHANGELOG.md`). Checked on 2026-12-26 up to `9e635c8`
+(2026-12-23, 54 commits since the compatibility commit; `v2.16.0rc0`, tagged on 2026-12-17 on
+`9024420`, holds all but the last two, #2186 and #2179; the last release is still v2.15.4):
 
 - **Pool order** (#2062): the slots are the priority, slot 0 the primary and slot 1 the fallback;
   `prim_idx`/`sec_idx` are migrated at boot (the pools reordered) and erased, and the API has no
   `primaryPoolIndex`/`secondaryPoolIndex` any more (AxeOS moves pool cards up and down). A board
   coming from it reads no index here, so 0 and 1: the same order. esp-miner-rs still writes and
   serves the indexes, which ESP-Miner then migrates.
+- **Password** (#1750): `PATCH` `axeosPassword` (64 characters at most, empty turns it off) and
+  `authReadRequired`, kept in the NVS as `axeospassword` (the SHA-256 of the password in hex, no
+  salt) and `authreadreq`; `/api/system/info` gives `authEnabled` and `authReadRequired` (0 or
+  1). With a password, every request but `GET` needs HTTP Basic (any user name), and `GET`, the
+  pages and the WebSockets too with `authReadRequired` (a WebSocket also takes `?auth=<base64 of
+  user:password>`); not `OPTIONS`, nor anything while the access point is on by the button.
+  A 401 has no `WWW-Authenticate` for a request with `X-Requested-With: XMLHttpRequest`, and the
+  preflight allows `Authorization` and `X-Requested-With`. To port, since without it:
+  - a board coming from ESP-Miner with a password is open to the whole LAN here, without a word;
+  - AxeOS's `www.bin` on esp-miner-rs saves a password (unknown settings are ignored, 200) and
+    shows it as on, though nothing is protected;
+  - the swarm page cannot restart, identify or edit a device with a password (401, no prompt),
+    and a scan does not find one with `authReadRequired`.
 - **`/api/system/info`**: `display` from the board on i80 displays (`asicDifficulty`,
-  #2036, esp-miner-rs already served).
-- **NVS**: `boardmodel`, a board model given by hand (#2069).
+  #2036, esp-miner-rs already served); `mining_fault`, empty or why the chips mine badly (#2179,
+  below), an error on AxeOS's dashboard.
+- **NVS**: `boardmodel`, a board model given by hand (#2069); the password's two keys (#1750).
+- **Narrow or sparse version masks** (#2179, issues #2176 and #2137): the small cores of a core
+  share the versions by bits of the mask that must be adjacent, 4 on the BM1368, BM1370 and
+  BM1373 (this one not measured), 3 on the BM1366; with fewer the chips find each nonce 2 to 16
+  times (duplicate shares).
+  ESP-Miner gives the chips the longest run of adjacent bits of the pool's mask, rolls the others
+  in software, takes the job interval from that run, and sets `mining_fault` when no run is long
+  enough. esp-miner-rs gives the chips the pool's mask as it is (`asic::send_work`,
+  `rolled_versions`), so it has the fault; not with the usual `1fffe000`. The BM1397's midstates
+  take any 2 bits, here as there.
 - **Chips** (for `re/FINDINGS.md` and bm13xx-rs as much as here): BM1373 small cores 6904
   (#2140), its hash counting number computed (#2113), BM1397/BM1373 core ids decoded whole
   (#2139), bulk register reads kept while responses resynchronize (#2021), job rolling and
@@ -21,7 +45,9 @@ the `ESP-Miner compatibility` line of `CHANGELOG.md`). Checked on 2026-12-14 up 
 - **Stratum**: large SV2 coinbases (#2107), coinbases with very many payouts streamed (#2088);
   BIP 320 rolled version masking (#2041) and SV2 certificate dates against an NTP clock (#2061),
   esp-miner-rs already did; SV2 broadcasts to group channel 0 accepted (#2168), as esp-miner-rs
-  (`sv2::Client::ours`).
+  (`sv2::Client::ours`). Pools reached over IPv6 first when they have an AAAA record and the
+  board an address that reaches it, IPv4 after a session without work, then IPv6 again 5 min
+  later (#2105); esp-miner-rs has a link-local address only and asks for A records only.
 - **TLS roots** (#2042): ESP-Miner pins curl's Mozilla store of 2026-10-20 (118 roots) after the
   eMudhra incident (compromised intermediate keys), without `emSign ECC Root CA - G3` and
   `AAA Certificate Services`. Nothing to do: the 15 roots of `firmware/certs/` are all in that
@@ -29,7 +55,8 @@ the `ESP-Miner compatibility` line of `CHANGELOG.md`). Checked on 2026-12-14 up 
   `certificates/test/`) all fail `openssl verify` against them, their issuers (AAA Certificate
   Services, emSign Root TLS CA - G3) being no root of ours. The CI moved to ESP-IDF 6.1 (#2175).
 - **Other**: mining stopped when the ASIC temperature sensor stops answering (#2058, as
-  esp-miner-rs since `bb524c8`), SNTP before Wi-Fi for DHCP option 42 (#2134).
+  esp-miner-rs since `bb524c8`), SNTP before Wi-Fi for DHCP option 42 (#2134), a link to
+  SoloPool.eu's page of the miner (#2186; esp-miner-rs has no such links).
 
 ## Display: what still differs from AxeOS
 
