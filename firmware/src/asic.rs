@@ -43,6 +43,7 @@ use miner_core::{
     debug::Report,
     hashrate::{CounterMeter, DomainWatch, HashCounters, HashrateMeter},
     job::{JobBook, MiningJob},
+    line_errors::LineErrors,
     midstate::{self, MAX_MIDSTATES},
     nonce_probe::{self, Probe},
     regdump::{Dump, TxLog, PASSES, RX_MAX},
@@ -119,8 +120,8 @@ const DOMAIN_RESTART_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// When the chain was last restarted for a stopped hash domain, in seconds since the start (0:
 /// never, or not since mining last stopped).
 static DOMAIN_RESTART_S: AtomicU32 = AtomicU32::new(0);
-/// Times the ASIC UART's receive FIFO overflowed.
-static RX_OVERFLOWS: AtomicU32 = AtomicU32::new(0);
+/// Receive errors of the ASIC UART the chain went on after.
+static RX_ERRORS: AtomicU32 = AtomicU32::new(0);
 
 type UartError = <Uart<'static, Async> as embedded_io::ErrorType>::Error;
 type ChainError = bm13xx_chain::Error<UartError, Infallible, Infallible>;
@@ -133,6 +134,8 @@ pub struct AsicUart {
     frames: Option<TxLog>,
     /// The first bytes read, while the debug report's chips mine: the buffer and its length.
     tap: Option<(Box<[u8]>, usize)>,
+    /// The bytes received badly.
+    errors: LineErrors,
 }
 
 impl AsicUart {
@@ -143,6 +146,7 @@ impl AsicUart {
             config,
             frames: None,
             tap: None,
+            errors: LineErrors::default(),
         }
     }
 
@@ -187,7 +191,13 @@ impl embedded_io_async::Read for AsicUart {
             // the driver resets the FIFO: the bytes lost leave a broken frame, which the chain
             // drops, so the chain goes on
             Err(uart::IoError::Rx(uart::RxError::FifoOverflowed)) => {
-                RX_OVERFLOWS.fetch_add(1, Ordering::Relaxed);
+                RX_ERRORS.fetch_add(1, Ordering::Relaxed);
+                return Ok(0);
+            }
+            // a byte received badly (a glitch, a framing error) breaks a frame too
+            Err(uart::IoError::Rx(e)) if self.errors.tolerate(Instant::now().as_millis()) => {
+                RX_ERRORS.fetch_add(1, Ordering::Relaxed);
+                wlog!(Warn, "asic", "receive error from the chips: {:?}", e);
                 return Ok(0);
             }
             Err(e) => return Err(e),
@@ -1314,7 +1324,7 @@ async fn exchange(
     while received < expected {
         match with_deadline(deadline, uart.read(&mut rx[received..expected])).await {
             Ok(Ok(n)) if n > 0 => received += n,
-            // nothing read: the receive FIFO overflowed
+            // nothing read: a receive error
             Ok(Ok(_) | Err(_)) if errors < RECEIVE_ERRORS => errors += 1,
             _ => break,
         }
@@ -1855,9 +1865,9 @@ struct Diag {
     /// When the chips went to difficulty 1, and when the window ends.
     started: Instant,
     deadline: Instant,
-    /// The chain's dropped bytes and the UART's receive overflows at the start.
+    /// The chain's dropped bytes and the UART's receive errors at the start.
     dropped: usize,
-    overflows: u32,
+    line_errors: u32,
     stage: DiagStage,
 }
 
@@ -1947,7 +1957,7 @@ async fn start_diagnosis(
         duration_s: seconds,
         nonces: 0,
     }));
-    let overflows = RX_OVERFLOWS.load(Ordering::Relaxed);
+    let line_errors = RX_ERRORS.load(Ordering::Relaxed);
     let core_count = model.core_count();
     let domains = model.hash_domain_counter_regs().len().max(1);
     let chips = chain.asic_cnt;
@@ -2000,7 +2010,7 @@ async fn start_diagnosis(
         started,
         deadline: started + Duration::from_secs(u64::from(seconds)),
         dropped: chain.rx_dropped_bytes(),
-        overflows,
+        line_errors,
         stage: DiagStage::Counting,
     };
     cores::set_progress(Some(diag.progress(DiagPhase::Counting)));
@@ -2051,9 +2061,9 @@ async fn end_diagnosis(
         }
     }
     d.dropped_bytes = chain.rx_dropped_bytes().saturating_sub(diag.dropped) as u32;
-    d.rx_errors += RX_OVERFLOWS
+    d.rx_errors += RX_ERRORS
         .load(Ordering::Relaxed)
-        .wrapping_sub(diag.overflows);
+        .wrapping_sub(diag.line_errors);
     Ok(())
 }
 

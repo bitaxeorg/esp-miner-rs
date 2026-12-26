@@ -28,6 +28,7 @@ pub mod json;
 pub mod json_diff;
 pub mod json_read;
 mod json_text;
+pub mod line_errors;
 pub mod mdns;
 pub mod midstate;
 pub mod nerdos;

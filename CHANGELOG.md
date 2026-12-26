@@ -29,6 +29,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   frequency rises, which pools refused as duplicate shares.
 - Core Diagnosis: a chip whose cores' first answers are all lost is read again, where it was shown as
   not answering.
+- A byte received badly from the chips no longer brings the whole chain up again: its frame is
+  dropped, unless more than ten errors come in ten seconds.
 
 ## 0.11.0 - 2026-12-18
 
