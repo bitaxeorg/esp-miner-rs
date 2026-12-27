@@ -1,6 +1,5 @@
-//! The board of the selected feature, for the firmware. `bitaxe-<number>` and `nerdaxe-<number>`
-//! name a board by its number, `nerdqaxe-plus`, `nerdqaxe-plus-plus` and `devkit` one that has
-//! none. `BOARD_VERSION`, its number, empty without one; `BOARD_SUFFIX`, the number after a space,
+//! The board of the selected feature, for the firmware. `bitaxe-<number>` names a board by its
+//! number; the NerdAxe and NerdQAxe boards and `devkit` have none. `BOARD_VERSION`, its number, empty without one; `BOARD_SUFFIX`, the number after a space,
 //! to follow a name; `BOARD_NAME`, its model as the API names it; `BOARD_BRAND`, `Bitaxe`,
 //! `NerdAxe` or `NerdQAxe`; `BOARD_TITLE`, brand and family for people; `BOARD_PREFIX`, its default
 //! hostname; `BOARD_IMAGE`, the feature, which names its firmware file in a release. And the web
@@ -18,8 +17,11 @@ const WEB_ASSETS: [&str; 5] = [
 ];
 
 /// The boards without a number: the feature, the default hostname and the model.
-const UNNUMBERED: [(&str, &str, &str); 3] = [
+const UNNUMBERED: [(&str, &str, &str); 6] = [
     ("devkit", "bitaxe", "DevKit"),
+    ("nerdaxe", "nerdaxe", "NerdAxe"),
+    ("nerdaxe-gamma", "nerdaxe", "NerdAxeGamma"),
+    ("nerdaxe-gaia", "nerdaxe", "NerdAxeGaia"),
     ("nerdqaxe-plus", "nerdqaxe", "NerdQAxe+"),
     ("nerdqaxe-plus-plus", "nerdqaxe", "NerdQAxe++"),
 ];
@@ -38,29 +40,23 @@ fn main() {
     // in the assets' addresses, so that browsers load them again once they change
     println!("cargo:rustc-env=WEB_ASSETS_VERSION={:08x}", crc32(&all));
 
-    let (prefix, version) = std::env::vars()
-        .filter_map(|(key, _)| {
-            ["bitaxe", "nerdaxe"].into_iter().find_map(|prefix| {
-                key.strip_prefix(&format!("CARGO_FEATURE_{}_", prefix.to_uppercase()))
-                    .filter(|rest| rest.chars().all(|c| c.is_ascii_digit()))
-                    .map(|number| (prefix, number.to_owned()))
-            })
+    let version = env::vars()
+        .find_map(|(key, _)| {
+            key.strip_prefix("CARGO_FEATURE_BITAXE_")
+                .filter(|rest| rest.chars().all(|c| c.is_ascii_digit()))
+                .map(str::to_owned)
         })
-        .next()
-        .unwrap_or(("bitaxe", String::new()));
+        .unwrap_or_default();
     let unnumbered = UNNUMBERED.into_iter().find(|(feature, ..)| {
         let key = feature.to_uppercase().replace('-', "_");
         env::var_os(format!("CARGO_FEATURE_{key}")).is_some()
     });
     let (image, prefix) = match unnumbered {
         Some((feature, prefix, _)) => (feature.to_owned(), prefix),
-        None => (format!("{prefix}-{version}"), prefix),
+        None => (format!("bitaxe-{version}"), "bitaxe"),
     };
     let name = match version.parse::<u32>().unwrap_or(0) {
         _ if unnumbered.is_some() => unnumbered.map_or("", |(.., name)| name),
-        5204 => "NerdAxe",
-        5601 => "NerdAxeGamma",
-        6201 => "NerdAxeGaia",
         100..=199 => "Max",
         200..=299 => "Ultra",
         300..=399 => "Hex",

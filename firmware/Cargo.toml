@@ -187,9 +187,9 @@ bitaxe-1300 = [
     "tls",
     "vcore-tps546",
 ]
-# The NerdAxe boards, on a LilyGO T-Display-S3: 5000 plus the number of the Bitaxe each is closest
-# to (the Ultra 204, the Gamma 601, and the NajaDuo 1201's chip for the Gaia).
-nerdaxe-5204 = [
+# The NerdAxe boards, on a LilyGO T-Display-S3, which have no number: the NerdAxe (revision 1.0.2),
+# the NerdAxe Gamma (2.3) and the NerdAxe Gaia (1.2).
+nerdaxe = [
     "asic-bm1366",
     "asic-temp-internal",
     "ble",
@@ -200,7 +200,7 @@ nerdaxe-5204 = [
     "tls",
     "vcore-dac",
 ]
-nerdaxe-5601 = [
+nerdaxe-gamma = [
     "asic-bm1370",
     "ble",
     "datum",
@@ -210,7 +210,7 @@ nerdaxe-5601 = [
     "tls",
     "vcore-tps546",
 ]
-nerdaxe-6201 = [
+nerdaxe-gaia = [
     "asic-bm1372",
     "asic-enable",
     "ble",
@@ -258,9 +258,6 @@ bitaxe-supra-hex = ["bitaxe-702"]
 bitaxe-gamma-turbo = ["bitaxe-801"]
 bitaxe-naja-duo = ["bitaxe-1201"]
 bitaxe-gamma-hex = ["bitaxe-1300"]
-nerdaxe = ["nerdaxe-5204"]
-nerdaxe-gamma = ["nerdaxe-5601"]
-nerdaxe-gaia = ["nerdaxe-6201"]
 # Board parts, enabled by the board features above, not meant to be selected directly.
 asic-bm1366 = ["dep:bm1366"]
 asic-bm1368 = ["dep:bm1368"]

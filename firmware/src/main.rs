@@ -250,13 +250,13 @@ async fn main(spawner: Spawner) -> ! {
         #[cfg(feature = "vcore-tps546")]
         let vcore = Some(vcore::Vcore::new(
             I2cDevice::new(i2c_bus),
-            #[cfg(all(feature = "asic-enable", not(feature = "nerdaxe-6201")))]
+            #[cfg(all(feature = "asic-enable", not(feature = "nerdaxe-gaia")))]
             Some(Output::new(
                 peripherals.GPIO10,
                 Level::Low,
                 OutputConfig::default(),
             )),
-            #[cfg(feature = "nerdaxe-6201")]
+            #[cfg(feature = "nerdaxe-gaia")]
             Some(Output::new(
                 peripherals.GPIO12,
                 Level::Low,

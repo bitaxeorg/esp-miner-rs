@@ -48,9 +48,9 @@ jobs:
           - bitaxe-801
           - bitaxe-1201
           - bitaxe-1300
-          - nerdaxe-5204
-          - nerdaxe-5601
-          - nerdaxe-6201
+          - nerdaxe
+          - nerdaxe-gamma
+          - nerdaxe-gaia
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -215,7 +215,7 @@ jobs:
             echo "CHANGELOG.md has no section \"## $version - <date>\" or it is empty"
             exit 1
           fi
-          printf '\n**Install**: one image per board, `esp-miner-rs-bitaxe-<number>.bin` or `esp-miner-rs-nerdaxe-<number>.bin`. Rename it first: `esp-miner.bin` from ESP-Miner, `esp-miner-<model>.bin` from NerdOS (`esp-miner-NerdAxeGamma.bin`), the only names their update pages take ([Install](%s/%s#install)).\n' \
+          printf '\n**Install**: one image per board, `esp-miner-rs-bitaxe-<number>.bin`, or `esp-miner-rs-nerdaxe.bin`, `esp-miner-rs-nerdaxe-gamma.bin` and `esp-miner-rs-nerdaxe-gaia.bin`. Rename it first: `esp-miner.bin` from ESP-Miner, `esp-miner-<model>.bin` from NerdOS (`esp-miner-NerdAxeGamma.bin`), the only names their update pages take ([Install](%s/%s#install)).\n' \
             "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" >> notes.md
           previous=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
           if [ -n "$previous" ]; then

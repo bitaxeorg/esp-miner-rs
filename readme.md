@@ -5,7 +5,7 @@
 ESP-Miner-rs is a `#[no_std]` Rust Bitcoin miner firmware for the ESP32-S3 of the Bitaxe boards,
 built on [esp-hal] and [embassy].
 
-| Board | Board numbers | Name feature | ASIC | Core regulator | Fan and ASIC temperature |
+| Board | Board numbers, or revision | Name feature | ASIC | Core regulator | Fan and ASIC temperature |
 |---|---|---|---|---|---|
 | [BitaxeMax] | `102` (v2.2) | `bitaxe-max` | 1 × BM1397 | TPS40305 + DS4432 DAC, INA260 | EMC2101 |
 | [BitaxeUltra] | `201`, `202`, `204`, `205` | | 1 × BM1366 | TPS40305 + DS4432 DAC, INA260 | EMC2101 (internal sensor) |
@@ -19,15 +19,14 @@ built on [esp-hal] and [embassy].
 | [BitaxeGammaTurbo] | `801` | `bitaxe-gamma-turbo` | 2 × BM1370 | 2-phase TPS546, 12 V | EMC2103 |
 | [BitaxeNajaDuo] | `1201` | `bitaxe-naja-duo` | 2 × BM1373 in series | 2-phase TPS546, 12 V | EMC2103 |
 | [BitaxeGammaHex] | `1300` | `bitaxe-gamma-hex` | 6 × BM1370 in 2 domains | 4-phase TPS546, 12 V | EMC2103 |
-| [NerdAxe] | `5204` | `nerdaxe` | 1 × BM1366 | TPS40305 + DS4432 DAC, INA260 | EMC2101 (internal sensor) |
-| [NerdAxe Gamma][NerdAxeGamma] | `5601` | `nerdaxe-gamma` | 1 × BM1370 | TPS546 | EMC2101 |
-| [NerdAxe Gaia][NerdAxeGaia] | `6201` | `nerdaxe-gaia` | 1 × BM1373 | TPS546, 12 V | EMC2101 |
-| [NerdQAxe+][NerdQAxe] | none | `nerdqaxe-plus` | 4 × BM1368 | 2-phase TPS53647, 12 V | EMC2302 (2 fans), TMP1075 |
-| [NerdQAxe++][NerdQAxe] (up to rev 6) | none | `nerdqaxe-plus-plus` | 4 × BM1370 | 3-phase TPS53647, 12 V | EMC2302 (2 fans), TMP1075 |
+| [NerdAxe] | rev 1.0.2 | `nerdaxe` | 1 × BM1366 | TPS40305 + DS4432 DAC, INA260 | EMC2101 (internal sensor) |
+| [NerdAxe Gamma][NerdAxeGamma] | rev 2.3 | `nerdaxe-gamma` | 1 × BM1370 | TPS546 | EMC2101 |
+| [NerdAxe Gaia][NerdAxeGaia] | rev 1.2 | `nerdaxe-gaia` | 1 × BM1373 | TPS546, 12 V | EMC2101 |
+| [NerdQAxe+][NerdQAxe] | rev 5.0 | `nerdqaxe-plus` | 4 × BM1368 | 2-phase TPS53647, 12 V | EMC2302 (2 fans), TMP1075 |
+| [NerdQAxe++][NerdQAxe] | rev 5.1.2, up to rev 6 | `nerdqaxe-plus-plus` | 4 × BM1370 | 3-phase TPS53647, 12 V | EMC2302 (2 fans), TMP1075 |
 
-The NerdAxe boards, BitMaker's, carry a LilyGO T-Display-S3 and its colour display; their number is
-5000 plus that of the Bitaxe each is closest to (the Ultra 204, the Gamma 601, the NajaDuo 1201's
-chip). The NerdQAxe boards, shufps's, carry the same module and have no number, only their name; the
+The NerdAxe boards, BitMaker's, and the NerdQAxe boards, shufps's, carry a LilyGO T-Display-S3 and its
+colour display. They have no number, only their name and the revision printed on the board. The
 revision 7 of the NerdQAxe++, with a TPS546 and its chips in two domains, is not supported: the
 firmware leaves its chips unpowered and says so. None of them has run on hardware yet.
 
@@ -105,9 +104,9 @@ This is a proof of concept:
 ## Install
 
 Each [release][releases] has one app image per board, `esp-miner-rs-bitaxe-<number>.bin`, after
-the number printed on the board (`esp-miner-rs-bitaxe-601.bin` for a Gamma 601), or
-`esp-miner-rs-nerdaxe-<number>.bin` for a NerdAxe (see the table above). The web interface is in
-the image: there is no `www.bin` to upload.
+the number printed on the board (`esp-miner-rs-bitaxe-601.bin` for a Gamma 601), or after the name of
+a NerdAxe (`esp-miner-rs-nerdaxe.bin`, `esp-miner-rs-nerdaxe-gamma.bin`,
+`esp-miner-rs-nerdaxe-gaia.bin`). The web interface is in the image: there is no `www.bin` to upload.
 
 - From ESP-Miner: rename the image to `esp-miner.bin`, then upload it as the firmware on the update
   page of AxeOS, which refuses a file of any other name (every version of it). The board keeps
@@ -221,9 +220,10 @@ network page changes them. Without them, set the WiFi up from the access point.
 
 ### CI builds
 
-CI builds every board number and keeps its firmware as the artifact `esp-miner-rs-bitaxe-<number>`:
-the ELF, for probe-rs or espflash, and the app image `.bin`, for the update page. These builds have
-no WiFi credentials: they start the setup access point.
+CI builds every board number and the NerdAxe boards, and keeps each firmware as an artifact named as
+its feature (`esp-miner-rs-bitaxe-601`, `esp-miner-rs-nerdaxe-gamma`): the ELF, for probe-rs or
+espflash, and the app image `.bin`, for the update page. These builds have no WiFi credentials: they
+start the setup access point.
 
 ## Changelog
 

@@ -20,6 +20,10 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
 - New boards, to build from the source until they have run on hardware: the NerdQAxe+ and the
   NerdQAxe++ up to its revision 6. They take NerdOS's settings at their first start, as the NerdAxe
   boards do.
+- The NerdAxe boards go by their name alone, without the numbers 5204, 5601 and 6201 this firmware
+  gave them: their images are `esp-miner-rs-nerdaxe.bin`, `esp-miner-rs-nerdaxe-gamma.bin` and
+  `esp-miner-rs-nerdaxe-gaia.bin`, and their `boardVersion` is empty. A NerdAxe on an earlier version
+  does not find its new image by itself: upload it once on its update page.
 
 ## 0.12.1 - 2026-12-27
 
