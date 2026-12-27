@@ -17,6 +17,12 @@ and the clients of the API (AxeOS, the swarm, apps) work with both.
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
 
+- A board set above 787.5 MHz now really runs at that frequency, where its chips stayed at
+  787.5 MHz. At the same settings it draws and heats more than before: check its core voltage and
+  its cooling before updating. Below 787.5 MHz, a change of frequency could stop a little short too
+  (517.5 MHz for 525). A frequency the chips cannot make gives the closest one they can (941.67 MHz
+  for 940).
+
 ## 0.12.0 - 2026-12-26
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).

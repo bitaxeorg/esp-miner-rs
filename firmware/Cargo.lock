@@ -296,9 +296,9 @@ dependencies = [
 
 [[package]]
 name = "bm13xx-asic"
-version = "0.6.2"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d800229edf7f875fda324b24c73b760d257ea2d5eeedbffc39840f7d31bd8f2"
+checksum = "e63773603e27d08b564042b558e0fe1fc43a8c481fbb1f6769a3f426b90ed999"
 dependencies = [
  "bm13xx-protocol",
  "defmt 1.2.0",
