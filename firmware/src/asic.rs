@@ -15,7 +15,7 @@ use bm13xx_asic::{
     register::{
         AutoWorkCfg, ChipIdentification, CoreRegisterControl, PLL1Parameter, Register, TicketMask,
     },
-    Asic, CmdDelay,
+    Asic,
 };
 use bm13xx_chain::{
     Baud, Chain, HashFreqRamp, Sensor, SensorRead, HASHES_PER_COUNT, MAX_HASH_DOMAINS,
@@ -316,14 +316,6 @@ impl Ramp {
             next: Instant::now(),
         }
     }
-}
-
-/// The frame that has every chip of `chain` roll the version bits of `mask`: the last of the
-/// sequence, the one before being the hash counting number, which the chain keeps.
-fn version_mask_step(mask: u32, chain: &AsicChain<'_, '_, '_>) -> Option<CmdDelay> {
-    let mut model = board::Asic::default();
-    let (asics, interval) = (chain.asic_cnt, chain.asic_addr_interval);
-    core::iter::from_fn(|| model.set_version_rolling_next(mask, asics, interval)).last()
 }
 
 /// The versions the chips hash a job of `mask` with: those of the mask's bits they roll, or, for
@@ -2458,10 +2450,7 @@ async fn send_work(
         let mask = job.version_mask & VERSION_MASK_REQUEST;
         if mask != *chip_mask {
             wlog!(Info, "asic", "version mask {:#010x}", mask);
-            if let Some(step) = version_mask_step(mask, chain) {
-                shared.send(&step.cmd).await?;
-                Timer::after_millis(u64::from(step.delay_ms)).await;
-            }
+            chain.enable_version_rolling(mask).await?;
             *chip_mask = mask;
         }
         chain
