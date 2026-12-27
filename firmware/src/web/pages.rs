@@ -471,13 +471,13 @@ pub async fn home_live() -> Reply {
     if vin > 0.0 && vin < nominal * 0.949 {
         out.push_str("<div class='danger-text'>Danger: Low Voltage</div>");
     }
-    let max_freq = s.frequency_mhz.max(800.0);
+    let max_freq = s.actual_frequency_mhz.max(800.0);
     let _ = write!(
         out,
         "</div><div class='meter'><div class='meter-head'><span>ASIC Frequency</span><span>{} MHz</span></div>",
-        s.frequency_mhz
+        s.actual_frequency_mhz
     );
-    bar(&mut out, s.frequency_mhz / max_freq);
+    bar(&mut out, s.actual_frequency_mhz / max_freq);
     let vcore = s.vcore_v.unwrap_or(0.0);
     let _ = write!(
         out,

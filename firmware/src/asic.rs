@@ -294,6 +294,11 @@ fn hertz(mhz: f32) -> HertzU64 {
     HertzU64::kHz((mhz * 1000.0) as u64)
 }
 
+/// The frequency the PLL of the chips of `chain` makes, in MHz.
+fn actual_mhz(chain: &AsicChain<'_, '_, '_>) -> f32 {
+    chain.asic().hash_freq().to_raw() as f32 / 1e6
+}
+
 /// A frequency change while mining, run by the chain one step at a time, the chain mining
 /// meanwhile. At the new frequency, the chips' difficulty follows the new hashrate.
 struct Ramp {
@@ -1338,11 +1343,12 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
     wlog!(Info, "asic", "ASIC difficulty {}", difficulty);
     configure(&mut chain, frequency, difficulty).await?;
     let mut expected = chain.theoretical_hashrate_ghs() as f32;
+    let actual = actual_mhz(&chain);
     wlog!(
         Info,
         "asic",
         "mining at {} MHz, {} GH/s expected, a new job every {} ms",
-        frequency,
+        actual,
         expected,
         job_interval(expected, VERSION_MASK_REQUEST, &chain).as_millis()
     );
@@ -1352,6 +1358,7 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
         s.expected_hashrate_ghs = expected;
         s.asic_count = asics;
         s.frequency_mhz = frequency;
+        s.actual_frequency_mhz = actual;
     });
     CHIPS_RUNNING.store(true, Ordering::Relaxed);
 
@@ -1551,9 +1558,9 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
             } else {
                 frequency = r.target;
                 counting_frequency = frequency;
-                let reached = chain.asic().hash_freq().to_kHz() as f32 / 1000.0;
+                let actual = actual_mhz(&chain);
                 ramp = None;
-                let difficulty = difficulty_for(reached, chain.asic_cnt);
+                let difficulty = difficulty_for(actual, chain.asic_cnt);
                 let before = asic_difficulty_now();
                 if difficulty != before {
                     let mask = TicketMask::from_difficulty(difficulty).val();
@@ -1572,18 +1579,19 @@ async fn run_chain(uart: &mut AsicUart, reset: &mut Output<'static>) -> Result<(
                         raised = Some((difficulty, Instant::now() + RAISE_GRACE));
                     }
                 }
-                expected = hashrate_ghs(reached, chain.asic_cnt);
+                expected = hashrate_ghs(actual, chain.asic_cnt);
                 wlog!(
                     Info,
                     "asic",
                     "mining at {} MHz, {} GH/s expected, a new job every {} ms",
-                    frequency,
+                    actual,
                     expected,
                     job_interval(expected, chip_mask, &chain).as_millis()
                 );
                 status::update(|s| {
                     s.expected_hashrate_ghs = expected;
                     s.frequency_mhz = frequency;
+                    s.actual_frequency_mhz = actual;
                 });
                 let asked = power::target().1;
                 if asked != frequency {

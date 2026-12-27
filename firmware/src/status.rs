@@ -60,9 +60,11 @@ pub struct Status {
     /// powered (a chain error, a stopped hash domain), since boot.
     pub domain_stops: u32,
     pub chain_restarts: u32,
-    /// Chips found on the chain, and the frequency they run at (MHz).
+    /// Chips found on the chain, the frequency asked for that they run at, and the one their PLL
+    /// makes for it (MHz).
     pub asic_count: u8,
     pub frequency_mhz: f32,
+    pub actual_frequency_mhz: f32,
     /// Why the chain did not come up, until it does.
     pub asic_status: Option<String<128>>,
     /// Hashrate of each chip from its hash counters, over the last reading period.
@@ -171,6 +173,7 @@ impl Status {
             asic_status: None,
             chip_hashrates: Vec::new(),
             frequency_mhz: 0.0,
+            actual_frequency_mhz: 0.0,
             asic_temp_c: f32::NAN,
             chip_temps_c: [f32::NAN; 2],
             vr_temp_c: None,

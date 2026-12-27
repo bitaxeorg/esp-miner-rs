@@ -26,6 +26,8 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   Mining-Dutch, where they stayed pending; a notification with an extra field is no longer dropped.
 - Stratum V1: a line of deeply nested JSON from the pool is dropped, where it could overflow the
   stack and restart the device.
+- The home page and the API (`actualFrequency`) show the frequency the chips really run at
+  (941.6667 MHz), where they showed the one asked for (940 MHz).
 
 ## 0.12.0 - 2026-12-26
 

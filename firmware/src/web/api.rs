@@ -240,7 +240,7 @@ pub async fn info_json() -> String {
         )
         .field_float("vrTemp", opt(s.vr_temp_c))
         .field_float("coreVoltageActual", opt(s.vcore_v) * 1000.0)
-        .field_float("actualFrequency", f64::from(s.frequency_mhz))
+        .field_float("actualFrequency", f64::from(s.actual_frequency_mhz))
         .field_float("expectedHashrate", f64::from(s.expected_hashrate_ghs))
         .field_float("fanspeed", f64::from(s.fan_percent))
         .field_num("fanrpm", s.fan_rpm.unwrap_or(0))
