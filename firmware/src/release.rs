@@ -17,13 +17,7 @@ use crate::{ota, status, system, wlog};
 pub const RELEASES_REPO: &str = "bitaxeorg/esp-miner-rs";
 
 /// This board's firmware file in a release.
-pub const ASSET: &str = concat!(
-    "esp-miner-rs-",
-    env!("BOARD_PREFIX"),
-    "-",
-    env!("BOARD_VERSION"),
-    ".bin"
-);
+pub const ASSET: &str = concat!("esp-miner-rs-", env!("BOARD_IMAGE"), ".bin");
 
 /// A download asked for, until it ends.
 static PENDING: AtomicBool = AtomicBool::new(false);

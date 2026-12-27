@@ -2,7 +2,8 @@
 //!
 //! The chips are powered while mining. Mining stops when paused from the web interface, and on
 //! overheat: then the core power is cut and the fan runs at full speed, and once cooled down the
-//! chips restart 100 mV and 100 MHz lower.
+//! chips restart 100 mV and 100 MHz lower. A core supply that went off by itself is cut too, until
+//! mining is resumed.
 
 use core::cell::Cell;
 
@@ -23,7 +24,7 @@ use crate::{
     asic, board,
     cooling::{self, Cooling, Temps},
     selftest, settings, status,
-    vcore::Vcore,
+    vcore::{Reading, Vcore},
     wlog,
 };
 
@@ -194,7 +195,7 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
     } else {
         State::Paused
     };
-    let mut reading = Default::default();
+    let mut reading = Reading::default();
     let mut periods: u32 = 0;
     let mut unreadable: u32 = 0;
     let mut overheated: u32 = 0;
@@ -248,6 +249,8 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
             reading = vcore.log(temp).await;
         }
         periods = periods.wrapping_add(1);
+        // acted on once: the next start has a reading of its own
+        let supply_cut = reading.cut.take();
         let fan_rpm = cooling.fan_rpm().await;
         let fan2_rpm = cooling.fan2_rpm().await;
         let vr_temp = reading.vr_temp_c;
@@ -297,6 +300,19 @@ pub async fn power_task(mut vcore: Vcore, mut cooling: Cooling) {
                     })
                     .await;
                     state = State::Cooling(Instant::now());
+                } else if let Some(cause) = supply_cut {
+                    // the chips lost their settings, and a new start could trip again
+                    power_off(&mut vcore).await;
+                    wlog!(
+                        Error,
+                        "power",
+                        "{}: core power cut, mining paused until resumed",
+                        cause
+                    );
+                    let mut message = heapless::String::<64>::new();
+                    let _ = message.push_str(cause);
+                    status::update(|s| s.hardware_fault = Some(message));
+                    state = State::Paused;
                 } else if unreadable >= TEMP_UNREADABLE_PERIODS {
                     power_off(&mut vcore).await;
                     wlog!(

@@ -76,10 +76,10 @@ pub(super) async fn session(
     let mut agent = String::<96>::new();
     let _ = write!(
         agent,
-        "esp-miner-rs/{} ({} {}; {})",
+        "esp-miner-rs/{} ({}{}; {})",
         env!("CARGO_PKG_VERSION"),
         env!("BOARD_TITLE"),
-        env!("BOARD_VERSION"),
+        env!("BOARD_SUFFIX"),
         crate::board::ASIC_MODEL
     );
     let register = StratumMessage::RegisterRequest(RegisterRequest {

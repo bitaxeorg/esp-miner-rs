@@ -4,8 +4,8 @@
 //!   (`asic-temp-internal`) or the chip's diode on the external channel.
 //! - `fan-emc2103`: a chip diode on each external channel, with the ideality and beta of
 //!   `board::EMC2103_DIODE` when set, the fan driven by direct setting.
-//! - `fan-emc2302`: two fans on an EMC2302 driven together, the ASIC temperature from two TMP1075
-//!   board sensors plus an offset.
+//! - `fan-emc2302`: two fans on an EMC2302 driven together, the ASIC temperature from one or two
+//!   TMP1075 board sensors plus an offset.
 
 #[cfg(feature = "fan-emc2101")]
 pub use emc2101_fan::Cooling;
@@ -56,29 +56,34 @@ mod emc2302_fan {
     /// The fans of the EMC2302.
     const FANS: [u16; 2] = [1, 2];
 
+    /// The board sensors by the chips.
+    const SENSORS: usize = board::TMP1075_ADDRESSES.len();
+
     pub struct Cooling {
         fans: Emc230x<BusDevice>,
-        sensors: [Tmp1075<BusDevice>; 2],
+        sensors: [Tmp1075<BusDevice>; SENSORS],
     }
 
     impl Cooling {
-        pub fn new(fans: Emc230x<BusDevice>, sensors: [Tmp1075<BusDevice>; 2]) -> Self {
+        pub fn new(fans: Emc230x<BusDevice>, sensors: [Tmp1075<BusDevice>; SENSORS]) -> Self {
             Self { fans, sensors }
         }
 
-        /// Sets the fan outputs to open drain (the driver sets them push-pull) and the fans to
-        /// full speed.
+        /// Sets the fan outputs to open drain, where the board wants them so (the driver sets them
+        /// push-pull), and the fans to full speed.
         pub async fn init(&mut self) {
-            match self.fans.pwm_output_config().await {
-                Ok(mut config) => {
-                    for fan in FANS {
-                        config.open_drain(fan);
+            if !board::EMC2302_PUSH_PULL {
+                match self.fans.pwm_output_config().await {
+                    Ok(mut config) => {
+                        for fan in FANS {
+                            config.open_drain(fan);
+                        }
+                        if let Err(e) = self.fans.set_pwm_output_config(config).await {
+                            error!("fan PWM setup failed: {}", Debug2Format(&e));
+                        }
                     }
-                    if let Err(e) = self.fans.set_pwm_output_config(config).await {
-                        error!("fan PWM setup failed: {}", Debug2Format(&e));
-                    }
+                    Err(e) => error!("reading the fan PWM setup failed: {}", Debug2Format(&e)),
                 }
-                Err(e) => error!("reading the fan PWM setup failed: {}", Debug2Format(&e)),
             }
             let _ = self.set_fan(100).await;
         }
@@ -102,7 +107,7 @@ mod emc2302_fan {
             }
             Temps {
                 chips,
-                hottest: hottest(chips),
+                hottest: hottest(&chips[..SENSORS]),
             }
         }
 
@@ -311,7 +316,7 @@ mod emc2103_fan {
             let chips = [first, second];
             Temps {
                 chips,
-                hottest: hottest(chips),
+                hottest: hottest(&chips),
             }
         }
 
@@ -385,12 +390,12 @@ mod emc2103_fan {
     }
 }
 
-/// The hotter of two temperatures, NaN when one is NaN.
+/// The hottest of the temperatures, NaN when one is NaN.
 #[cfg(any(feature = "fan-emc2103", feature = "fan-emc2302"))]
-fn hottest(chips: [f32; 2]) -> f32 {
+fn hottest(chips: &[f32]) -> f32 {
     if chips.iter().any(|t| t.is_nan()) {
         f32::NAN
     } else {
-        chips[0].max(chips[1])
+        chips.iter().copied().fold(f32::NAN, f32::max)
     }
 }

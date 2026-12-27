@@ -48,7 +48,7 @@ pub(super) async fn session(
     };
     let socket = connect(stack, rx_buf, tx_buf, pool).await?;
     let mut hardware = String::<32>::new();
-    let _ = write!(hardware, "{} {}", env!("BOARD_NAME"), env!("BOARD_VERSION"));
+    let _ = write!(hardware, "{}{}", env!("BOARD_NAME"), env!("BOARD_SUFFIX"));
     let expected_ghs = status::with(|s| s.expected_hashrate_ghs);
     let channel = ChannelType::from_setting(&pool.sv2_channel_type);
     let config = sv2::Config {

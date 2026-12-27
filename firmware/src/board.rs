@@ -1,7 +1,8 @@
 //! Board variant, selected by exactly one board feature: a Bitaxe by its number (`bitaxe-401`) or
-//! a family name for its latest revision (`bitaxe-supra`), or a NerdAxe (`nerdaxe-5601`, 5000 plus
-//! the number of the Bitaxe it is closest to). The board feature enables the board's parts
-//! (`asic-*`, `vcore-*`, ...), which the code below and the other modules select on.
+//! a family name for its latest revision (`bitaxe-supra`), a NerdAxe (`nerdaxe-5601`, 5000 plus
+//! the number of the Bitaxe it is closest to), or a NerdQAxe, which has no number
+//! (`nerdqaxe-plus`). The board feature enables the board's parts (`asic-*`, `vcore-*`, ...),
+//! which the code below and the other modules select on.
 //!
 //! Pins are the same on every board (see `main`).
 
@@ -30,6 +31,8 @@ const BOARD_FEATURES: usize = cfg!(feature = "bitaxe-102") as usize
     + cfg!(feature = "nerdaxe-5204") as usize
     + cfg!(feature = "nerdaxe-5601") as usize
     + cfg!(feature = "nerdaxe-6201") as usize
+    + cfg!(feature = "nerdqaxe-plus") as usize
+    + cfg!(feature = "nerdqaxe-plus-plus") as usize
     + cfg!(feature = "devkit") as usize;
 const _: () = assert!(
     BOARD_FEATURES == 1,
@@ -39,8 +42,8 @@ const _: () = assert!(
      bitaxe-650, bitaxe-701, bitaxe-702, bitaxe-801, bitaxe-1201, bitaxe-1300) or a family \
      name (bitaxe-max, bitaxe-ultra, bitaxe-hex, bitaxe-supra, bitaxe-gamma, bitaxe-gamma-duo, \
      bitaxe-supra-hex, bitaxe-gamma-turbo, bitaxe-naja-duo, bitaxe-gamma-hex), a NerdAxe \
-     (nerdaxe-5204, nerdaxe-5601, nerdaxe-6201, or nerdaxe, nerdaxe-gamma, nerdaxe-gaia), or devkit \
-     (an ESP32-S3 module alone)"
+     (nerdaxe-5204, nerdaxe-5601, nerdaxe-6201, or nerdaxe, nerdaxe-gamma, nerdaxe-gaia), a \
+     NerdQAxe (nerdqaxe-plus, nerdqaxe-plus-plus), or devkit (an ESP32-S3 module alone)"
 );
 
 /// ASIC driver.
@@ -60,8 +63,10 @@ pub type Asic = bm1372::BM1372;
 pub const VCORE: f32 = 1.4;
 #[cfg(feature = "asic-bm1366")]
 pub const VCORE: f32 = 1.2;
-#[cfg(feature = "asic-bm1368")]
+#[cfg(all(feature = "asic-bm1368", not(feature = "nerdqaxe-plus")))]
 pub const VCORE: f32 = 1.166;
+#[cfg(feature = "nerdqaxe-plus")]
+pub const VCORE: f32 = 1.25;
 #[cfg(all(feature = "asic-bm1370", not(feature = "bitaxe-1300")))]
 pub const VCORE: f32 = 1.15;
 #[cfg(feature = "bitaxe-1300")]
@@ -98,9 +103,15 @@ pub const HASH_FREQ_MHZ: u64 = 485;
 pub const HASH_FREQ_MHZ: u64 = 490;
 #[cfg(all(
     feature = "asic-bm1370",
-    not(any(feature = "bitaxe-650", feature = "bitaxe-1300"))
+    not(any(
+        feature = "bitaxe-650",
+        feature = "bitaxe-1300",
+        feature = "nerdqaxe-plus-plus"
+    ))
 ))]
 pub const HASH_FREQ_MHZ: u64 = 525;
+#[cfg(feature = "nerdqaxe-plus-plus")]
+pub const HASH_FREQ_MHZ: u64 = 600;
 #[cfg(feature = "bitaxe-650")]
 pub const HASH_FREQ_MHZ: u64 = 400;
 #[cfg(feature = "bitaxe-1300")]
@@ -121,9 +132,18 @@ pub const HASH_COUNTERS: bool = cfg!(not(feature = "asic-bm1397"));
 /// The least core voltage (mV) the chips are brought up at, the regulator moving to the settings'
 /// once they run: a BM1397 hashes with the cores its bring-up's core voltage woke (at 1450 mV all
 /// of them, at 1400 mV about three quarters), and keeps them when the voltage is then lowered.
+/// The four chips of a NerdQAxe start at the voltage their board is designed for.
 #[cfg(feature = "asic-bm1397")]
 pub const BRING_UP_MV: Option<u16> = Some(1450);
-#[cfg(not(feature = "asic-bm1397"))]
+#[cfg(feature = "nerdqaxe-plus")]
+pub const BRING_UP_MV: Option<u16> = Some(1250);
+#[cfg(feature = "nerdqaxe-plus-plus")]
+pub const BRING_UP_MV: Option<u16> = Some(1200);
+#[cfg(not(any(
+    feature = "asic-bm1397",
+    feature = "nerdqaxe-plus",
+    feature = "nerdqaxe-plus-plus"
+)))]
 pub const BRING_UP_MV: Option<u16> = None;
 
 /// The core voltages (mV) and frequencies (MHz) an auto-tune may test beyond the settings'
@@ -172,11 +192,20 @@ pub const EMC2101_DIODE: Option<(u8, u8)> = Some((0x24, 0x00));
 ))]
 pub const EMC2101_DIODE: Option<(u8, u8)> = None;
 
-/// I2C addresses of the EMC2302 and of the two TMP1075 board sensors.
-#[cfg(feature = "fan-emc2302")]
+/// I2C addresses of the EMC2302 and of the TMP1075 board sensors by the chips: two, or one on the
+/// NerdQAxe, whose other sensor (0x49) is under the regulator, which measures its own temperature.
+#[cfg(all(feature = "fan-emc2302", not(feature = "vcore-tps53647")))]
 pub const EMC2302_ADDRESS: u8 = 0x2F;
-#[cfg(feature = "fan-emc2302")]
+#[cfg(feature = "vcore-tps53647")]
+pub const EMC2302_ADDRESS: u8 = 0x2E;
+#[cfg(all(feature = "fan-emc2302", not(feature = "vcore-tps53647")))]
 pub const TMP1075_ADDRESSES: [u8; 2] = [0x4A, 0x4B];
+#[cfg(feature = "vcore-tps53647")]
+pub const TMP1075_ADDRESSES: [u8; 1] = [0x48];
+/// Whether the EMC2302 PWM outputs are push-pull (they drive a level translator), instead of open
+/// drain.
+#[cfg(feature = "fan-emc2302")]
+pub const EMC2302_PUSH_PULL: bool = cfg!(feature = "vcore-tps53647");
 /// The ASIC temperature is the hotter TMP1075 board sensor plus this offset.
 #[cfg(feature = "fan-emc2302")]
 pub const TMP1075_OFFSET_C: f32 = 10.0;
@@ -203,7 +232,12 @@ pub const EMC2103_DIODE: Option<(u8, emc2103::BetaCompensation)> =
     feature = "nerdaxe-5601"
 ))]
 pub const ST7789_FLIP: bool = false;
-#[cfg(any(feature = "bitaxe-1300", feature = "nerdaxe-6201"))]
+#[cfg(any(
+    feature = "bitaxe-1300",
+    feature = "nerdaxe-6201",
+    feature = "nerdqaxe-plus",
+    feature = "nerdqaxe-plus-plus"
+))]
 pub const ST7789_FLIP: bool = true;
 
 /// The display, as the settings name it.
@@ -363,6 +397,25 @@ pub const TPS546_SWITCH_FREQ_KHZ: f32 = 400.0;
 #[cfg(all(feature = "vcore-tps546", not(feature = "nerdaxe-6201")))]
 pub const TPS546_SWITCH_FREQ_KHZ: f32 = 650.0;
 
+/// TPS53647 settings: two phases of 30 A for four BM1368.
+#[cfg(feature = "nerdqaxe-plus")]
+pub const TPS53647: crate::vcore::Tps53647Config = crate::vcore::Tps53647Config {
+    phases: crate::vcore::PhaseCount::Two,
+    imax: 60,
+    iout_oc: 55.0,
+    vout_min_mv: 1000,
+    vout_max_mv: 1400,
+};
+/// TPS53647 settings: three phases of 30 A for four BM1370.
+#[cfg(feature = "nerdqaxe-plus-plus")]
+pub const TPS53647: crate::vcore::Tps53647Config = crate::vcore::Tps53647Config {
+    phases: crate::vcore::PhaseCount::Three,
+    imax: 90,
+    iout_oc: 95.0,
+    vout_min_mv: 1000,
+    vout_max_mv: 1400,
+};
+
 /// Power of the rest of the board, added to the TPS546 output power (W).
 #[cfg(any(
     feature = "bitaxe-207",
@@ -496,6 +549,8 @@ pub const ASIC_COUNT: u8 = 2;
     feature = "bitaxe-1300"
 ))]
 pub const ASIC_COUNT: u8 = 6;
+#[cfg(any(feature = "nerdqaxe-plus", feature = "nerdqaxe-plus-plus"))]
+pub const ASIC_COUNT: u8 = 4;
 
 #[cfg(any(
     feature = "bitaxe-102",
@@ -524,8 +579,12 @@ pub const MAX_POWER_W: u16 = 25;
 pub const MAX_POWER_W: u16 = 40;
 #[cfg(any(feature = "bitaxe-801", feature = "bitaxe-1201"))]
 pub const MAX_POWER_W: u16 = 60;
+#[cfg(feature = "nerdqaxe-plus")]
+pub const MAX_POWER_W: u16 = 70;
 #[cfg(any(feature = "bitaxe-302", feature = "bitaxe-303"))]
 pub const MAX_POWER_W: u16 = 90;
+#[cfg(feature = "nerdqaxe-plus-plus")]
+pub const MAX_POWER_W: u16 = 100;
 #[cfg(any(feature = "bitaxe-701", feature = "bitaxe-702"))]
 pub const MAX_POWER_W: u16 = 120;
 #[cfg(feature = "bitaxe-1300")]
@@ -539,7 +598,9 @@ pub const MAX_POWER_W: u16 = 180;
     feature = "bitaxe-801",
     feature = "bitaxe-1201",
     feature = "bitaxe-1300",
-    feature = "nerdaxe-6201"
+    feature = "nerdaxe-6201",
+    feature = "nerdqaxe-plus",
+    feature = "nerdqaxe-plus-plus"
 ))]
 pub const NOMINAL_VOLTAGE_V: u8 = 12;
 #[cfg(not(any(
@@ -550,7 +611,9 @@ pub const NOMINAL_VOLTAGE_V: u8 = 12;
     feature = "bitaxe-801",
     feature = "bitaxe-1201",
     feature = "bitaxe-1300",
-    feature = "nerdaxe-6201"
+    feature = "nerdaxe-6201",
+    feature = "nerdqaxe-plus",
+    feature = "nerdqaxe-plus-plus"
 )))]
 pub const NOMINAL_VOLTAGE_V: u8 = 5;
 
@@ -593,6 +656,8 @@ pub const SWARM_COLOR: &str = "magenta";
     feature = "nerdaxe-6201"
 ))]
 pub const SWARM_COLOR: &str = "#e7cf00";
+#[cfg(any(feature = "nerdqaxe-plus", feature = "nerdqaxe-plus-plus"))]
+pub const SWARM_COLOR: &str = "#e700d8";
 #[cfg(feature = "devkit")]
 pub const SWARM_COLOR: &str = "gray";
 
@@ -632,6 +697,10 @@ pub const POWER_TARGET_W: u16 = 36;
 pub const POWER_TARGET_W: u16 = 50;
 #[cfg(feature = "nerdaxe-6201")]
 pub const POWER_TARGET_W: u16 = 25;
+#[cfg(feature = "nerdqaxe-plus")]
+pub const POWER_TARGET_W: u16 = 55;
+#[cfg(feature = "nerdqaxe-plus-plus")]
+pub const POWER_TARGET_W: u16 = 76;
 #[cfg(feature = "bitaxe-1300")]
 pub const POWER_TARGET_W: u16 = 140;
 #[cfg(feature = "devkit")]
@@ -639,7 +708,9 @@ pub const POWER_TARGET_W: u16 = 0;
 #[cfg(any(
     feature = "bitaxe-801",
     feature = "bitaxe-1201",
-    feature = "nerdaxe-6201"
+    feature = "nerdaxe-6201",
+    feature = "nerdqaxe-plus",
+    feature = "nerdqaxe-plus-plus"
 ))]
 pub const POWER_MARGIN_W: u16 = 10;
 #[cfg(feature = "bitaxe-1300")]
@@ -648,7 +719,9 @@ pub const POWER_MARGIN_W: u16 = 21;
     feature = "bitaxe-801",
     feature = "bitaxe-1201",
     feature = "bitaxe-1300",
-    feature = "nerdaxe-6201"
+    feature = "nerdaxe-6201",
+    feature = "nerdqaxe-plus",
+    feature = "nerdqaxe-plus-plus"
 )))]
 pub const POWER_MARGIN_W: u16 = 3;
 
@@ -681,7 +754,16 @@ pub const VCORE_PHASES: u8 = match TPS546.stack {
     crate::vcore::PhaseCount::ThreePhase => 3,
     crate::vcore::PhaseCount::FourPhase => 4,
 };
-#[cfg(not(feature = "vcore-tps546"))]
+#[cfg(feature = "vcore-tps53647")]
+pub const VCORE_PHASES: u8 = match TPS53647.phases {
+    crate::vcore::PhaseCount::One => 1,
+    crate::vcore::PhaseCount::Two => 2,
+    crate::vcore::PhaseCount::Three => 3,
+    crate::vcore::PhaseCount::Four => 4,
+    crate::vcore::PhaseCount::Five => 5,
+    crate::vcore::PhaseCount::Six => 6,
+};
+#[cfg(feature = "vcore-dac")]
 pub const VCORE_PHASES: u8 = 1;
 
 // The board's values the NVS may replace (`settings::BoardValues`), as a board maker sets them.

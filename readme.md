@@ -22,10 +22,14 @@ built on [esp-hal] and [embassy].
 | [NerdAxe] | `5204` | `nerdaxe` | 1 × BM1366 | TPS40305 + DS4432 DAC, INA260 | EMC2101 (internal sensor) |
 | [NerdAxe Gamma][NerdAxeGamma] | `5601` | `nerdaxe-gamma` | 1 × BM1370 | TPS546 | EMC2101 |
 | [NerdAxe Gaia][NerdAxeGaia] | `6201` | `nerdaxe-gaia` | 1 × BM1373 | TPS546, 12 V | EMC2101 |
+| [NerdQAxe+][NerdQAxe] | none | `nerdqaxe-plus` | 4 × BM1368 | 2-phase TPS53647, 12 V | EMC2302 (2 fans), TMP1075 |
+| [NerdQAxe++][NerdQAxe] (up to rev 6) | none | `nerdqaxe-plus-plus` | 4 × BM1370 | 3-phase TPS53647, 12 V | EMC2302 (2 fans), TMP1075 |
 
 The NerdAxe boards, BitMaker's, carry a LilyGO T-Display-S3 and its colour display; their number is
 5000 plus that of the Bitaxe each is closest to (the Ultra 204, the Gamma 601, the NajaDuo 1201's
-chip). They have not run on hardware yet.
+chip). The NerdQAxe boards, shufps's, carry the same module and have no number, only their name; the
+revision 7 of the NerdQAxe++, with a TPS546 and its chips in two domains, is not supported: the
+firmware leaves its chips unpowered and says so. None of them has run on hardware yet.
 
 ### Status
 
@@ -126,7 +130,8 @@ the image: there is no `www.bin` to upload.
 
 - `firmware/`: the firmware for the ESP32-S3, built from its own directory
   - `board.rs`: the board values, selected by the board feature
-  - `vcore.rs`: the core regulator, a TPS40305 moved by a DS4432 DAC or a TPS546 over PMBus
+  - `vcore.rs`: the core regulator, a TPS40305 moved by a DS4432 DAC, or a TPS546 or a TPS53647
+    over PMBus
   - `cooling.rs`: the fans and the ASIC temperature, on an EMC2101, an EMC2103, or an EMC2302 with
     TMP1075 sensors
   - `power.rs`: powers the chips, pauses and resumes them, follows the core voltage and frequency
@@ -202,10 +207,10 @@ network page changes them. Without them, set the WiFi up from the access point.
 - `just run gamma` to build, flash and run esp-miner-rs on the connected board
 - `just test` to run the `miner-core` tests on the host
 - `just display-assets <ESP-Miner>/main <LVGL>/src/font/lv_font_unscii_16.c` to regenerate the
-  display fonts and images. The title font holds the letters of NerdAxe too: first regenerate
+  display fonts and images. The title font holds the letters of NerdQAxe too: first regenerate
   ESP-Miner's `main/images/fonts/ui_font_AngelWish40.c` (in a copy of its `main/`) with
   `lv_font_conv --bpp 1 --size 40 --font main/images/fonts_originals/AngelWish.ttf --format lvgl
-  --lv-include lvgl.h --symbols BbitaxeNerdA --no-compress --no-prefilter`
+  --lv-include lvgl.h --symbols BbitaxeNerdAQ --no-compress --no-prefilter`
 
 ### Manually
 - `cd firmware`
@@ -261,3 +266,4 @@ License (`firmware/web/htmx.LICENSE`).
 [NerdAxe]:https://github.com/BitMaker-hub/NerdAxe/tree/ultra-500Ghs
 [NerdAxeGamma]:https://github.com/BitMaker-hub/NerdAxe/tree/gamma-1,2Ths
 [NerdAxeGaia]:https://github.com/BitMaker-hub/NerdAxe/tree/gaia-2,4Ths
+[NerdQAxe]:https://github.com/shufps/qaxe

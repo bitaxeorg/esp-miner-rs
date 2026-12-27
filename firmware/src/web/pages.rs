@@ -1006,13 +1006,20 @@ pub async fn system_live() -> Reply {
         out,
         "<table class='rows left'>\
          <tr><td>Device Model</td><td style='color:{}'>{}</td></tr>\
-         <tr><td>Board Version</td><td>{}</td></tr>\
+         {}\
          <tr class='gap'><td>ASIC Type</td><td>{}</td></tr>\
          <tr><td>Uptime</td><td>{}</td></tr>\
          <tr><td>Total Uptime</td><td>{}</td></tr>",
         board::SWARM_COLOR,
         env!("BOARD_NAME"),
-        env!("BOARD_VERSION"),
+        match env!("BOARD_VERSION") {
+            "" => "",
+            _ => concat!(
+                "<tr><td>Board Version</td><td>",
+                env!("BOARD_VERSION"),
+                "</td></tr>"
+            ),
+        },
         asic_type,
         date_ago(uptime, 7, false),
         date_ago(crate::system::total_uptime(), 7, false)

@@ -54,7 +54,7 @@ const DEFAULT_VR_MARGIN_C: f32 = 15.0;
 /// The least input voltage, as a fraction of the nominal one.
 const MIN_INPUT_FRACTION: f32 = 0.9;
 /// The highest regulator current, as a fraction of its overcurrent warning.
-#[cfg(feature = "vcore-tps546")]
+#[cfg(any(feature = "vcore-tps546", feature = "vcore-tps53647"))]
 const MAX_CURRENT_FRACTION: f32 = 0.9;
 
 enum Control {
@@ -77,12 +77,14 @@ static PROGRESS: BlockingMutex<CriticalSectionRawMutex, Cell<Option<Progress>>> 
 
 /// What this board allows a test, and its default test: the core voltages and frequencies the
 /// settings offer (wider bounds where [`board::AUTOTUNE_BOUNDS`] gives them), the chip temperature below the overheat cut, the regulator temperature below
-/// its cut where it is measured, the board's power, and on a TPS546 its current below its
+/// its cut where it is measured, the board's power, and on a PMBus regulator its current below its
 /// overcurrent warning; the input voltage within a tenth of its nominal value.
 pub fn board() -> Board {
     #[cfg(feature = "vcore-tps546")]
     let max_current_a = Some(board::tps546().0.iout_oc_warn * MAX_CURRENT_FRACTION);
-    #[cfg(not(feature = "vcore-tps546"))]
+    #[cfg(feature = "vcore-tps53647")]
+    let max_current_a = Some(board::TPS53647.iout_oc * MAX_CURRENT_FRACTION);
+    #[cfg(feature = "vcore-dac")]
     let max_current_a = None;
     let limits = Limits {
         max_temp_c: thermal::OVERHEAT_C - DEFAULT_TEMP_MARGIN_C,
@@ -98,7 +100,7 @@ pub fn board() -> Board {
         limits,
         thermal::OVERHEAT_C - TEMP_LIMIT_MARGIN_C,
         power::VR_OVERHEAT_C - VR_LIMIT_MARGIN_C,
-        cfg!(feature = "vcore-tps546"),
+        cfg!(not(feature = "vcore-dac")),
     );
     // a test may go beyond the options where the board allows it; its default stays within them
     if let Some(((vlo, vhi), (flo, fhi))) = board::AUTOTUNE_BOUNDS {

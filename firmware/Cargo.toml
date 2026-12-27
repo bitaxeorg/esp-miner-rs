@@ -136,6 +136,7 @@ stratum-local = { version = "0.5.2", default-features = false, features = ["mine
 tmp1075 = { version = "0.2.0", default-features = false, optional = true, features = [
     "async",
 ] }
+tps53647 = { version = "0.1.1", optional = true }
 tps546 = { version = "0.2.0", optional = true }
 
 [build-dependencies]
@@ -220,6 +221,28 @@ nerdaxe-6201 = [
     "tls",
     "vcore-tps546",
 ]
+# The NerdQAxe boards, four chips in parallel, on the same module, which have no number: the
+# NerdQAxe+, and the NerdQAxe++ up to its revision 6.
+nerdqaxe-plus = [
+    "asic-bm1368",
+    "ble",
+    "datum",
+    "display-st7789",
+    "fan-emc2302",
+    "pins-color",
+    "tls",
+    "vcore-tps53647",
+]
+nerdqaxe-plus-plus = [
+    "asic-bm1370",
+    "ble",
+    "datum",
+    "display-st7789",
+    "fan-emc2302",
+    "pins-color",
+    "tls",
+    "vcore-tps53647",
+]
 # An ESP32-S3 module alone (no ASIC, regulator, fan or display): Wi-Fi, web interface, settings,
 # OTA and pool session, for development. Its parts only give the types the web interface uses;
 # none is driven.
@@ -256,7 +279,7 @@ display-oled = ["dep:ssd1306"]
 display-st7789 = []
 fan-emc2101 = ["dep:emc2101"]
 fan-emc2103 = ["dep:emc2103"]
-# Two fans on an EMC2302, the temperature from two TMP1075 board sensors.
+# Two fans on an EMC2302, the temperature from one or two TMP1075 board sensors.
 fan-emc2302 = ["dep:emc230x", "dep:tmp1075"]
 # I2C on SDA GPIO44 / SCL GPIO43 (boards with the colour display) instead of GPIO47 / GPIO48.
 pins-color = []
@@ -264,6 +287,8 @@ pins-color = []
 vcore-dac = ["dep:ds4432", "dep:ina260"]
 # TPS546D24A buck over PMBus.
 vcore-tps546 = ["dep:pmbus-adapter", "dep:smbus-adapter", "dep:tps546"]
+# TPS53647 multi-phase buck over PMBus, its enable on GPIO10 and the chips' LDOs' on GPIO13.
+vcore-tps53647 = ["dep:pmbus-adapter", "dep:smbus-adapter", "dep:tps53647"]
 # Stratum V1 over TLS: about 440 KB of application, more than the 8 MB modules' partitions hold.
 tls = ["dep:embedded-tls", "dep:p256", "dep:p384", "dep:rsa"]
 # DATUM sessions, which keep their block templates in PSRAM.

@@ -265,6 +265,14 @@ async fn main(spawner: Spawner) -> ! {
             #[cfg(not(feature = "asic-enable"))]
             None,
         ));
+        // TPS53647 over PMBus, its enable (PWR_EN, GPIO10) and the one of the chips' LDOs (LDO_EN,
+        // GPIO13) active high, both off until the power task has configured it.
+        #[cfg(feature = "vcore-tps53647")]
+        let vcore = Some(vcore::Vcore::new(
+            I2cDevice::new(i2c_bus),
+            Output::new(peripherals.GPIO10, Level::Low, OutputConfig::default()),
+            Output::new(peripherals.GPIO13, Level::Low, OutputConfig::default()),
+        ));
         #[cfg(feature = "fan-emc2101")]
         let cooling = i2c_part("EMC2101", || {
             emc2101::AsyncEMC2101::new(I2cDevice::new(i2c_bus))

@@ -107,7 +107,7 @@ const fn placed(
 }
 
 // The statistics screen labels, on the background.
-const TITLE: Placed = placed(15, 31, 125, 42, &ANGEL_WISH_40, Align::Left);
+const TITLE: Placed = placed(15, 31, 135, 42, &ANGEL_WISH_40, Align::Left);
 const IP: Placed = placed(94, 1, 100, 13, &OPEN_SANS_BOLD_13, Align::Center);
 const HASHRATE: Placed = placed(15, 126, 98, 36, &DIGITAL_NUMBERS_28, Align::Right);
 const BEST: Placed = placed(34, 99, 84, 15, &OPEN_SANS_BOLD_14, Align::Left);

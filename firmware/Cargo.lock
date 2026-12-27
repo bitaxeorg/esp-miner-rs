@@ -1832,6 +1832,7 @@ dependencies = [
  "stratum-local",
  "stratum-v1",
  "tmp1075",
+ "tps53647",
  "tps546",
  "trouble-host",
 ]
@@ -3974,6 +3975,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
+]
+
+[[package]]
+name = "tps53647"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ff24ca405a451e191d3403e2f33b27e7833a9310dc21c07a69ab7e5a07ec5f5"
+dependencies = [
+ "bitflags 2.13.2",
+ "embedded-hal-async",
+ "pmbus-adapter",
 ]
 
 [[package]]

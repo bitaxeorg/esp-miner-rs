@@ -129,6 +129,11 @@ jobs:
             args: --features=nerdaxe-gamma --workspace -- -D warnings
           - command: clippy
             args: --features=nerdaxe-gaia --workspace -- -D warnings
+          # the NerdQAxe boards, not built for the releases until they have run on hardware
+          - command: clippy
+            args: --features=nerdqaxe-plus --workspace -- -D warnings
+          - command: clippy
+            args: --features=nerdqaxe-plus-plus --workspace -- -D warnings
           # an ESP32-S3 module alone
           - command: clippy
             args: --features=devkit --workspace -- -D warnings

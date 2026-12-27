@@ -17,6 +17,10 @@ and the clients of the API (AxeOS, the swarm, apps) work with both.
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).
 
+- New boards, to build from the source until they have run on hardware: the NerdQAxe+ and the
+  NerdQAxe++ up to its revision 6. They take NerdOS's settings at their first start, as the NerdAxe
+  boards do.
+
 ## 0.12.1 - 2026-12-27
 
 ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, after v2.15.4).

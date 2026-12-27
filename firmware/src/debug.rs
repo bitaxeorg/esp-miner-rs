@@ -168,7 +168,11 @@ pub fn header() -> Header {
     let _ = write!(firmware, "esp-miner-rs {}", env!("CARGO_PKG_VERSION"));
     Header {
         firmware,
-        board_version: env!("BOARD_VERSION"),
+        // the server refuses an empty one
+        board_version: match env!("BOARD_VERSION") {
+            "" => "-",
+            number => number,
+        },
         family: env!("BOARD_NAME"),
         asic_model: board::ASIC_MODEL,
         asic_count: board::ASIC_COUNT,

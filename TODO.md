@@ -204,12 +204,12 @@ labels and formats, not its exact look.
   - **Nippo** (the web pages' font, `firmware/web/Nippo-Regular.woff2`, served by the firmware):
     Indian Type Foundry's, free from Fontshare, whose terms forbid redistributing the font files;
     serving it from every image is redistribution. Ask, or replace it with an open font.
-  - **Angel Wish** (the LCD's title, `Bitaxe`, and since 2026-12-10 `NerdAxe`): a commercial
-    corporate licence of Stringlabs Creative Studio to Ben Wilson / Bitaxe (`Angel Wish
-    License.pdf` in ESP-Miner): one organisation, no redistribution, no conversion to another
-    format without written permission. ESP-Miner converts it for its screens too; our NerdAxe
-    letters are a conversion of ours, for another brand. Ask Bitaxe (Ben Wilson) for written
-    permission, or draw the NerdAxe title in an open font.
+  - **Angel Wish** (the LCD's title, `Bitaxe`, and since 2026-12-10 `NerdAxe`, 2026-12-27
+    `NerdQAxe`): a commercial corporate licence of Stringlabs Creative Studio to Ben Wilson /
+    Bitaxe (`Angel Wish License.pdf` in ESP-Miner): one organisation, no redistribution, no
+    conversion to another format without written permission. ESP-Miner converts it for its screens
+    too; our NerdAxe and NerdQAxe letters are a conversion of ours, for other brands. Ask Bitaxe
+    (Ben Wilson) for written permission, or draw these two titles in an open font.
 
 ## Dependencies
 

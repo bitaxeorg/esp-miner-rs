@@ -523,9 +523,9 @@ pub async fn mdns_task(stack: Stack<'static>, rng: esp_hal::rng::Rng) {
         let mut instance = heapless::String::<64>::new();
         let _ = write!(
             instance,
-            "{} {} ({:02X}{:02X})",
+            "{}{} ({:02X}{:02X})",
             env!("BOARD_TITLE"),
-            env!("BOARD_VERSION"),
+            env!("BOARD_SUFFIX"),
             mac[4],
             mac[5]
         );

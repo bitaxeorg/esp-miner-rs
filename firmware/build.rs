@@ -1,8 +1,10 @@
-//! The board of the selected `bitaxe-<number>` or `nerdaxe-<number>` feature (`DevKit` and no
-//! number for `devkit`), for the firmware: `BOARD_VERSION`, its number; `BOARD_NAME`, its model as
-//! the API names it; `BOARD_BRAND`, `Bitaxe` or `NerdAxe`; `BOARD_TITLE`, brand and family for
-//! people; `BOARD_PREFIX`, the feature's prefix, which names its firmware file in a release. And
-//! the web assets of `web/`, gzipped into `OUT_DIR`, with `WEB_ASSETS_VERSION`, their CRC-32.
+//! The board of the selected feature, for the firmware. `bitaxe-<number>` and `nerdaxe-<number>`
+//! name a board by its number, `nerdqaxe-plus`, `nerdqaxe-plus-plus` and `devkit` one that has
+//! none. `BOARD_VERSION`, its number, empty without one; `BOARD_SUFFIX`, the number after a space,
+//! to follow a name; `BOARD_NAME`, its model as the API names it; `BOARD_BRAND`, `Bitaxe`,
+//! `NerdAxe` or `NerdQAxe`; `BOARD_TITLE`, brand and family for people; `BOARD_PREFIX`, its default
+//! hostname; `BOARD_IMAGE`, the feature, which names its firmware file in a release. And the web
+//! assets of `web/`, gzipped into `OUT_DIR`, with `WEB_ASSETS_VERSION`, their CRC-32.
 
 use std::{env, fs, path::Path};
 
@@ -13,6 +15,13 @@ const WEB_ASSETS: [&str; 5] = [
     "app.js",
     "recovery.html",
     "favicon.ico",
+];
+
+/// The boards without a number: the feature, the default hostname and the model.
+const UNNUMBERED: [(&str, &str, &str); 3] = [
+    ("devkit", "bitaxe", "DevKit"),
+    ("nerdqaxe-plus", "nerdqaxe", "NerdQAxe+"),
+    ("nerdqaxe-plus-plus", "nerdqaxe", "NerdQAxe++"),
 ];
 
 fn main() {
@@ -39,8 +48,16 @@ fn main() {
         })
         .next()
         .unwrap_or(("bitaxe", String::new()));
+    let unnumbered = UNNUMBERED.into_iter().find(|(feature, ..)| {
+        let key = feature.to_uppercase().replace('-', "_");
+        env::var_os(format!("CARGO_FEATURE_{key}")).is_some()
+    });
+    let (image, prefix) = match unnumbered {
+        Some((feature, prefix, _)) => (feature.to_owned(), prefix),
+        None => (format!("{prefix}-{version}"), prefix),
+    };
     let name = match version.parse::<u32>().unwrap_or(0) {
-        _ if env::var_os("CARGO_FEATURE_DEVKIT").is_some() => "DevKit",
+        _ if unnumbered.is_some() => unnumbered.map_or("", |(.., name)| name),
         5204 => "NerdAxe",
         5601 => "NerdAxeGamma",
         6201 => "NerdAxeGaia",
@@ -63,13 +80,21 @@ fn main() {
                 .trim_end()
                 .to_owned(),
         ),
+        "nerdqaxe" => ("NerdQAxe", name.to_owned()),
         _ => ("Bitaxe", format!("Bitaxe {name}")),
     };
+    let suffix = if version.is_empty() {
+        String::new()
+    } else {
+        format!(" {version}")
+    };
     println!("cargo:rustc-env=BOARD_VERSION={version}");
+    println!("cargo:rustc-env=BOARD_SUFFIX={suffix}");
     println!("cargo:rustc-env=BOARD_NAME={name}");
     println!("cargo:rustc-env=BOARD_BRAND={brand}");
     println!("cargo:rustc-env=BOARD_TITLE={title}");
     println!("cargo:rustc-env=BOARD_PREFIX={prefix}");
+    println!("cargo:rustc-env=BOARD_IMAGE={image}");
 }
 
 /// `data` as a gzip file: header, deflate stream, CRC-32 and size.
