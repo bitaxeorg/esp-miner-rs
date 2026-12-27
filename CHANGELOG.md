@@ -22,6 +22,10 @@ ESP-Miner compatibility: `master` at `f819fe6` (2026-11-17, `v2.15.2rc0-62`, aft
   its cooling before updating. Below 787.5 MHz, a change of frequency could stop a little short too
   (517.5 MHz for 525). A frequency the chips cannot make gives the closest one they can (941.67 MHz
   for 940).
+- Stratum V1: the shares are counted on the pools that add a field to their answers, such as
+  Mining-Dutch, where they stayed pending; a notification with an extra field is no longer dropped.
+- Stratum V1: a line of deeply nested JSON from the pool is dropped, where it could overflow the
+  stack and restart the device.
 
 ## 0.12.0 - 2026-12-26
 
