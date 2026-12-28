@@ -223,7 +223,8 @@ network page changes them. Without them, set the WiFi up from the access point.
 CI builds every board number and the NerdAxe boards, and keeps each firmware as an artifact named as
 its feature (`esp-miner-rs-bitaxe-601`, `esp-miner-rs-nerdaxe-gamma`): the ELF, for probe-rs or
 espflash, and the app image `.bin`, for the update page. These builds have no WiFi credentials: they
-start the setup access point.
+start the setup access point. The NerdQAxe boards, which have not run on hardware yet, are built too
+(`untested-esp-miner-rs-nerdqaxe-plus`), but are not in the releases.
 
 ## Changelog
 

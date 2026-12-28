@@ -51,6 +51,13 @@ jobs:
           - nerdaxe
           - nerdaxe-gamma
           - nerdaxe-gaia
+        # Built but kept out of the releases, which take the artifacts named esp-miner-rs-*, until
+        # they have run on hardware.
+        include:
+          - board: nerdqaxe-plus
+            prefix: untested-
+          - board: nerdqaxe-plus-plus
+            prefix: untested-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -78,7 +85,7 @@ jobs:
       - name: Upload firmware
         uses: actions/upload-artifact@v7
         with:
-          name: esp-miner-rs-${{ matrix.board }}
+          name: ${{ matrix.prefix }}esp-miner-rs-${{ matrix.board }}
           path: |
             firmware/target/xtensa-esp32s3-none-elf/release/esp-miner-rs
             firmware/esp-miner-rs-${{ matrix.board }}.bin
@@ -129,7 +136,7 @@ jobs:
             args: --features=nerdaxe-gamma --workspace -- -D warnings
           - command: clippy
             args: --features=nerdaxe-gaia --workspace -- -D warnings
-          # the NerdQAxe boards, not built for the releases until they have run on hardware
+          # the NerdQAxe boards
           - command: clippy
             args: --features=nerdqaxe-plus --workspace -- -D warnings
           - command: clippy
