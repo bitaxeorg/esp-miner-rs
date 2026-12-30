@@ -96,7 +96,7 @@ pub fn ipv6_link_local(mac: [u8; 6]) -> [u8; 16] {
 
 /// Pools with a statistics page per user: the stratum host (or a parent domain of it) and the
 /// page's address, before the user's address.
-const POOL_PAGES: [(&str, &str); 14] = [
+const POOL_PAGES: [(&str, &str); 15] = [
     ("public-pool.io", "https://web.public-pool.io/#/app/"),
     ("nerdminer.de", "https://pool.nerdminer.de/#/app/"),
     ("solomining.de", "https://pool.solomining.de/#/app/"),
@@ -117,6 +117,7 @@ const POOL_PAGES: [(&str, &str); 14] = [
     ("solo.nexuspool.io", "https://nexuspool.io/users/"),
     ("pool.mekkalabs.io", "https://mekkalabs.io/pool?address="),
     ("solofury.com", "https://solofury.com/miner/?addr="),
+    ("bdl-pool.com", "https://bdl-pool.com/#recompenses/"),
 ];
 
 /// The address of the pool's statistics page for `stratum_user` (its part before the first
